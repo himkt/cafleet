@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 7/18 tasks complete
+**Progress**: 10/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -147,8 +147,8 @@ Reproduce the comparisons at the Step 2 implementation commit with `mise //:go-t
 ### Step 3: Port the CLI, storage and host adapters
 
 - [x] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: 2027-01-01T10:13 -->
-- [ ] Port the SQLite broker, lifecycle records, event and receipt persistence, and fence checks. Verify fresh schema initialization, exact-release refusal, deadline restoration and transaction recovery at the CLI and runner boundaries. <!-- completed: -->
-- [ ] Port process and multiplexer operations, startup, cleanup and the local control codec. Verify lifecycle failure compensation, protocol rejection, socket identity and explicit pane actions through the normal entry points. <!-- completed: -->
+- [x] Port the SQLite broker, lifecycle records, event and receipt persistence, and fence checks. Verify fresh schema initialization, exact-release refusal, deadline restoration and transaction recovery at the CLI and runner boundaries. <!-- completed: 2027-01-01T10:44 -->
+- [x] Port process and multiplexer operations, startup, cleanup and the local control codec. Verify lifecycle failure compensation, protocol rejection, socket identity and explicit pane actions through the normal entry points. <!-- completed: 2027-01-01T10:44 -->
 
 #### Setup and diagnostic checks, 2027-01-01
 
@@ -181,11 +181,21 @@ This is an intentional difference from Rust 0.47.1. On macOS and Linux arm64, an
 
 On macOS and Linux arm64 the doctor caller and both runner methods selected the absolute executable when it came first. Each refused a relative, empty or explicit dot entry containing the first match. The private fixtures recorded zero launches on every refusal.
 
+#### Controller and storage checkpoint
+
+At `43f42b76` the macOS verifier exercised the command, lifecycle, control, artifact, broker and storage packages. A failed inbox write left the interaction open and the retry reused the sequence number. Recovery preserved committed delivery results across a later failure. The Linux arm64 guest ran the command comparisons against Rust, including the controller paths with private pane substitutes. Production child supervision, receipt expiry inside the running service and late publication failures in that service belong to the integrated runner check below.
+
 ### Step 4: Port terminal behavior and delivery
 
-- [ ] Port the selected terminal model, input classification and backend plans. Replay all screens, stream boundaries and exact drafts. Verify PTY and attached-terminal observations on both host families. <!-- completed: -->
+- [x] Port the selected terminal model, input classification and backend plans. Replay all screens, stream boundaries and exact drafts. Verify PTY and attached-terminal observations on both host families. <!-- completed: 2027-01-01T10:44 -->
 - [ ] Implement the member runner and Director relay with ordered writes, bounded storage activity, fairness, verified submission, bound permission handling and durable recovery. Implement the one-shot lookup socket and `internal-lookup` integration for both roles. Compare live and synthetic child bytes, rows and receipts through injected failures. <!-- completed: -->
 - [ ] Close remaining differential obligations, including adversarial crashes and concurrent native input. Rebaseline against the last Rust shipping head and rerun affected checks for every intervening change. <!-- completed: -->
+
+#### Terminal checkpoint
+
+An ordinary Codex prompt containing a path exposed a separate row join at 178 columns. Accept a slash as a possible continuation when one column remains, the next cell is one column wide and the next word exceeds the remaining width. Keep the exact literal comparison, input invalidation and explicit newline matching. Identical cell rows alone cannot distinguish a visual wrap from a manual newline at that position. The private 358-byte replay passed in both languages, including refusal of an edited byte.
+
+Both hosts exercised the attached terminal and long-lived child PTY with private processes. The Linux arm64 guest reran the terminal suite, lookup, recorded screens and Rust screen and width comparisons at `43f42b76`. The 804 recorded screens include 291 literal comparisons. Check the live editor, child input and resulting durable rows together in the service and frontend runs.
 
 ### Step 5: Verify the candidate and prepare publication
 
