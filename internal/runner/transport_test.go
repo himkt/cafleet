@@ -100,28 +100,66 @@ func TestTransportFullQueuesKeepUTF8AndPartialWritesOrdered(t *testing.T) {
 func TestTransportTickOffersMixedReplyBurstTogetherAndServicesChildAfterPartialWrite(t *testing.T) {
 	f := transportTestNew(t, transportTestLimits())
 	const burst = "x\x1b[24;80R\x1b[M\xff\x80\x7fy"
+	const redraw = "redraw"
 	f.outer.queueChunks(burst, 3)
-	f.native.input.queue("redraw")
-	f.native.output.maxWrite = 3
+	f.native.input.queue(redraw)
+	f.native.output.maxWrite, f.native.output.writeErr = 3, io.ErrShortWrite
+	f.display.maxWrite, f.display.writeErr = 2, io.ErrShortWrite
 
 	progress := f.tick(t)
 	if !slices.Equal(f.native.output.offers, []string{burst}) || progress.HumanBytes != len(burst) ||
-		progress.ForwardedBytes != 3 || f.native.output.bytes != burst[:3] || f.display.bytes != "redraw" {
-		t.Fatalf("mixed turn = %+v, offers=%q, written=%q, display=%q",
-			progress, f.native.output.offers, f.native.output.bytes, f.display.bytes)
+		progress.ForwardedBytes != 3 || f.native.output.bytes != burst[:3] ||
+		!slices.Equal(f.display.offers, []string{redraw}) || f.display.bytes != redraw[:2] ||
+		f.transport.PendingInputBytes() != len(burst[3:]) || f.transport.PendingDisplayBytes() != len(redraw[2:]) {
+		t.Fatalf("mixed turn = %+v, child offers=%q, child bytes=%q, display offers=%q, display bytes=%q",
+			progress, f.native.output.offers, f.native.output.bytes, f.display.offers, f.display.bytes)
 	}
 	f.outer.queue("z")
 	f.native.input.queue("!")
-	f.native.output.maxWrite = 0
+	f.native.output.maxWrite, f.native.output.writeErr = 0, nil
+	f.display.maxWrite, f.display.writeErr = 0, nil
 	f.tick(t)
 	if !slices.Equal(f.native.output.offers, []string{burst, burst[3:] + "z"}) ||
-		f.native.output.bytes != burst+"z" || f.display.bytes != "redraw!" {
-		t.Fatalf("retained reply suffix reordered: offers=%q, written=%q, display=%q",
-			f.native.output.offers, f.native.output.bytes, f.display.bytes)
+		f.native.output.bytes != burst+"z" || !slices.Equal(f.display.offers, []string{redraw, redraw[2:] + "!"}) ||
+		f.display.bytes != redraw+"!" || f.transport.PendingInputBytes() != 0 || f.transport.PendingDisplayBytes() != 0 {
+		t.Fatalf("retained suffixes: child offers=%q, child bytes=%q, display offers=%q, display bytes=%q",
+			f.native.output.offers, f.native.output.bytes, f.display.offers, f.display.bytes)
 	}
 	proof := transportTestProof(t, f)
 	if proof.HumanGeneration != 3 || proof.PointerGeneration != 6 {
 		t.Fatalf("mixed classification = %+v; want 3 manual and 6 pointer bytes", proof)
+	}
+}
+
+func TestTransportTickPropagatesWriteFailures(t *testing.T) {
+	for _, endpoint := range []string{"child input", "outer display"} {
+		for _, tc := range []struct {
+			name     string
+			accepted int
+			writeErr error
+		}{
+			{"short write without progress", 0, io.ErrShortWrite},
+			{"unrelated error after progress", 2, io.ErrClosedPipe},
+		} {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				f := transportTestNew(t, transportTestLimits())
+				const offered = "abcdef"
+				writer, pending := &f.native.output, f.transport.PendingInputBytes
+				if endpoint == "child input" {
+					f.outer.queue(offered)
+				} else {
+					f.native.input.queue(offered)
+					writer, pending = &f.display, f.transport.PendingDisplayBytes
+				}
+				writer.maxWrite, writer.zeroWrite, writer.writeErr = tc.accepted, tc.accepted == 0, tc.writeErr
+				_, err := f.transport.Tick(&f.outer, &f.native, &f.display, &f.observer)
+				if !errors.Is(err, tc.writeErr) || writer.bytes != offered[:tc.accepted] ||
+					!slices.Equal(writer.offers, []string{offered}) || pending() != len(offered[tc.accepted:]) {
+					t.Fatalf("failed write: error=%v, offers=%q, accepted=%q, pending=%d; want %v, prefix=%q, suffix=%q",
+						err, writer.offers, writer.bytes, pending(), tc.writeErr, offered[:tc.accepted], offered[tc.accepted:])
+				}
+			})
+		}
 	}
 }
 
@@ -356,10 +394,12 @@ func (n *transportTestNative) Read(p []byte) (int, error)  { return n.input.Read
 func (n *transportTestNative) Write(p []byte) (int, error) { return n.output.Write(p) }
 
 type transportTestWriter struct {
-	bytes    string
-	offers   []string
-	blocked  bool
-	maxWrite int
+	bytes     string
+	offers    []string
+	blocked   bool
+	maxWrite  int
+	zeroWrite bool
+	writeErr  error
 }
 
 func (w *transportTestWriter) Write(p []byte) (int, error) {
@@ -370,12 +410,15 @@ func (w *transportTestWriter) Write(p []byte) (int, error) {
 		return 0, syscall.EAGAIN
 	}
 	w.offers = append(w.offers, string(p))
+	if w.zeroWrite {
+		return 0, w.writeErr
+	}
 	n := len(p)
 	if w.maxWrite > 0 {
 		n = min(n, w.maxWrite)
 	}
 	w.bytes += string(p[:n])
-	return n, nil
+	return n, w.writeErr
 }
 
 func (w *transportTestWriter) Flush() error {
