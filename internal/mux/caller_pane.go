@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -22,22 +21,11 @@ type PaneContext struct {
 func (s CallerServer) PaneProcess(pane string) (*int64, error) {
 	switch s.Backend {
 	case tmux:
-		out, err := s.tmuxDisplay(pane, "#{pane_id}|#{pane_pid}")
+		out, err := s.tmuxDisplay(pane, tmuxPaneProcessFormat)
 		if err != nil {
 			return nil, err
 		}
-		echoed, value, ok := strings.Cut(strings.TrimSpace(out), "|")
-		if !ok {
-			return nil, unexpectedTmuxOutput(out)
-		}
-		if echoed != pane {
-			return nil, nil
-		}
-		pid, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || pid <= 0 {
-			return nil, unexpectedTmuxOutput(out)
-		}
-		return &pid, nil
+		return parseTmuxPaneProcess(out, pane)
 	case herdr:
 		result, err := s.herdrPaneRead("process-info", pane)
 		if err != nil || result == nil {
@@ -57,18 +45,11 @@ func (s CallerServer) PaneProcess(pane string) (*int64, error) {
 func (s CallerServer) PaneContext(pane string) (*PaneContext, error) {
 	switch s.Backend {
 	case tmux:
-		out, err := s.tmuxDisplay(pane, "#{session_name}|#{window_id}|#{pane_id}")
+		out, err := s.tmuxDisplay(pane, tmuxPaneContextFormat)
 		if err != nil {
 			return nil, err
 		}
-		fields := strings.SplitN(strings.TrimSpace(out), "|", 3)
-		if len(fields) != 3 {
-			return nil, unexpectedTmuxOutput(out)
-		}
-		if fields[0] == "" || fields[1] == "" || fields[2] != pane {
-			return nil, nil
-		}
-		return &PaneContext{PaneID: pane, Session: fields[0], WindowID: fields[1]}, nil
+		return parseTmuxPaneContext(out, pane)
 	case herdr:
 		result, err := s.herdrPaneRead("current", pane)
 		if err != nil || result == nil {
