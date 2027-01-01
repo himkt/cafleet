@@ -1,6 +1,6 @@
 # Automatic lookup of ordinary messages
 
-**Status**: Implemented
+**Status**: Complete
 
 **Last Updated**: 2027-01-01
 
