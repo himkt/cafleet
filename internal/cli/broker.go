@@ -146,6 +146,12 @@ func (a *brokerArguments) usage(ctx commandContext, command, positional string, 
 }
 
 func parseBrokerArguments(ctx *commandContext, args []string, command, positional string) (brokerArguments, error) {
+	return parseBrokerArgumentsWithID(ctx, args, command, positional, parseBrokerID)
+}
+
+func parseBrokerArgumentsWithID(ctx *commandContext, args []string, command, positional string,
+	parseID func(string, string) (int64, error),
+) (brokerArguments, error) {
 	var parsed brokerArguments
 	afterDelimiter := false
 	for len(args) > 0 {
@@ -181,7 +187,7 @@ func parseBrokerArguments(ctx *commandContext, args []string, command, positiona
 		}
 		parsed.position = &arg
 		if command != brokerMessageSend {
-			id, err := parseBrokerID(arg, positional)
+			id, err := parseID(arg, positional)
 			if err != nil {
 				return parsed, err
 			}
@@ -315,6 +321,16 @@ func writeBrokerJSON(out io.Writer, value any) error {
 		return err
 	}
 	return writeOutput(out, string(result)+"\n")
+}
+
+func brokerReadCommand(command, arg, summary, description string, run func(commandContext, []string) error) commandSpec {
+	usage := command + " [OPTIONS] " + arg
+	return commandSpec{
+		usage: usage, options: []string{"--json"},
+		help: summary + "\n\nUsage: " + usage + "\n\nArguments:\n  " + arg + "  " + description + "\n\nOptions:\n" +
+			brokerDatabaseHelp + "      --json                Output in JSON format\n" + brokerHelpOption,
+		run: run,
+	}
 }
 
 func runBrokerFleetList(ctx commandContext, args []string) error {

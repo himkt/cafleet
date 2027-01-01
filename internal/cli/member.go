@@ -44,20 +44,10 @@ Commands:
 Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 			children: map[string]commandSpec{
-				"list": memberReadCommand(memberList, brokerFleetID, "List every active registry entry of the fleet", "The fleet whose roster is listed", runMemberList),
-				"show": memberReadCommand(memberShow, memberID, "Show one member's detail", "The member to show", runMemberShow),
+				"list": brokerReadCommand(memberList, brokerFleetID, "List every active registry entry of the fleet", "The fleet whose roster is listed", runMemberList),
+				"show": brokerReadCommand(memberShow, memberID, "Show one member's detail", "The member to show", runMemberShow),
 			},
 		},
-	}
-}
-
-func memberReadCommand(command, arg, summary, description string, run func(commandContext, []string) error) commandSpec {
-	usage := command + " [OPTIONS] " + arg
-	return commandSpec{
-		usage: usage, options: []string{"--json"},
-		help: summary + "\n\nUsage: " + usage + "\n\nArguments:\n  " + arg + "  " + description + "\n\nOptions:\n" +
-			brokerDatabaseHelp + "      --json                Output in JSON format\n" + brokerHelpOption,
-		run: run,
 	}
 }
 
@@ -175,25 +165,11 @@ func memberPlacement(placement broker.Placement) memberPlacementJSON {
 }
 
 type memberRuntimeJSON struct {
-	RunID                int64                      `json:"run_id"`
-	ResolvedMode         string                     `json:"resolved_mode"`
-	Status               broker.RunStatus           `json:"status"`
-	OwnerEpoch           int64                      `json:"owner_epoch"`
-	LastHealthAt         *string                    `json:"last_health_at"`
-	Coverage             string                     `json:"coverage"`
-	CurrentInteractionID *int64                     `json:"current_interaction_id"`
-	UnresolvedInputIDs   []int64                    `json:"unresolved_input_ids"`
-	OwnerKind            broker.OwnerKind           `json:"owner_kind"`
-	OwnerPID             int64                      `json:"owner_pid"`
-	OwnerStartIdentity   string                     `json:"owner_start_identity"`
-	RunnerPID            *int64                     `json:"runner_pid"`
-	RunnerStartIdentity  *string                    `json:"runner_start_identity"`
-	ChildPID             *int64                     `json:"child_pid"`
-	ChildStartIdentity   *string                    `json:"child_start_identity"`
-	ObservationProbe     string                     `json:"observation_probe"`
-	Observation          *control.ObservationHealth `json:"observation"`
-	ObservationError     *string                    `json:"observation_error"`
-	Diagnostics          []memberDiagnosticJSON     `json:"diagnostics"`
+	runtimeSnapshotJSON
+	ObservationProbe string                     `json:"observation_probe"`
+	Observation      *control.ObservationHealth `json:"observation"`
+	ObservationError *string                    `json:"observation_error"`
+	Diagnostics      []memberDiagnosticJSON     `json:"diagnostics"`
 }
 
 type memberDiagnosticJSON struct {
@@ -216,18 +192,10 @@ func readMemberRuntime(conn *sqlite3.Conn, snapshot broker.RuntimeSnapshot) (*me
 			Source: entry.Source, Message: entry.Message, FirstAt: entry.FirstAt, LastAt: entry.LastAt, Count: entry.Count,
 		}
 	}
-	coverage := "unknown"
-	switch run.Backend {
-	case "claude", "codex", "opencode":
-		coverage = "tested"
-	}
 	runtime := &memberRuntimeJSON{
-		RunID: run.RunID, ResolvedMode: run.ResolvedMode, Status: run.Status, OwnerEpoch: run.OwnerEpoch,
-		LastHealthAt: run.LastHealthAt, Coverage: coverage, CurrentInteractionID: snapshot.CurrentInteractionID,
-		UnresolvedInputIDs: snapshot.UnresolvedInputIDs, OwnerKind: run.OwnerKind, OwnerPID: run.OwnerPID,
-		OwnerStartIdentity: run.OwnerStartIdentity, RunnerPID: run.RunnerPID, RunnerStartIdentity: run.RunnerStartIdentity,
-		ChildPID: run.ChildPID, ChildStartIdentity: run.ChildStartIdentity, ObservationProbe: "skipped",
-		Diagnostics: diagnostics,
+		runtimeSnapshotJSON: projectRuntimeSnapshot(snapshot),
+		ObservationProbe:    "skipped",
+		Diagnostics:         diagnostics,
 	}
 	if run.Status != "running" && run.Status != "degraded" {
 		return runtime, control.HealthSnapshot{}, nil
@@ -326,8 +294,7 @@ func formatMemberDetail(member broker.MemberRecord, runtime *memberRuntimeJSON, 
 	var out strings.Builder
 	fmt.Fprintf(&out, "%d %s window=%s\n", member.MemberID, member.Name, memberWindowLabel(member.Placement.MuxWindowName))
 	if runtime != nil {
-		fmt.Fprintf(&out, "Runtime: run=%d mode=%s status=%s observation=%s\n",
-			runtime.RunID, runtime.ResolvedMode, runtime.Status, runtime.observationLabel())
+		fmt.Fprintf(&out, "%s observation=%s\n", runtime.label(), runtime.observationLabel())
 	}
 	if delivery != nil {
 		detail := strings.NewReplacer("\n", `\n`, "\r", `\r`).Replace(delivery.Detail("state"))

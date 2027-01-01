@@ -38,6 +38,7 @@ Commands:
   fleet    Fleet lifecycle
   member   ` + memberSummary + `
   message  Durable point-to-point messages
+  event    ` + eventSummary + `
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -51,6 +52,7 @@ Options:
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
 	maps.Copy(commands, memberCommands())
+	commands["event"] = eventCommand
 	commands["setup"] = setupCommand
 	commands["doctor"] = doctorCommand
 	return commands
