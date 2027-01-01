@@ -325,11 +325,24 @@ func InspectComposer(backend string, view View, ctx ComposerContext) (ComposerIn
 // CompareNotification checks the composer after staging and before submission. The complete outcome establishes equality.
 func CompareNotification(backend string, view View, source, literal string) (string, error) {
 	ctx := ComposerContext{Source: source, Phase: "pre_submit", Operation: "prompt", FitCols: view.Screen.Cols}
-	inspection, err := inspectComposer(backend, view, ctx, &literal)
+	inspection, err := inspectComposer(backend, view, ctx, &notificationCheck{literal: literal})
 	return inspection.Comparison, err
 }
 
-func inspectComposer(backend string, view View, ctx ComposerContext, notification *string) (ComposerInspection, error) {
+func NotificationFits(backend string, view View, source, literal string) (bool, error) {
+	ctx := ComposerContext{Source: source, Phase: "admission", Operation: "prompt", FitCols: min(view.PaintedCols, view.Screen.Cols)}
+	inspection, err := inspectComposer(backend, view, ctx, &notificationCheck{literal: literal, admission: true})
+	observation := inspection.Observation
+	return inspection.Fits && inspection.Guard == "clear" && observation.Kind == composerEmpty &&
+		observation.MatchEvidence == "complete" && observation.VerifiedNoninteraction, err
+}
+
+type notificationCheck struct {
+	literal   string
+	admission bool
+}
+
+func inspectComposer(backend string, view View, ctx ComposerContext, notification *notificationCheck) (ComposerInspection, error) {
 	spec, err := checkedEditor(backend, view)
 	if err != nil {
 		return ComposerInspection{}, err
@@ -378,7 +391,7 @@ func (r *directorRows) backendEditors(backend string, spec editorSpec, checkPart
 	}
 }
 
-func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx ComposerContext, result ComposerInspection, edit editorCandidate, interaction regionBounds, menu bool, notification *string) ComposerInspection {
+func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx ComposerContext, result ComposerInspection, edit editorCandidate, interaction regionBounds, menu bool, notification *notificationCheck) ComposerInspection {
 	top, bottom := edit.editable.top, edit.editable.bottom
 	result.Clipped = edit.clipped
 	result.Scrolled = edit.clipped && backend == "claude"
@@ -425,16 +438,22 @@ func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx Compos
 		}
 	}
 	if ctx.ExpectedChunks != nil {
-		result.Fits = r.literalFits(backend, ctx, edit)
+		result.Fits = r.literalFits(backend, ctx, edit, false)
 		if draft && (edit.mode == chatMode || comparingShell) {
 			if text := r.formattedText(backend, spec, edit, result.Scrolled, false); text != nil {
 				result.Comparison = text.Compare(ctx.ExpectedChunks)
 			}
 		}
 	}
-	if notification != nil && draft && r.notificationEditor(backend, spec, edit, result.Guard) {
-		if text := r.formattedText(backend, spec, edit, result.Scrolled, true); text != nil {
-			result.Comparison = text.Compare([]string{*notification})
+	if notification != nil {
+		qualified := r.notificationEditor(backend, spec, edit, result.Guard)
+		if notification.admission {
+			ctx.ExpectedChunks = []string{notification.literal}
+			result.Fits = qualified && completeChat && r.literalFits(backend, ctx, edit, true)
+		} else if draft && qualified {
+			if text := r.formattedText(backend, spec, edit, result.Scrolled, true); text != nil {
+				result.Comparison = text.Compare([]string{notification.literal})
+			}
 		}
 	}
 	if result.Guard == "clear" {
@@ -485,7 +504,7 @@ func (r *directorRows) notificationEditor(backend string, spec editorSpec, edit 
 	}
 }
 
-func (r *directorRows) literalFits(backend string, ctx ComposerContext, edit editorCandidate) bool {
+func (r *directorRows) literalFits(backend string, ctx ComposerContext, edit editorCandidate, notification bool) bool {
 	rows := int(r.view.Screen.Rows)
 	literal := strings.Join(ctx.ExpectedChunks, "")
 	cols := int(ctx.FitCols)
@@ -504,6 +523,9 @@ func (r *directorRows) literalFits(backend string, ctx ComposerContext, edit edi
 	case "opencode":
 		cols -= 4
 		available = min(6, max(0, rows-3))
+		if notification {
+			available = min(available, 5)
+		}
 	case "codex":
 		cols -= 3
 		var window int
