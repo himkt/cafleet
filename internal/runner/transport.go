@@ -91,7 +91,12 @@ type Transport struct {
 	manualSubmitGeneration                          uint64
 	pendingSubmits                                  []pendingManualSubmit
 	verifiedSubmit, verifiedSubmitOutput            uint64
-	latestInputProof                               *DrainedInput
+	latestInputProof                                *DrainedInput
+	composerLiteral                                 outputBoundary
+	lookup                                          interface {
+		Poll(time.Time)
+		Cancel()
+	}
 }
 
 func NewTransport(model *screen.Model, limits TransportLimits, now func() time.Time) (*Transport, error) {
@@ -131,6 +136,31 @@ func (t *Transport) ManualInputPending() bool {
 
 func (t *Transport) PreviewScreenCurrent() bool {
 	return t.childSequence == t.sequence && (!t.manualOutput.known || t.childSequence > t.manualOutput.sequence)
+}
+
+func (t *Transport) SetLookup(lookup interface {
+	Poll(time.Time)
+	Cancel()
+}) {
+	t.lookup = lookup
+}
+
+func (t *Transport) cancelLookup() {
+	if t.lookup != nil {
+		t.lookup.Cancel()
+	}
+}
+
+func (t *Transport) markComposerLiteralWrite() {
+	t.composerLiteral = outputBoundary{t.sequence, true}
+}
+
+func (t *Transport) ComposerLiteralBlocksPreview(proof *DrainedInput, verifiedEmpty bool, deadline time.Time) bool {
+	if t.composerLiteral.known && verifiedEmpty && t.PreviewScreenCurrent() &&
+		t.ValidateInputProof(proof, deadline) == nil && proof.ObservesChildOutputAfter(t.composerLiteral.sequence) {
+		t.composerLiteral = outputBoundary{}
+	}
+	return t.composerLiteral.known
 }
 
 func (t *Transport) SetManualSubmitKey(key []byte) error {
@@ -385,6 +415,7 @@ func (t *Transport) flushReplyPrefix() {
 		return
 	}
 	t.humanGeneration = advanceTransportCounter(t.humanGeneration, uint64(len(prefix)))
+	t.cancelLookup()
 	t.markManual()
 	if bytes.Equal(prefix, []byte{0x1b}) && !t.manualQueued && t.escapeOutput.known {
 		t.manualOutput = t.escapeOutput
@@ -402,6 +433,7 @@ func (t *Transport) retainHuman(data []byte) {
 	now := t.now()
 	t.expireReplyPrefix(now)
 	t.input = append(t.input, data...)
+	var editorInput bool
 	for _, next := range data {
 		t.inputReceived = advanceTransportCounter(t.inputReceived, 1)
 		update := t.classifier.Push(next)
@@ -413,18 +445,20 @@ func (t *Transport) retainHuman(data []byte) {
 		switch resolved.Kind {
 		case terminal.InputManual, terminal.InputPaste:
 			t.humanGeneration = advanceTransportCounter(t.humanGeneration, count)
-			t.markManual()
+			editorInput = true
 		case terminal.InputPointer:
 			t.pointerGeneration = advanceTransportCounter(t.pointerGeneration, count)
-			if !resolved.MotionOnly {
-				t.markManual()
-			}
+			editorInput = editorInput || !resolved.MotionOnly
 		}
 		if resolved.Kind == terminal.InputManual && update.Boundary != terminal.PasteBoundaryStart {
 			t.trackManualSubmit(resolved.Bytes, t.inputReceived, true)
 		} else {
 			t.manualSubmitPrefix = t.manualSubmitPrefix[:0]
 		}
+	}
+	if editorInput {
+		t.cancelLookup()
+		t.markManual()
 	}
 	if t.classifier.HasPendingPrefix() {
 		t.lastPrefixByte = now
@@ -505,6 +539,9 @@ func (t *Transport) Tick(outer io.Reader, native io.ReadWriter, display Transpor
 		if len(read.data) == 0 || read.eof || read.interrupted {
 			break
 		}
+	}
+	if t.lookup != nil {
+		t.lookup.Poll(t.now())
 	}
 	count, err := t.forwardInput(native, len(t.input))
 	progress.ForwardedBytes = count

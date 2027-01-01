@@ -111,8 +111,12 @@ func (w *NativeWriter) WriteProgrammatic(native io.Writer, offered []byte, guard
 		return ProgrammaticWrite{}, err
 	}
 
+	w.transport.cancelLookup()
 	guard.MarkIOPossible()
 	written, writeErr := native.Write(offered)
+	if guard.WritesComposerLiteral() && (written > 0 || writeErr != nil && !retryableNativeWrite(writeErr)) {
+		w.transport.markComposerLiteralWrite()
+	}
 	recordErr := guard.RecordWriteResult(written, writeErr, len(offered))
 	result, err := nativeWriteResult(written, writeErr, len(offered))
 	if recordErr != nil {
@@ -129,13 +133,17 @@ func (w *NativeWriter) WriteProgrammatic(native io.Writer, offered []byte, guard
 	return result, err
 }
 
+func retryableNativeWrite(err error) bool {
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)
+}
+
 func nativeWriteResult(written int, writeErr error, offered int) (ProgrammaticWrite, error) {
 	if written < 0 || written > offered {
 		return ProgrammaticWrite{}, errors.New("native input writer returned an invalid byte count")
 	}
 	if written == 0 {
 		switch {
-		case errors.Is(writeErr, syscall.EAGAIN), errors.Is(writeErr, syscall.EWOULDBLOCK), errors.Is(writeErr, syscall.EINTR):
+		case retryableNativeWrite(writeErr):
 			return ProgrammaticWrite{State: "pending"}, nil
 		case writeErr != nil:
 			return ProgrammaticWrite{}, writeErr
