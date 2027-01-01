@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"syscall"
 	"testing"
 	"time"
 
@@ -41,12 +43,12 @@ func (s paritySandbox) environment() []string {
 
 var parityDirectories = []string{
 	"home", "home/.local", "home/.local/share", parityDatabaseDirectory,
-	"config", "data", "runtime", "claude", "codex", "opencode", "tmp",
+	"config", "data", "runtime", "claude", "codex", "opencode", "tmp", "databases",
 }
 
 func newParitySandbox(t *testing.T) paritySandbox {
 	t.Helper()
-	scratch, err := os.MkdirTemp(t.TempDir(), "parity-")
+	scratch, err := os.MkdirTemp(t.TempDir(), "parity's ")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,8 +75,9 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 	if !slices.Equal(slices.Sorted(slices.Values(env)), slices.Sorted(slices.Values(s.environment()))) {
 		return errors.New("environment must select the private parity home, configuration, and runtime")
 	}
-	if !slices.Equal(args, []string{"--version"}) {
-		return errors.New("parity arguments must select --version with the private default database")
+	versionOnly := slices.Equal(args, []string{"--version"})
+	if !versionOnly && !allowedParitySetup(s, args) {
+		return errors.New("arguments must match a confined parity scenario")
 	}
 	for _, dir := range append([]string{"."}, parityDirectories...) {
 		path := filepath.Join(s.root, dir)
@@ -85,6 +88,25 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 		if !info.IsDir() || info.Mode().Perm() != 0o700 {
 			return fmt.Errorf("parity directory must have mode 0700: %q", path)
 		}
+	}
+	if !versionOnly {
+		return filepath.WalkDir(s.root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				return nil
+			}
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
+				return fmt.Errorf("setup scratch requires regular files without links: %q", path)
+			}
+			return nil
+		})
 	}
 	databases, err := os.ReadDir(filepath.Join(s.root, parityDatabaseDirectory))
 	if err != nil {
@@ -135,7 +157,7 @@ func runParityChild() (int, error) {
 }
 
 func TestParityConfinement(t *testing.T) {
-	for _, name := range []string{"outside cwd", "inherited home", "missing runtime", "symlinked config", "database override", "existing database sidecar"} {
+	for _, name := range []string{"outside cwd", "inherited home", "missing runtime", "symlinked config", "database override", "existing database sidecar", "setup database override", "linked setup database", "linked setup sidecar", "linked installed asset"} {
 		t.Run(name, func(t *testing.T) {
 			sandbox := newParitySandbox(t)
 			cwd, env, args := sandbox.root, sandbox.environment(), []string{"--version"}
@@ -164,6 +186,30 @@ func TestParityConfinement(t *testing.T) {
 				if err := os.Symlink(filepath.Join(t.TempDir(), "outside"), sidecar); err != nil {
 					t.Fatal(err)
 				}
+			case "setup database override":
+				args = []string{"setup", "--database-url", "sqlite:////outside.db"}
+			case "linked setup database", "linked setup sidecar", "linked installed asset":
+				args = []string{"setup"}
+				target := sandbox.defaultSetupDatabase()
+				switch name {
+				case "linked setup sidecar":
+					target += "-wal"
+				case "linked installed asset":
+					target = filepath.Join(sandbox.root, "codex", "hooks.json")
+				}
+				outside := filepath.Join(t.TempDir(), "outside")
+				if err := os.WriteFile(outside, []byte("outside"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if name == "linked setup database" {
+					err = os.Symlink(outside, target)
+				} else {
+					err = os.Link(outside, target)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := sandbox.validate(cwd, env, args); err == nil {
 				t.Fatal("accepted an unconfined parity launch")
@@ -172,22 +218,22 @@ func TestParityConfinement(t *testing.T) {
 	}
 }
 
-type versionObservation struct {
+type processObservation struct {
 	Stdout string
 	Stderr string
 	Status int
 }
 
-func (o versionObservation) String() string {
+func (o processObservation) String() string {
 	return fmt.Sprintf("status %d, stdout %q, stderr %q", o.Status, o.Stdout, o.Stderr)
 }
 
-func observeVersion(t *testing.T, sandbox paritySandbox, executable string) versionObservation {
+func observeParity(t *testing.T, sandbox paritySandbox, executable string, args ...string) processObservation {
 	t.Helper()
 	if !filepath.IsAbs(executable) {
 		t.Fatalf("expected an absolute parity executable path: %q", executable)
 	}
-	env, args := sandbox.environment(), []string{"--version"}
+	env := sandbox.environment()
 	if err := sandbox.validate(sandbox.root, env, args); err != nil {
 		t.Fatal(err)
 	}
@@ -207,23 +253,36 @@ func observeVersion(t *testing.T, sandbox paritySandbox, executable string) vers
 	if err := sandbox.validate(sandbox.root, env, args); err != nil {
 		t.Fatalf("after running %q: %v", executable, err)
 	}
-	return versionObservation{Stdout: stdout.String(), Stderr: stderr.String(), Status: cmd.ProcessState.ExitCode()}
+	return processObservation{Stdout: stdout.String(), Stderr: stderr.String(), Status: cmd.ProcessState.ExitCode()}
+}
+
+func copyParityExecutable(t *testing.T, source, target string) string {
+	t.Helper()
+	if !filepath.IsAbs(source) {
+		t.Fatalf("expected an absolute parity executable path: %q", source)
+	}
+	binary, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, binary, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return target
+}
+
+func goParityExecutable(t *testing.T, sandbox paritySandbox) string {
+	t.Helper()
+	source, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return copyParityExecutable(t, source, filepath.Join(sandbox.root, parityExecutable))
 }
 
 func TestParityVersion(t *testing.T) {
 	sandbox := newParitySandbox(t)
-	testExecutable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	binary, err := os.ReadFile(testExecutable)
-	if err != nil {
-		t.Fatal(err)
-	}
-	goExecutable := filepath.Join(sandbox.root, parityExecutable)
-	if err := os.WriteFile(goExecutable, binary, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	goExecutable := goParityExecutable(t, sandbox)
 
 	version, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
 	if err != nil {
@@ -232,13 +291,13 @@ func TestParityVersion(t *testing.T) {
 	if !regexp.MustCompile(`\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\n\z`).Match(version) {
 		t.Fatalf("invalid canonical VERSION: %q", version)
 	}
-	want := versionObservation{Stdout: "cafleet " + string(version)}
-	goVersion := observeVersion(t, sandbox, goExecutable)
+	want := processObservation{Stdout: "cafleet " + string(version)}
+	goVersion := observeParity(t, sandbox, goExecutable, "--version")
 	if goVersion != want {
 		t.Errorf("Go --version: %v; want %v", goVersion, want)
 	}
 	if reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE"); ok {
-		rustVersion := observeVersion(t, newParitySandbox(t), reference)
+		rustVersion := observeParity(t, newParitySandbox(t), reference, "--version")
 		if rustVersion != want {
 			t.Errorf("Rust --version: %v; want %v", rustVersion, want)
 		}
