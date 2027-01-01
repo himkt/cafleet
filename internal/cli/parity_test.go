@@ -72,14 +72,19 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 	if !filepath.IsAbs(s.root) || canonical != s.root || cwd != s.root {
 		return fmt.Errorf("working directory must be the canonical parity scratch directory: %q", s.root)
 	}
-	if !slices.Equal(slices.Sorted(slices.Values(env)), slices.Sorted(slices.Values(s.environment()))) {
-		return errors.New("environment must select the private parity home, configuration, and runtime")
-	}
 	versionOnly := slices.Equal(args, []string{"--version"})
-	if !versionOnly && !allowedParitySetup(s, args) {
+	doctor := allowedParityDoctor(s, args)
+	if !versionOnly && !doctor && !allowedParitySetup(s, args) {
 		return errors.New("arguments must match a confined parity scenario")
 	}
-	for _, dir := range append([]string{"."}, parityDirectories...) {
+	if !slices.Equal(slices.Sorted(slices.Values(env)), slices.Sorted(slices.Values(s.parityEnvironment(args)))) {
+		return errors.New("environment must select the private parity home, configuration, and runtime")
+	}
+	dirs := append([]string{"."}, parityDirectories...)
+	if doctor {
+		dirs = append(dirs, doctorStubDirectory)
+	}
+	for _, dir := range dirs {
 		path := filepath.Join(s.root, dir)
 		info, err := os.Lstat(path)
 		if err != nil {
@@ -103,7 +108,7 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 			}
 			stat, ok := info.Sys().(*syscall.Stat_t)
 			if !info.Mode().IsRegular() || !ok || stat.Nlink != 1 {
-				return fmt.Errorf("setup scratch requires regular files without links: %q", path)
+				return fmt.Errorf("parity scratch requires regular files without links: %q", path)
 			}
 			return nil
 		})
@@ -116,6 +121,14 @@ func (s paritySandbox) validate(cwd string, env, args []string) error {
 		return errors.New("parity default database directory must be empty")
 	}
 	return nil
+}
+
+func (s paritySandbox) parityEnvironment(args []string) []string {
+	env := s.environment()
+	if allowedParityDoctor(s, args) {
+		env = append(env, "PATH="+filepath.Join(s.root, doctorStubDirectory))
+	}
+	return env
 }
 
 func TestMain(m *testing.M) {
@@ -233,7 +246,7 @@ func observeParity(t *testing.T, sandbox paritySandbox, executable string, args 
 	if !filepath.IsAbs(executable) {
 		t.Fatalf("expected an absolute parity executable path: %q", executable)
 	}
-	env := sandbox.environment()
+	env := sandbox.parityEnvironment(args)
 	if err := sandbox.validate(sandbox.root, env, args); err != nil {
 		t.Fatal(err)
 	}
