@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/himkt/cafleet/internal/config"
 )
 
 func installPromptHook(agent, skillsDir, executable string) error {
@@ -52,7 +54,7 @@ func promptHookJSON(agent, executable string) ([]byte, error) {
 	if !utf8.ValidString(canonical) || strings.ContainsAny(canonical, "\r\n") {
 		return nil, errors.New("hook executable requires a single-line UTF-8 path")
 	}
-	quoted := hookShellWord(canonical)
+	quoted := config.ShellWord(canonical)
 	command := `[ "$CAFLEET_LOOKUP_EXE" = ` + quoted + ` ] || exit 0; exec ` + quoted + ` internal-lookup ` + agent
 	encoded, err := json.Marshal(command)
 	if err != nil {
@@ -60,16 +62,6 @@ func promptHookJSON(agent, executable string) ([]byte, error) {
 	}
 	config := append([]byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":`), encoded...)
 	return append(config, `,"timeout":2}]}]}}`+"\n"...), nil
-}
-
-func hookShellWord(value string) string {
-	const punctuation = "_./:~@%+=,-"
-	if strings.IndexFunc(value, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune(punctuation, r))
-	}) == -1 {
-		return value
-	}
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 func publishPromptHook(target string, config []byte, createTemp func(string, string) (*os.File, error), publish func(string, string) error) (err error) {

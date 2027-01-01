@@ -561,7 +561,7 @@ func submissionBusyError(status string, inputID *int64, explicit *string) error 
 	if inputID != nil {
 		message += "; inspect the result with cafleet input show " + strconv.FormatInt(*inputID, 10) + " --json"
 		if explicit != nil {
-			message += " --database-url '" + strings.ReplaceAll(*explicit, "'", `'\''`) + "'"
+			message += " --database-url " + config.ShellWord(*explicit)
 		}
 	}
 	return errors.New(message)

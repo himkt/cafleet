@@ -3,7 +3,6 @@ package doctor
 import (
 	"fmt"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -113,20 +112,7 @@ func doctorDatabaseOption(databaseURL string, explicit bool) string {
 	if !explicit {
 		return ""
 	}
-	return " --database-url " + doctorShellWord(databaseURL)
-}
-
-func doctorShellWord(value string) string {
-	if strings.ContainsAny(value, "\r\n") {
-		escape := strings.NewReplacer(`\`, `\\`, `'`, `\'`, "\r", `\r`, "\n", `\n`)
-		return "$'" + escape.Replace(value) + "'"
-	}
-	if value != "" && strings.IndexFunc(value, func(c rune) bool {
-		return !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("_./:~@%+=,-", c))
-	}) == -1 {
-		return value
-	}
-	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+	return " --database-url " + config.ShellWord(databaseURL)
 }
 
 func doctorSelectsDefaultDatabase(canonicalPath string) bool {
