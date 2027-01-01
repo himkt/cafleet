@@ -30,7 +30,6 @@ type RelayTransportOptions struct {
 	Input, Output     *os.File
 	Diagnostics       io.Writer
 	Native            *exec.Cmd
-	AttachmentRoot    string
 	ResolveAttachment func(context.Context, host.ProcessIdentity, []string, string, storage.Identity) (*RelayAttachment, error)
 }
 
@@ -96,9 +95,6 @@ func RunRelayTransport(ctx context.Context, options RelayTransportOptions) (_ in
 	}
 	if err := ctx.Err(); err != nil {
 		return 1, err
-	}
-	if options.AttachmentRoot == "" {
-		options.AttachmentRoot = attachmentRoot
 	}
 	outer, err := terminal.NewAttachedTerminal(options.Input)
 	if err != nil {
@@ -197,7 +193,7 @@ func (relay *nativeRelayHost) receiveAttachments(wake <-chan os.Signal) {
 			return
 		case <-wake:
 			ctx, cancel := context.WithTimeout(relay.ctx, attachmentRequestBudget)
-			_, err := receiveBoundedRequest(ctx, relay.options.AttachmentRoot, attachmentReceiveBudget, func(agent string, database storage.Identity) error {
+			_, err := receiveBoundedRequest(ctx, func(agent string, database storage.Identity) error {
 				request := relayRequest{ctx: ctx, agent: agent, database: database, result: make(chan error, 1)}
 				select {
 				case <-ctx.Done():

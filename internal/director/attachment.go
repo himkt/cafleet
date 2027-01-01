@@ -30,25 +30,14 @@ const (
 	attachmentLimit         = 8192
 )
 
-func RequestAttachment(runner host.ProcessIdentity, agent string, conn *sqlite3.Conn) error {
+func RequestAttachment(runner host.ProcessIdentity, agent string, conn *sqlite3.Conn) (err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), attachmentRequestBudget)
-	defer cancel()
-	return requestAttachment(ctx, attachmentRoot, runner, agent, conn, wakeAttachmentRunner)
-}
-
-func requestAttachment(ctx context.Context, root string, runner host.ProcessIdentity, agent string,
-	conn *sqlite3.Conn, notify func(host.ProcessIdentity) error,
-) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, attachmentRequestBudget)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !attachmentAgent(agent) {
 		return fmt.Errorf("unsupported Director attachment agent %q", agent)
-	}
-	if notify == nil {
-		return errors.New("Director attachment requires a notifier")
 	}
 	if err := checkAttachmentRunner(runner); err != nil {
 		return err
@@ -60,7 +49,7 @@ func requestAttachment(ctx context.Context, root string, runner host.ProcessIden
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	dir, err := attachmentPath(root, runner)
+	dir, err := attachmentPath(runner)
 	if err != nil {
 		return err
 	}
@@ -104,7 +93,7 @@ func requestAttachment(ctx context.Context, root string, runner host.ProcessIden
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := notify(runner); err != nil {
+	if err := wakeAttachmentRunner(runner); err != nil {
 		return err
 	}
 	stream, err := listener.AcceptUnix()
@@ -118,7 +107,7 @@ func requestAttachment(ctx context.Context, root string, runner host.ProcessIden
 	return exchangeAttachment(ctx, stream, body)
 }
 
-func receiveBoundedRequest(ctx context.Context, root string, readBudget time.Duration, attach func(agent string, database storage.Identity) error) (_ bool, err error) {
+func receiveBoundedRequest(ctx context.Context, attach func(agent string, database storage.Identity) error) (_ bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -129,7 +118,7 @@ func receiveBoundedRequest(ctx context.Context, root string, readBudget time.Dur
 	if process == nil || process.Zombie {
 		return false, errors.New("current Director process generation is unavailable")
 	}
-	dir, err := attachmentPath(root, process.Identity)
+	dir, err := attachmentPath(process.Identity)
 	if err != nil {
 		return false, err
 	}
@@ -174,14 +163,12 @@ func receiveBoundedRequest(ctx context.Context, root string, readBudget time.Dur
 		return false, err
 	}
 	defer stop()
-	if readBudget > 0 {
-		deadline := time.Now().Add(readBudget)
-		if overall, ok := ctx.Deadline(); ok && overall.Before(deadline) {
-			deadline = overall
-		}
-		if err := stream.SetReadDeadline(deadline); err != nil {
-			return false, err
-		}
+	deadline := time.Now().Add(attachmentReceiveBudget)
+	if overall, ok := ctx.Deadline(); ok && overall.Before(deadline) {
+		deadline = overall
+	}
+	if err := stream.SetReadDeadline(deadline); err != nil {
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -315,12 +302,12 @@ func checkAttachmentRunner(runner host.ProcessIdentity) error {
 	return nil
 }
 
-func attachmentPath(root string, runner host.ProcessIdentity) (string, error) {
-	if !filepath.IsAbs(root) || runner.PID <= 0 || runner.StartIdentity == "" ||
+func attachmentPath(runner host.ProcessIdentity) (string, error) {
+	if runner.PID <= 0 || runner.StartIdentity == "" ||
 		strings.ContainsAny(runner.StartIdentity, "/\x00") {
 		return "", errors.New("invalid Director attachment path identity")
 	}
-	return filepath.Join(root, fmt.Sprintf("cafleet-%d-%d-%s", os.Geteuid(), runner.PID, runner.StartIdentity)), nil
+	return filepath.Join(attachmentRoot, fmt.Sprintf("cafleet-%d-%d-%s", os.Geteuid(), runner.PID, runner.StartIdentity)), nil
 }
 
 func attachmentPrivateDirectory(info os.FileInfo) bool {

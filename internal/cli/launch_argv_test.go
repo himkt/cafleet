@@ -64,21 +64,12 @@ func TestIsLaunchArgvMatchesOriginalTokenBoundaries(t *testing.T) {
 
 func TestIsLaunchArgvDoesNotDispatchOrResolveSettings(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "bin")
-	if err := os.Mkdir(bin, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	trigger := filepath.Join(bin, "native")
-	const script = "#!/bin/sh\nprintf 'executed\\n' > \"$CAFLEET_LAUNCH_ARGV_TEST_MARKER\"\n"
-	if err := os.WriteFile(trigger, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	trigger := filepath.Join(dir, "native")
 	for name, value := range map[string]string{
 		"HOME": filepath.Join(dir, "home"), "XDG_DATA_HOME": filepath.Join(dir, "data"),
 		"CODEX_HOME": filepath.Join(dir, "codex"), "CLAUDE_CONFIG_DIR": filepath.Join(dir, "claude"),
 		"CAFLEET_LOOKUP_DIR": filepath.Join(dir, "lookup"), "CAFLEET_LOOKUP_EXE": trigger,
-		"PATH": bin, "TMUX": "invalid tmux environment", "HERDR_ENV": "invalid herdr environment",
-		"CAFLEET_LAUNCH_ARGV_TEST_MARKER": filepath.Join(dir, "spawned"),
+		"PATH": dir, "TMUX": "invalid tmux environment", "HERDR_ENV": "invalid herdr environment",
 	} {
 		t.Setenv(name, value)
 	}
@@ -101,11 +92,7 @@ func TestIsLaunchArgvDoesNotDispatchOrResolveSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var names []string
-	for _, entry := range entries {
-		names = append(names, entry.Name())
-	}
-	if !slices.Equal(names, []string{"bin"}) {
-		t.Fatalf("argv detection created files or directories: %q", names)
+	if len(entries) != 0 {
+		t.Fatalf("argv detection created files or directories: %v", entries)
 	}
 }

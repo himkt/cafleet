@@ -10,7 +10,8 @@ import (
 )
 
 type Multiplexer interface {
-	pressMux
+	CheckKeyTarget(pane string, placement broker.Placement, deadline time.Time) error
+	SendKeys(pane string, keys mux.PressKeys, deadline time.Time) error
 	mux.PaneReader
 	mux.PaneControl
 	PaneProcess(pane string) (*int64, error)
