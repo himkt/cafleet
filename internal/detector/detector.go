@@ -322,6 +322,7 @@ func InspectComposer(backend string, view View, ctx ComposerContext) (ComposerIn
 	return inspectComposer(backend, view, ctx, nil)
 }
 
+// CompareNotification checks the composer after staging and before submission. The complete outcome establishes equality.
 func CompareNotification(backend string, view View, source, literal string) (string, error) {
 	ctx := ComposerContext{Source: source, Phase: "pre_submit", Operation: "prompt", FitCols: view.Screen.Cols}
 	inspection, err := inspectComposer(backend, view, ctx, &literal)

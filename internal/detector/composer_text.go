@@ -244,7 +244,11 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 	}
 	joined := result.String()
 	unprovenWrap := paintedWidth < width && len(rows) > 1
-	if notification && !notificationDraftVisible(backend, rows, edit.clipped || scrolled, unprovenWrap) {
+	opaqueOffset := -1
+	if notification && backend == "codex" {
+		opaqueOffset = strings.Index(joined, "[Pasted ")
+	}
+	if notification && !notificationDraftVisible(rows, opaqueOffset, edit.clipped || scrolled, unprovenWrap) {
 		return nil
 	}
 	visible := []Segment{{Kind: "text", Items: appendTextItems(nil, joined, 0, breaks)}}
@@ -258,19 +262,24 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 	}}
 }
 
-func notificationDraftVisible(backend string, rows []payloadRow, clipped, unprovenWrap bool) bool {
+func notificationDraftVisible(rows []payloadRow, opaqueOffset int, clipped, unprovenWrap bool) bool {
 	var hasText bool
+	offset := 0
 	for i, row := range rows {
 		if i > 0 {
 			previous := rows[i-1]
 			if unprovenWrap || previous.text != "" && row.text != "" && !previous.wrapped {
 				return false
 			}
-			hasText = hasText || previous.text == "" || row.text == ""
+			if previous.text == "" || row.text == "" {
+				offset++
+				hasText = true
+			}
 		}
-		visible, opaque := row.text, false
-		if backend == "codex" {
-			visible, _, opaque = strings.Cut(visible, "[Pasted ")
+		visible := row.text
+		opaque := opaqueOffset >= offset && opaqueOffset <= offset+len(visible)
+		if opaque {
+			visible = visible[:opaqueOffset-offset]
 		}
 		if text := strings.TrimLeftFunc(visible, unicode.IsSpace); text != "" {
 			return text[0] != '/' && text[0] != '!'
@@ -279,6 +288,7 @@ func notificationDraftVisible(backend string, rows []payloadRow, clipped, unprov
 			return false
 		}
 		hasText = hasText || visible != ""
+		offset += len(row.text)
 	}
 	last := rows[len(rows)-1]
 	return hasText && !clipped && !unprovenWrap && last.paintedRemaining > 0 && !last.wrapped
