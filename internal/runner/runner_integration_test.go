@@ -203,7 +203,7 @@ func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
 	expired := control.InputRequest{Kind: "submit_prompt", Identity: started.Identity, ExpiresAtMonoNS: 1,
 		OperationKey: "prompt:expired-integration", Literal: "expired input must stay off the PTY"}
 	_, err = runnerIntegrationInputReply(t, f.paths.ControlSocket, expired)
-	if err == nil || err.Error() != "operation exceeded its deadline" {
+	if err == nil || err.Error() != "runner control: operation exceeded its deadline" {
 		t.Fatalf("expired submission error = %v", err)
 	}
 	if count := runnerIntegrationCountInputRows(t, f.creator, f.run.RunID); count != 0 {
