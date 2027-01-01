@@ -63,6 +63,19 @@ func TestScreenReplay(t *testing.T) {
 			},
 		},
 		{
+			name: "heart emoji promotion at bottom right", rows: 2, cols: 4,
+			operations: []screenOperation{feed("xx\n\rABC\u2764\ufe0f")},
+			check: func(t *testing.T, frame Snapshot, _ []string, _ []int) {
+				last := frame.Cells[0][3]
+				below := frame.Cells[1][0]
+				if frame.Contents != "ABC\u2764\ufe0f" || frame.CursorRow != 1 || frame.CursorCol != 2 ||
+					last.Contents != "\u2764\ufe0f" || !last.Wide || frame.Wrapped[0] || below != (Cell{}) {
+					t.Errorf("bottom-right promotion differs: cursor (%d, %d), text %q, edge %+v, below %+v, wrapped %v",
+						frame.CursorRow, frame.CursorCol, frame.Contents, last, below, frame.Wrapped[0])
+				}
+			},
+		},
+		{
 			name: "wide-cell insert and indexed styles", rows: 2, cols: 6,
 			operations: []screenOperation{
 				feed("\x1b[1;3;4;7;31;44m界\x1b[0;32mZ"),
