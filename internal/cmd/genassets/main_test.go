@@ -15,9 +15,16 @@ import (
 	"testing"
 )
 
+const (
+	testVersionMirrorPath        = "cmd/cafleet/version.go"
+	testVersionMirrorHeader      = "package main\n\n"
+	testVersionMirrorDeclaration = "const versionMajor, versionMinor, versionPatch"
+)
+
 func TestGenerate(t *testing.T) {
 	inputs := []assetFixture{
-		{"VERSION", "12.3.40\n"},
+		{"VERSION", "12.0.40\n"},
+		{testVersionMirrorPath, testVersionMirrorHeader + testVersionMirrorDeclaration + " = 12, 0, 40\n"},
 		{"assets/schema.sql", "-- café\r\nCREATE TABLE x (name TEXT);\n"},
 		{"assets/skills/_branch/inner/_leaf.txt", "line\n\"quoted\"\\\t"},
 		{"assets/skills/_branch.txt", "sort before slash"},
@@ -61,6 +68,7 @@ func TestGenerate(t *testing.T) {
 		t.Errorf("generated package = %q, want cafleet", file.Name.Name)
 	}
 	values := make(map[string]ast.Expr)
+	untypedConstants := make(map[string]ast.Expr)
 	for _, decl := range file.Decls {
 		group, ok := decl.(*ast.GenDecl)
 		if !ok {
@@ -68,13 +76,30 @@ func TestGenerate(t *testing.T) {
 		}
 		for _, spec := range group.Specs {
 			value, ok := spec.(*ast.ValueSpec)
-			if ok && len(value.Names) == 1 && len(value.Values) == 1 {
-				values[value.Names[0].Name] = value.Values[0]
+			if !ok || len(value.Names) != len(value.Values) {
+				continue
+			}
+			for i, name := range value.Names {
+				values[name.Name] = value.Values[i]
+				if group.Tok == token.CONST && value.Type == nil {
+					untypedConstants[name.Name] = value.Values[i]
+				}
 			}
 		}
 	}
 	for _, want := range []assetFixture{
-		{"Version", "12.3.40"},
+		{"VersionMajor", "12"},
+		{"VersionMinor", "0"},
+		{"VersionPatch", "40"},
+	} {
+		value := untypedConstants[want.path]
+		literal, ok := value.(*ast.BasicLit)
+		if !ok || literal.Kind != token.INT || literal.Value != want.content {
+			t.Errorf("%s = %v, want untyped integer constant %s", want.path, value, want.content)
+		}
+	}
+	for _, want := range []assetFixture{
+		{"Version", "12.0.40"},
 		{"SchemaSQL", "-- café\r\nCREATE TABLE x (name TEXT);\n"},
 	} {
 		if got := generatedString(t, values[want.path]); got != want.content {
@@ -142,13 +167,72 @@ func TestGenerateRejectsInvalidReleaseInput(t *testing.T) {
 }
 
 func TestGenerateRejectsMissingInputs(t *testing.T) {
-	for _, path := range []string{"VERSION", "assets/schema.sql", "assets/extensions"} {
+	for _, path := range []string{"VERSION", testVersionMirrorPath, "assets/schema.sql", "assets/extensions"} {
 		t.Run(path, func(t *testing.T) {
 			root := writeAssetFixture(t, validAssetFixture())
 			if err := os.RemoveAll(filepath.Join(root, path)); err != nil {
 				t.Fatal(err)
 			}
 			assertGenerationFails(t, root)
+		})
+	}
+}
+
+func TestGenerateRejectsInvalidVersionMirror(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		source string
+	}{
+		{"missing declaration", testVersionMirrorHeader},
+		{"wrong package", "package cafleet\n" + testVersionMirrorDeclaration + " = 1, 2, 3\n"},
+		{"wrong name order", testVersionMirrorHeader + "const versionMinor, versionMajor, versionPatch = 2, 1, 3\n"},
+		{"typed constants", testVersionMirrorHeader + testVersionMirrorDeclaration + " int = 1, 2, 3\n"},
+		{"non-decimal literal", testVersionMirrorHeader + testVersionMirrorDeclaration + " = 0x1, 2, 3\n"},
+		{"computed value", testVersionMirrorHeader + testVersionMirrorDeclaration + " = 0+1, 2, 3\n"},
+		{"extra value", testVersionMirrorHeader + testVersionMirrorDeclaration + " = 1, 2, 3, 4\n"},
+		{"duplicate declaration", testVersionMirrorHeader + testVersionMirrorDeclaration + " = 1, 2, 3\n" + testVersionMirrorDeclaration + " = 1, 2, 3\n"},
+		{"syntax error", testVersionMirrorHeader + testVersionMirrorDeclaration + " = 1, 2,\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := writeAssetFixture(t, validAssetFixture())
+			writeAssetFile(t, root, assetFixture{testVersionMirrorPath, test.source})
+			assertGenerationFails(t, root)
+		})
+	}
+}
+
+func TestWriteGeneratedPreservesOutputOnVersionMirrorMismatch(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		values string
+	}{
+		{"major", "4, 2, 3"},
+		{"minor", "1, 0, 3"},
+		{"patch", "1, 2, 4"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := writeAssetFixture(t, validAssetFixture())
+			path := filepath.Join(root, "cafleet_generated.go")
+			if err := writeGenerated(root); err != nil {
+				t.Fatalf("publish with matching versions: %v", err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeAssetFile(t, root, assetFixture{testVersionMirrorPath, testVersionMirrorHeader + testVersionMirrorDeclaration + " = " + test.values + "\n"})
+			writeAssetFile(t, root, assetFixture{"assets/skills/entry.txt", "updated skill"})
+
+			if err := writeGenerated(root); err == nil {
+				t.Error("publication succeeded with a version mirror mismatch")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, before) {
+				t.Error("version mirror mismatch changed the published output")
+			}
 		})
 	}
 }
@@ -208,6 +292,7 @@ type assetFixture struct {
 func validAssetFixture() []assetFixture {
 	return []assetFixture{
 		{"VERSION", "1.2.3\n"},
+		{testVersionMirrorPath, testVersionMirrorHeader + testVersionMirrorDeclaration + " = 1, 2, 3\n"},
 		{"assets/schema.sql", "CREATE TABLE x (id INT);\n"},
 		{"assets/skills/entry.txt", "skill"},
 		{"assets/presets/entry.txt", "preset"},
