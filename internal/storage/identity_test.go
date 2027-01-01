@@ -74,6 +74,44 @@ func TestIdentitySameUsesAllFourFields(t *testing.T) {
 	}
 }
 
+func TestReadIdentityCapturesCanonicalFileAndDurableInstance(t *testing.T) {
+	writer, path := initializedFile(t)
+	execSQL(t, writer, "UPDATE runtime_database_identity SET instance_id='"+identityFixture+"'")
+	alias := filepath.Join(t.TempDir(), "alias.db")
+	if err := os.Symlink(path, alias); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadIdentity(openConn(t, alias))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := readFileIdentity(t, canonical, identityFixture)
+	if !got.Same(want) || got.CanonicalPath() != canonical || got.InstanceID != identityFixture {
+		t.Fatalf("ReadIdentity through symlink = %+v, want %+v", got, want)
+	}
+}
+
+func TestReadIdentityRejectsInvalidDurableRecords(t *testing.T) {
+	for _, tc := range []struct{ name, change string }{
+		{"missing instance", "DELETE FROM runtime_database_identity"},
+		{"invalid hexadecimal text", "UPDATE runtime_database_identity SET instance_id='g123456789abcdef0123456789abcdef'"},
+		{"valid hexadecimal bytes stored as BLOB", "UPDATE runtime_database_identity SET instance_id=CAST(instance_id AS BLOB)"},
+		{"valid instance in a prior release", "UPDATE cafleet_database SET cafleet_version='" + incompatibleVersion + "'"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := initializedFile(t)
+			execSQL(t, conn, "PRAGMA ignore_check_constraints=ON; "+tc.change+"; PRAGMA ignore_check_constraints=OFF")
+			if got, err := ReadIdentity(conn); err == nil {
+				t.Fatalf("ReadIdentity accepted %s: %+v", tc.name, got)
+			}
+		})
+	}
+}
+
 func TestIdentityCheckFileRejectsDisplacedHandleAfterByteIdenticalReplacement(t *testing.T) {
 	retained, path := initializedFile(t)
 	canonical, err := filepath.EvalSymlinks(path)
@@ -113,9 +151,15 @@ func TestIdentityCheckFileRejectsDisplacedHandleAfterByteIdenticalReplacement(t 
 	if err := replacementIdentity.CheckFile(retained); err == nil {
 		t.Fatal("displaced connection passed with the replacement's file identity")
 	}
+	if got, err := ReadIdentity(retained); err == nil {
+		t.Fatalf("ReadIdentity accepted the displaced handle: %+v", got)
+	}
 	fresh := openConn(t, canonical)
 	checkValue(t, retained, instanceQuery, instance)
 	checkValue(t, fresh, instanceQuery, instance)
+	if got, err := ReadIdentity(fresh); err != nil || !got.Same(replacementIdentity) {
+		t.Fatalf("ReadIdentity on replacement = (%+v, %v), want %+v", got, err, replacementIdentity)
+	}
 	if err := replacementIdentity.CheckFile(fresh); err != nil {
 		t.Fatalf("fresh connection to matching replacement: %v", err)
 	}
