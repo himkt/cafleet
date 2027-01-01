@@ -107,7 +107,7 @@ func eventInputJSON(id *int64) jsontext.Value {
 
 func (input InputOperation) verifyPublished(published eventDelivery, stage string, cause *StopCause) error {
 	selectionMatches := equalEventText(published.Method, input.DeliveryMethod) && equalEventText(published.Reason, input.DeliveryReason)
-	status, firstStage, err := input.firstDelivery(stage)
+	status, firstStage, err := input.FirstDelivery(stage)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func (input InputOperation) verifyPublished(published eventDelivery, stage strin
 	return eventInvalid("payload_json.delivery", "delivery must match the input receipt's settled result")
 }
 
-func (input InputOperation) firstDelivery(stage string) (DeliveryStatus, string, error) {
+func (input InputOperation) FirstDelivery(stage string) (DeliveryStatus, string, error) {
 	switch {
 	case input.StopCause != nil:
 		if input.DeliveryMethod == nil {

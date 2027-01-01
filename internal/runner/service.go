@@ -228,6 +228,7 @@ func (s *memberService) initRunning(started control.StartedReply, size terminal.
 	if err != nil {
 		return err
 	}
+	s.events.enqueueStoppedResults = s.enqueueStoppedResults
 	s.control, err = s.handshake.takeRunningControl()
 	return err
 }
@@ -298,7 +299,7 @@ func (s *memberService) compensateStartup() error {
 	if eventsErr != nil {
 		outcome.Fail(eventsErr.Error())
 	}
-	recordErr := s.events.RecordCleanup(outcome, deadlines.StorageDeadline())
+	recordErr := s.events.RecordCleanup(outcome, deadlines.StorageDeadline(), s.handshake.runLock, nil)
 	if len(outcome.Diagnostics) != 0 {
 		return errors.Join(errors.New(strings.Join(outcome.Diagnostics, "; ")), recordErr)
 	}
@@ -309,9 +310,12 @@ func (s *memberService) finishRunning() (lifecycle.ShutdownOutcome, error) {
 	deadlines := s.selectShutdown(time.Now())
 	s.input.gateShutdown(deadlines.StorageDeadline())
 	outcome := RunLiveShutdown(s.process, s.transport, s.outer, s.events, s.events, deadlines, s.nativeExit)
-	recordErr := s.events.RecordCleanup(outcome, deadlines.StorageDeadline())
+	preview := &servicePreviewRetirement{
+		run: s.run, placement: s.placement, attempt: s.input.preview.RetirementEvidence(),
+	}
+	recordErr := s.events.RecordCleanup(outcome, deadlines.StorageDeadline(), s.handshake.runLock, preview)
 	if recordErr != nil {
-		outcome.Fail(recordErr.Error())
+		outcome.Fail("cleanup evidence pending: " + recordErr.Error())
 	}
 	reply := control.ShutdownReply{CleanupState: outcome.CleanupState, Diagnostics: outcome.Diagnostics}
 	if exit := outcome.NativeExit; exit != nil {

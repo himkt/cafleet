@@ -86,7 +86,8 @@ func ValidateRecoveryCompletion(expected broker.RunRecord, result RecoveryComple
 	return nil
 }
 
-func stableRunIdentityEqual(a, b broker.RunRecord) bool {
+// SameStableRunIdentity compares a runner binding across changes to its status and diagnostics.
+func SameStableRunIdentity(a, b broker.RunRecord) bool {
 	return a.RunID == b.RunID && a.MemberID == b.MemberID && a.FleetID == b.FleetID &&
 		a.DirectorMemberID == b.DirectorMemberID && a.Backend == b.Backend && a.LaunchNonce == b.LaunchNonce &&
 		a.RuntimePath == b.RuntimePath && sameRecoveryOwner(a, b) &&
@@ -95,6 +96,10 @@ func stableRunIdentityEqual(a, b broker.RunRecord) bool {
 		sameRecoveryJSON(string(a.RunLockIdentityJSON), string(b.RunLockIdentityJSON)) &&
 		sameRecoveryValue(a.RunnerPID, b.RunnerPID) && sameRecoveryValue(a.RunnerStartIdentity, b.RunnerStartIdentity) &&
 		sameRecoveryValue(a.ChildPID, b.ChildPID) && sameRecoveryValue(a.ChildStartIdentity, b.ChildStartIdentity)
+}
+
+func stableRunIdentityEqual(a, b broker.RunRecord) bool {
+	return SameStableRunIdentity(a, b)
 }
 
 func sameRecoveryOwner(a, b broker.RunRecord) bool {

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"time"
 
+	"github.com/himkt/cafleet/internal/artifact"
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/control"
 	"github.com/himkt/cafleet/internal/detector"
@@ -25,18 +27,20 @@ const (
 )
 
 type serviceEvents struct {
-	run         broker.RunRecord
-	controller  *ObservationController
-	writer      *ObservationWriter
-	latest      ObservationFrame
-	drafts      []TransitionDraft
-	terminal    []TransitionDraft
-	gapReason   ObservationFailure
-	unsavedGap  uint64
-	sealed      bool
-	shutdown    atomic.Pointer[time.Time]
-	diagnostics serviceDiagnostics
-	flushing    *serviceDiagnosticRequest
+	run                   broker.RunRecord
+	controller            *ObservationController
+	writer                *ObservationWriter
+	latest                ObservationFrame
+	drafts                []TransitionDraft
+	delivery              []TransitionDraft
+	terminal              []TransitionDraft
+	enqueueStoppedResults func(time.Time) error
+	gapReason             ObservationFailure
+	unsavedGap            uint64
+	sealed                bool
+	shutdown              atomic.Pointer[time.Time]
+	diagnostics           serviceDiagnostics
+	flushing              *serviceDiagnosticRequest
 
 	wake     chan struct{}
 	progress chan struct{}
@@ -52,6 +56,14 @@ type serviceCleanupRequest struct {
 	deadline    time.Time
 	reply       chan error
 	diagnostics serviceDiagnostics
+	lock        *artifact.RunLock
+	preview     *servicePreviewRetirement
+}
+
+type servicePreviewRetirement struct {
+	run       broker.RunRecord
+	placement broker.Placement
+	attempt   *broker.PreviewAttempt
 }
 
 type serviceDiagnostics struct {
@@ -202,7 +214,7 @@ func (events *serviceEvents) completeDiagnosticFlush(err error) {
 
 func (events *serviceEvents) InputHealth() control.ObservationHealth {
 	status := events.writer.Status()
-	status.PendingCount += uint64(len(events.drafts))
+	status.PendingCount += uint64(len(events.drafts) + len(events.delivery))
 	health := events.controller.Health(status)
 	if events.gapReason != "" && status.Diagnostic == nil && !status.Fenced {
 		health.Diagnostic = new(string(events.gapReason))
@@ -251,6 +263,16 @@ func (events *serviceEvents) process(snapshot TransportSnapshot, poll bool) erro
 			return err
 		}
 		poll = false
+	}
+	ready, err = events.admitDrafts(&events.delivery)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		if newPaint {
+			return events.recordGap(ObservationSinkFailure, moment)
+		}
+		return nil
 	}
 	var update EpisodeUpdate
 	if poll {
@@ -334,7 +356,11 @@ func (events *serviceEvents) FinishEventsUntil(deadline time.Time, native *lifec
 	deadline = minServiceDeadline(deadline, *events.shutdown.Load())
 	if !events.sealed {
 		if native != nil && events.controller.started {
-			if err := events.stageExit(*native, previewStamp(time.Now())); err != nil {
+			if err := events.stageExit(*native, deadline); err != nil {
+				return events.eventCounts(err)
+			}
+		} else if events.enqueueStoppedResults != nil {
+			if err := events.enqueueStoppedResults(deadline); err != nil {
 				return events.eventCounts(err)
 			}
 		}
@@ -378,10 +404,15 @@ func (events *serviceEvents) admitFinalEvents() (bool, error) {
 			return false, err
 		}
 	}
+	ready, err = events.admitDrafts(&events.delivery)
+	if err != nil || !ready {
+		return false, err
+	}
 	return events.admitDrafts(&events.terminal)
 }
 
-func (events *serviceEvents) stageExit(native lifecycle.ChildExit, at string) error {
+func (events *serviceEvents) stageExit(native lifecycle.ChildExit, deadline time.Time) error {
+	at := previewStamp(time.Now())
 	evidence, err := broker.RunEvidence(events.run, "runner-lifecycle", events.latest.OutputSeq)
 	if err != nil {
 		return err
@@ -395,16 +426,23 @@ func (events *serviceEvents) stageExit(native lifecycle.ChildExit, at string) er
 		return err
 	}
 	events.controller.update = EpisodeUpdate{Visibility: update.Visibility, Eligibility: update.Eligibility}
-	events.terminal = append(update.Transitions, TransitionDraft{RunID: events.run.RunID, Kind: "runner_exited",
-		ObservedAt: at, EvidenceJSON: evidence, CauseJSON: cause})
+	events.terminal = append(events.terminal, update.Transitions...)
+	if events.enqueueStoppedResults != nil {
+		if err := events.enqueueStoppedResults(deadline); err != nil {
+			return err
+		}
+	}
+	events.terminal = append(events.terminal, TransitionDraft{RunID: events.run.RunID, Kind: "runner_exited",
+		ObservedAt: previewStamp(time.Now()), EvidenceJSON: evidence, CauseJSON: cause})
 	return nil
 }
 
 func (events *serviceEvents) eventCounts(err error) (uint64, uint64, error) {
-	return events.writer.Status().PendingCount + uint64(len(events.drafts)+len(events.terminal)), events.unsavedGap, err
+	return events.writer.Status().PendingCount + uint64(len(events.drafts)+len(events.delivery)+len(events.terminal)), events.unsavedGap, err
 }
 
-func (events *serviceEvents) RecordCleanup(outcome lifecycle.ShutdownOutcome, deadline time.Time) error {
+func (events *serviceEvents) RecordCleanup(outcome lifecycle.ShutdownOutcome, deadline time.Time,
+	lock *artifact.RunLock, preview *servicePreviewRetirement) error {
 	if cutoff := events.shutdown.Load(); cutoff != nil {
 		deadline = minServiceDeadline(deadline, *cutoff)
 	}
@@ -421,7 +459,10 @@ func (events *serviceEvents) RecordCleanup(outcome lifecycle.ShutdownOutcome, de
 		}
 	}
 	diagnostics := serviceDiagnostics{entries: slices.Clone(events.diagnostics.entries), dropped: events.diagnostics.dropped}
-	request := serviceCleanupRequest{outcome: outcome, deadline: deadline, reply: make(chan error, 1), diagnostics: diagnostics}
+	request := serviceCleanupRequest{
+		outcome: outcome, deadline: deadline, reply: make(chan error, 1), diagnostics: diagnostics,
+		lock: lock, preview: preview,
+	}
 	select {
 	case events.cleanup <- request:
 	case <-events.done:
@@ -457,7 +498,7 @@ func (events *serviceEvents) runWorker(ctx context.Context, conn *sqlite3.Conn, 
 		case <-ctx.Done():
 			return
 		case request := <-events.cleanup:
-			request.reply <- persistServiceCleanup(conn, run, request.outcome, request.diagnostics, request.deadline)
+			request.reply <- persistServiceCleanup(conn, run, request.outcome, request.diagnostics, request.deadline, request.lock, request.preview)
 		case request := <-events.flush:
 			now := time.Now()
 			deadline := now.Add(serviceEventAttempt)
@@ -522,7 +563,8 @@ func minServiceDeadline(a, b time.Time) time.Time {
 	return a
 }
 
-func persistServiceCleanup(conn *sqlite3.Conn, run broker.RunRecord, outcome lifecycle.ShutdownOutcome, diagnostics serviceDiagnostics, deadline time.Time) error {
+func persistServiceCleanup(conn *sqlite3.Conn, run broker.RunRecord, outcome lifecycle.ShutdownOutcome,
+	diagnostics serviceDiagnostics, deadline time.Time, lock *artifact.RunLock, preview *servicePreviewRetirement) error {
 	return storage.WithBudget(conn, deadline, func() (err error) {
 		tx, err := conn.BeginImmediate()
 		if err != nil {
@@ -537,17 +579,30 @@ func persistServiceCleanup(conn *sqlite3.Conn, run broker.RunRecord, outcome lif
 		if err != nil {
 			return err
 		}
+		if err := lock.Validate(conn, current.Owner()); err != nil {
+			return err
+		}
 		if current.ChildPID != nil && outcome.CleanupState == "complete" {
 			if err := requireServiceExit(conn, current, outcome.NativeExit); err != nil {
 				return err
 			}
 		}
 		at := previewStamp(time.Now())
+		retired, err := retireServicePreview(conn, current, preview)
+		if err != nil {
+			return err
+		}
 		if err := updateServiceCleanup(conn, current, outcome, at); err != nil {
 			return err
 		}
 		for _, detail := range outcome.Diagnostics {
 			diagnostics.merge(broker.RunnerDiagnosticEntry{Source: "shutdown", Message: broker.DiagnosticText(detail), FirstAt: at, LastAt: at, Count: 1})
+		}
+		if retired != nil {
+			diagnostics.entries = append(diagnostics.entries, broker.RunnerDiagnosticEntry{
+				Source: "preview_sweep", Message: fmt.Sprintf("message %d: reserved preview retired at runner shutdown", *retired),
+				FirstAt: at, LastAt: at, Count: 1,
+			})
 		}
 		if err := broker.PersistRunnerDiagnosticsInTransaction(conn, current, diagnostics.entries, diagnostics.dropped, at); err != nil {
 			return err
@@ -555,8 +610,46 @@ func persistServiceCleanup(conn *sqlite3.Conn, run broker.RunRecord, outcome lif
 		if err := current.DatabaseIdentity.CheckFile(conn); err != nil {
 			return err
 		}
+		if err := conn.GetInterrupt().Err(); err != nil {
+			return err
+		}
 		return tx.Commit()
 	})
+}
+
+func retireServicePreview(conn *sqlite3.Conn, run broker.RunRecord, preview *servicePreviewRetirement) (*int64, error) {
+	var attempt *broker.PreviewAttempt
+	if preview != nil && preview.attempt != nil {
+		if !lifecycle.SameStableRunIdentity(run, preview.run) {
+			return nil, errors.New("receipt current run identity changed")
+		}
+		if err := preview.validatePlacement(conn, run); err != nil {
+			return nil, err
+		}
+		attempt = preview.attempt
+	}
+	retired, err := broker.RetirePreview(conn, run.MemberID, attempt)
+	if err != nil || retired == nil {
+		return retired, err
+	}
+	if preview == nil {
+		return nil, errors.New("reserved preview requires a started Member")
+	}
+	if err := preview.validatePlacement(conn, run); err != nil {
+		return nil, err
+	}
+	return retired, nil
+}
+
+func (preview *servicePreviewRetirement) validatePlacement(conn *sqlite3.Conn, run broker.RunRecord) error {
+	member, err := broker.GetMember(conn, run.MemberID, run.FleetID)
+	if err != nil {
+		return err
+	}
+	if member == nil || !reflect.DeepEqual(member.Placement, preview.placement) {
+		return errors.New("preview member placement changed")
+	}
+	return nil
 }
 
 func updateServiceCleanup(conn *sqlite3.Conn, run broker.RunRecord, outcome lifecycle.ShutdownOutcome, at string) (err error) {

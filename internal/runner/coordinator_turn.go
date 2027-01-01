@@ -52,13 +52,16 @@ func (a *coordinatorAttempt) boundary() (time.Time, broker.StopCause) {
 		cutoff = cutoff.Add(-coordinatorWriteReserve)
 	}
 	if !a.draftBy.IsZero() && a.draftBy.Before(cutoff) {
+		if a.submission.draftObstacle != "" {
+			return a.draftBy, a.submission.draftObstacle
+		}
 		return a.draftBy, "composer_unreadable"
 	}
 	return cutoff, "deadline_expired"
 }
 
 func (c *InputCoordinator) CanEnterPreview() bool {
-	if c.active != nil || c.permission != nil || c.reconciliation != nil || c.closing || c.deferredFailure {
+	if c.active != nil || c.permission != nil || c.reconciliation != nil || c.closing || c.deferredFailure || c.deliveryResult != nil {
 		return false
 	}
 	var blocked bool
@@ -76,6 +79,9 @@ func (c *InputCoordinator) CanEnterPreview() bool {
 func (c *InputCoordinator) HousekeepQueue(deadline time.Time) error {
 	if c.previewReadError != nil {
 		return c.previewReadError
+	}
+	if err := c.FlushDeliveryResult(); err != nil {
+		return err
 	}
 	if a := c.active; a != nil && !a.deferred() && a.closeBy.IsZero() && (a.stop != "" || a.accepted) {
 		if _, err := c.PendingAttemptFailed(deadline, nil); err != nil {
@@ -118,7 +124,7 @@ func (c *InputCoordinator) HousekeepQueue(deadline time.Time) error {
 func (c *InputCoordinator) DeferredPreflight(deadline time.Time) (bool, error) {
 	a := c.active
 	if a == nil || !a.deferred() {
-		return c.closing || c.deferredFailure || c.reconciliation != nil, nil
+		return c.closing || c.deferredFailure || c.reconciliation != nil || c.deliveryResult != nil, nil
 	}
 	cutoff, cause := a.boundary()
 	if !a.closeBy.IsZero() {

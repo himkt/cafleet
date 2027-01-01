@@ -71,7 +71,7 @@ func (c *InputCoordinator) receivePermission(request control.InputRequest, obser
 		}
 		return c.permissionInspection(live, screen, classification, inspection)
 	}
-	if c.active != nil || c.permission != nil {
+	if c.active != nil || c.permission != nil || c.reconciliation != nil || c.deliveryResult != nil {
 		return c.permissionReply(request, authority.Reply{Status: authority.Held, Reason: "another programmatic input is pending"}, live.OutputSeq), nil
 	}
 	key := authority.AnswerKey{Decision: permissionValue(request.Decision), Choice: permissionValue(request.Choice)}

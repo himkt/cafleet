@@ -33,6 +33,7 @@ type coordinatorAttempt struct {
 	outputSequence         uint64
 	human, resize, gaps    uint64
 	verification, accepted bool
+	submission             submissionEvidence
 	stop                   broker.StopCause
 }
 
@@ -71,7 +72,8 @@ func (c *InputCoordinator) startDeferred(turn CoordinatorTurn, deadline time.Tim
 	if err != nil || blocked {
 		return err
 	}
-	if c.reconciliation != nil || c.closing || c.deferredFailure || c.writer.ValidateComposer(turn.Proof, deadline) != nil {
+	if c.reconciliation != nil || c.closing || c.deferredFailure || c.deliveryResult != nil ||
+		c.writer.ValidateComposer(turn.Proof, deadline) != nil {
 		return nil
 	}
 	view, ok := c.currentComposerView(turn)
@@ -103,13 +105,15 @@ func (c *InputCoordinator) startDeferred(turn CoordinatorTurn, deadline time.Tim
 	plan := c.agent.ComposerPlan(backend.ComposerOperation(head.receipt.Kind))
 	if reason := c.plainLimit(plan, view, head.literal); reason != "" {
 		change := broker.DeferredChange{Kind: broker.DeferredSettle, Reason: "plain_input_limit"}
-		if _, err := change.Apply(c.conn, c.options.Run.Owner(), head.receipt); err != nil {
+		settled, err := change.Apply(c.conn, c.options.Run.Owner(), head.receipt)
+		if err != nil {
 			return err
 		}
 		c.popQueue()
-		return nil
+		return c.queueDeliveryResult(settled, "zero_bytes")
 	}
 	if !inspection.Fits {
+		c.queue[0].tooSmallAtResize = new(c.options.Transport.ResizeGeneration())
 		return nil
 	}
 	change := broker.DeferredChange{Kind: broker.DeferredBegin}
@@ -205,46 +209,21 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		a.stop = "composer_unreadable"
 		if a.verification {
 			a.stop = "submit_unconfirmed"
+		} else if !a.draftBy.IsZero() && a.human != proof.HumanGeneration {
+			a.stop = "literal_mismatch"
 		}
 		return c.stopWithPasteClose(deadline)
 	}
 	view, ok := c.currentComposerView(turn)
 	if !ok {
+		a.submission.bare = nil
 		return nil, nil
 	}
 	if a.verification {
-		if !proof.ObservesChildOutputAfter(a.outputSequence) {
-			return nil, nil
-		}
-		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, nil)
-		if err != nil || !emptyCoordinatorComposer(inspection) || c.writer.ValidateComposer(proof, writeBy) != nil {
-			return nil, err
-		}
-		a.accepted = true
-		return c.finishInput(earlierCoordinatorDeadline(deadline, a.verifyBy))
+		return c.verifySubmission(turn, view, writeBy)
 	}
 	if !a.draftBy.IsZero() {
-		if !proof.ObservesChildOutputAfter(a.outputSequence) {
-			return nil, nil
-		}
-		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, coordinatorChunks(a.input.receipt.Kind, a.input.literal))
-		if err != nil {
-			return nil, err
-		}
-		switch {
-		case inspection.Guard == "interaction":
-			a.stop = "interaction_open"
-		case inspection.Clipped || inspection.Scrolled || inspection.Comparison == "partial" || inspection.Comparison == "complete" && !inspection.Fits:
-			a.stop = "composer_clipped"
-		case inspection.Comparison == "contradicts" || inspection.Comparison == "literal_with_trailing_newline":
-			a.stop = "literal_mismatch"
-		case inspection.Guard != "clear" || inspection.Comparison != "complete":
-			return nil, nil
-		}
-		if a.stop != "" {
-			return c.stopWithPasteClose(deadline)
-		}
-		return c.writeInput(turn, a.submit, writeBy, deadline, coordinatorSubmit)
+		return c.verifyStagedLiteral(turn, view, writeBy, deadline)
 	}
 	if a.offset == 0 {
 		if c.writer.ValidateComposer(proof, writeBy) != nil {
@@ -408,6 +387,9 @@ func (c *InputCoordinator) finishInput(deadline time.Time) (*control.InputReply,
 	}
 	reply := c.submission(input, a)
 	c.last, c.active = reply.Submission, nil
+	if err := c.queueDeliveryResult(input, reply.Submission.Stage); err != nil {
+		return nil, err
+	}
 	if a.deferred() {
 		return nil, nil
 	}
@@ -505,6 +487,7 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 	a.stage = "partial"
 	if g.stage == coordinatorSubmit && written == offered {
 		a.stage, a.verification = "submitted", true
+		a.submission.episodeBefore = currentSubmissionEpisode(g.turn.Observation.Ordered)
 		a.verifyBy = earlierCoordinatorDeadline(a.expires, g.coordinator.options.Now().Add(coordinatorConfirmWindow))
 	} else if g.stage == coordinatorLiteral {
 		a.offset += written

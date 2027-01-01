@@ -20,11 +20,14 @@ import (
 )
 
 type CoordinatorOptions struct {
-	Run         broker.RunRecord
-	Placement   broker.Placement
-	DatabaseURL string
-	Transport   *Transport
-	Now         func() time.Time
+	Run                    broker.RunRecord
+	Placement              broker.Placement
+	DatabaseURL            string
+	Transport              *Transport
+	Now                    func() time.Time
+	DeliveryStallBound     time.Duration
+	EnqueueDeliveryResult  func(broker.UnpublishedDeliveryResult) error
+	EnqueueDeliveryStalled func(inputID, blockedByInputID *int64, waitingSince time.Time) error
 }
 
 type CoordinatorObservation struct {
@@ -55,16 +58,28 @@ type InputCoordinator struct {
 	closing             bool
 	deferredFailure     bool
 	previewReadError    error
+	deliveryStage       retainedDeliveryStage
+	deliveryResult      *broker.UnpublishedDeliveryResult
+	deliveryResultError error
+	deliveryHead        deliveryWait
+	deliveryBlocker     deliveryWait
 }
 
 type coordinatorInput struct {
-	receipt broker.InputOperation
-	literal string
+	receipt          broker.InputOperation
+	literal          string
+	tooSmallAtResize *uint64
 }
 
 func NewInputCoordinator(conn *sqlite3.Conn, options CoordinatorOptions) (*InputCoordinator, error) {
 	if conn == nil || options.Transport == nil || options.Now == nil || options.Run.OwnerKind != "runner" {
 		return nil, errors.New("input coordinator requires a runner owner, database, transport and clock")
+	}
+	if options.DeliveryStallBound < 0 {
+		return nil, errors.New("input delivery stall bound must be positive")
+	}
+	if options.DeliveryStallBound == 0 {
+		options.DeliveryStallBound = defaultDeliveryStallBound
 	}
 	agent, ok := backend.Lookup(options.Run.Backend)
 	if !ok {
@@ -198,7 +213,8 @@ func (c *InputCoordinator) receiveInput(request control.InputRequest, observatio
 		return nil, err
 	}
 	var deferReason *string
-	if observation.PreviewOccupied || c.active != nil || c.permission != nil || c.reconciliation != nil || len(c.queue) > 0 || blocked {
+	if observation.PreviewOccupied || c.active != nil || c.permission != nil || c.reconciliation != nil ||
+		c.deliveryResult != nil || len(c.queue) > 0 || blocked {
 		deferReason = new("earlier_input")
 	} else {
 		inspection, err := c.inspectComposer(observation.View, kind, coordinatorChunks(kind, request.Literal))
@@ -227,6 +243,9 @@ func (c *InputCoordinator) receiveInput(request control.InputRequest, observatio
 	}
 	input := coordinatorInput{receipt: reservation.Input, literal: request.Literal}
 	if deferReason != nil {
+		if *deferReason == "composer_too_small" {
+			input.tooSmallAtResize = new(c.options.Transport.ResizeGeneration())
+		}
 		c.queue = append(c.queue, input)
 		return c.submission(reservation.Input, nil), nil
 	}

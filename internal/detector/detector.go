@@ -33,6 +33,13 @@ type ComposerInspection struct {
 	Observation             Observation
 	Guard, Comparison       string
 	Clipped, Scrolled, Fits bool
+	Submission              ComposerSubmissionEvidence
+}
+
+type ComposerSubmissionEvidence struct {
+	Occupancy, Layout                   string
+	EditableTop, EditableBottom         uint16
+	StructuralBare, DisjointInteraction bool
 }
 
 type AnswerMatch struct {
@@ -445,6 +452,19 @@ func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx Compos
 				}
 			}
 		}
+	}
+	occupancy := "unknown"
+	switch {
+	case suggestion:
+		occupancy = "suggestion"
+	case empty:
+		occupancy = "empty"
+	case draft:
+		occupancy = "draft"
+	}
+	result.Submission = ComposerSubmissionEvidence{
+		Occupancy: occupancy, Layout: edit.layout, EditableTop: top, EditableBottom: bottom,
+		StructuralBare: bareClear && (result.Guard == "clear" || disjoint), DisjointInteraction: disjoint,
 	}
 	if ctx.ExpectedChunks != nil {
 		result.Fits = r.literalFits(backend, ctx, edit, false)

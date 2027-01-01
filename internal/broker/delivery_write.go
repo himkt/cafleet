@@ -107,7 +107,7 @@ func projectDeliveryResult(conn *sqlite3.Conn, runID int64, raw jsontext.Value, 
 		if input.RunID != runID || input.DeferredAt == nil && input.StopCause == nil {
 			return false, eventInvalid("input_id", "delivery results describe this run's deferred or stopped ordinary inputs")
 		}
-		status, stage, err := input.firstDelivery(record.Stage)
+		status, stage, err := input.FirstDelivery(record.Stage)
 		if err != nil {
 			return false, err
 		}
@@ -213,7 +213,7 @@ func UnpublishedDeliveryResults(conn *sqlite3.Conn, runID int64) (results []Unpu
 		if err != nil {
 			return nil, err
 		}
-		status, stage, err := input.firstDelivery("unknown")
+		status, stage, err := input.FirstDelivery("unknown")
 		if err != nil {
 			return nil, err
 		}

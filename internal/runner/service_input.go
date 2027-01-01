@@ -42,6 +42,7 @@ type serviceInput struct {
 func newServiceInput(s *memberService) (*serviceInput, error) {
 	coordinator, err := NewInputCoordinator(s.conn, CoordinatorOptions{
 		Run: s.run, Placement: s.placement, DatabaseURL: s.databaseURL, Transport: s.transport, Now: s.Now,
+		EnqueueDeliveryResult: s.events.EnqueueDeliveryResult, EnqueueDeliveryStalled: s.events.EnqueueDeliveryStalled,
 	})
 	if err != nil {
 		return nil, err
@@ -284,7 +285,10 @@ func (s *memberService) AdvanceInput(proof *DrainedInput, deadline time.Time) (*
 }
 
 func (s *memberService) HousekeepQueue() error {
-	return s.input.coordinator.HousekeepQueue(s.Now().Add(memberInboxPeriod))
+	deadline := s.Now().Add(memberInboxPeriod)
+	housekeepErr := s.input.coordinator.HousekeepQueue(deadline)
+	waitErr := s.input.coordinator.TrackDeliveryWait(s.events.InputHealth(), deadline)
+	return errors.Join(housekeepErr, waitErr)
 }
 
 func (s *memberService) DeferredPreflight() (bool, error) {
@@ -436,7 +440,7 @@ func (s *memberService) trackPreviewChat(view detector.View, proof *DrainedInput
 	if generation, sequence, ok := s.transport.VerifiedManualSubmit(); ok &&
 		generation == s.transport.ManualSubmitGeneration() && generation > input.verifiedSubmit {
 		input.verifiedSubmit = generation
-		slot.phase, slot.boundary = previewAwaitClear, sequence
+		input.preview.ObserveManualSubmit(sequence)
 	}
 	if !input.coordinator.CanEnterPreview() || !view.CursorKnown || !view.AlternateScreenKnown || view.Screen.SynchronizedOutput {
 		s.InvalidatePreviewChat()

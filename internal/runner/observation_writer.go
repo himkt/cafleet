@@ -89,6 +89,18 @@ func (writer *ObservationWriter) NextSequence() (int64, error) {
 	return writer.nextSequence()
 }
 
+func (writer *ObservationWriter) pendingDeliveryKeys() map[deliveryEventKey]struct{} {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	keys := make(map[deliveryEventKey]struct{})
+	for _, transition := range writer.pending {
+		if key, ok := deliveryEventIdentity(transition.Kind, transition.CauseJSON); ok {
+			keys[key] = struct{}{}
+		}
+	}
+	return keys
+}
+
 func (writer *ObservationWriter) nextSequence() (int64, error) {
 	switch {
 	case writer.fenced:
