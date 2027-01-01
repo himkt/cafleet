@@ -18,14 +18,17 @@ import (
 )
 
 type PreviewOptions struct {
-	RecipientID int64
-	Source      string
-	Backend     backend.Agent
-	Framing     backend.LiteralFraming
-	DatabaseURL string
-	Placement   broker.Placement
-	Validate    func(conn *sqlite3.Conn) (bool, error)
-	Now         func() time.Time
+	RecipientID         int64
+	Source              string
+	Backend             backend.Agent
+	Framing             backend.LiteralFraming
+	DatabaseURL         string
+	Placement           broker.Placement
+	Validate            func(conn *sqlite3.Conn) (bool, error)
+	Now                 func() time.Time
+	Submitted           func(*sqlite3.Conn, int64, int64, string, time.Time) error
+	LookupDiagnostic    func(error)
+	PreparePasteCleanup func(deadline time.Time) (PreviewWriter, error)
 }
 
 type PreviewObservation struct {
@@ -41,6 +44,8 @@ type PreviewReport struct {
 }
 
 type PreviewWriter func(bytes []byte, deadline time.Time) (int, error)
+
+var ErrPreviewNotAttempted = errors.New("preview write was not attempted")
 
 type Preview struct {
 	conn      *sqlite3.Conn
@@ -279,6 +284,9 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 		}
 		slot.attempt.AttemptedAt = previewStamp(p.options.Now())
 		accepted, writeErr = child(frame, deadline)
+		if accepted == 0 && errors.Is(writeErr, ErrPreviewNotAttempted) {
+			writeErr = nil
+		}
 		switch {
 		case accepted < 0 || accepted > len(frame):
 			return fmt.Errorf("preview writer returned invalid byte count %d", accepted)
@@ -309,7 +317,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 			writeErr = io.ErrShortWrite
 		}
 		if p.options.Framing == "bracketed_paste" && p.conn.GetAutocommit() {
-			writeErr = errors.Join(writeErr, p.finishPreviewPaste(pane, frame, accepted, deadline, child))
+			writeErr = errors.Join(writeErr, p.finishPreviewPaste(pane, frame, accepted, deadline))
 		}
 		if err != nil {
 			return p.fencePreview(id, errors.Join(writeErr, err))
@@ -337,30 +345,47 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 	return reportPreview("draining", id), writeErr
 }
 
-func (p *Preview) finishPreviewPaste(pane *panelock.PaneLock, frame []byte, accepted int, deadline time.Time, child PreviewWriter) error {
+func (p *Preview) finishPreviewPaste(pane *panelock.PaneLock, frame []byte, accepted int, deadline time.Time) error {
 	if accepted < len(terminal.PasteStart) {
 		return errors.New("interrupted paste opening marker")
 	}
+	prepare := p.options.PreparePasteCleanup
+	if prepare == nil {
+		return errors.New("preview paste cleanup requires fresh write authority")
+	}
 	closing := terminal.PasteEnd[max(0, accepted-(len(frame)-len(terminal.PasteEnd))):]
-	return p.previewTransaction(deadline, pane, func() error {
-		for len(closing) != 0 {
-			if err := p.checkPreviewDeadline(deadline); err != nil {
-				return err
-			}
-			n, err := child([]byte(closing), deadline)
-			if n < 0 || n > len(closing) {
-				return fmt.Errorf("paste cleanup writer returned invalid byte count %d", n)
+	for len(closing) != 0 {
+		if err := p.checkPreviewDeadline(deadline); err != nil {
+			return err
+		}
+		writer, err := prepare(deadline)
+		if err != nil {
+			return err
+		}
+		if writer == nil {
+			return errors.New("paste cleanup requires a prepared writer")
+		}
+		var written int
+		err = p.previewTransaction(deadline, pane, func() error {
+			var err error
+			written, err = writer([]byte(closing), deadline)
+			if written < 0 || written > len(closing) {
+				return fmt.Errorf("paste cleanup writer returned invalid byte count %d", written)
 			}
 			if err != nil {
 				return err
 			}
-			if n == 0 {
+			if written == 0 {
 				return errors.New("closing bracketed paste made no progress")
 			}
-			closing = closing[n:]
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+		closing = closing[written:]
+	}
+	return nil
 }
 
 func (p *Preview) retryPreviewAccounting(slot *previewSlot, deadline time.Time) (_ PreviewReport, err error) {
@@ -416,7 +441,8 @@ func (p *Preview) submitPreview(slot *previewSlot, obs PreviewObservation, deadl
 		return reportPreview("pane_busy", id), err
 	}
 	defer func() { err = errors.Join(err, releasePreviewPane(pane)) }()
-	var writeErr error
+	var writeErr, lookupErr error
+	reason := "ready"
 	err = p.previewTransaction(deadline, pane, func() error {
 		recorded, err := p.confirmRecorded(slot)
 		if err != nil {
@@ -431,10 +457,18 @@ func (p *Preview) submitPreview(slot *previewSlot, obs PreviewObservation, deadl
 		bytes := p.plan.Submit()
 		var n int
 		n, writeErr = child(bytes, deadline)
+		if n == 0 && errors.Is(writeErr, ErrPreviewNotAttempted) {
+			writeErr = nil
+			reason = "draining"
+			return nil
+		}
 		slot.enterAttempts++
 		switch {
 		case n == len(bytes):
 			slot.phase, slot.boundary = previewAwaitClear, obs.ScreenSeq
+			if p.options.Submitted != nil {
+				lookupErr = p.options.Submitted(p.conn, p.options.RecipientID, id, slot.literal, p.options.Now())
+			}
 		case n == 0 && writeErr == nil:
 			if slot.enterAttempts == 2 {
 				slot.phase = previewDisarmed
@@ -447,13 +481,16 @@ func (p *Preview) submitPreview(slot *previewSlot, obs PreviewObservation, deadl
 		}
 		return nil
 	})
+	if lookupErr != nil && p.options.LookupDiagnostic != nil {
+		p.options.LookupDiagnostic(lookupErr)
+	}
 	if err != nil {
 		if transientPreviewStorage(err) && p.conn.GetAutocommit() {
 			return reportPreview("storage_unavailable", id), writeErr
 		}
 		return p.fencePreview(id, errors.Join(writeErr, err))
 	}
-	return reportPreview("ready", id), writeErr
+	return reportPreview(reason, id), writeErr
 }
 
 func releasePreviewPane(pane *panelock.PaneLock) error {

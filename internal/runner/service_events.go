@@ -465,7 +465,11 @@ func (events *serviceEvents) runWorker(ctx context.Context, conn *sqlite3.Conn, 
 				deadline = minServiceDeadline(deadline, *cutoff)
 			}
 			request.reply <- storage.WithBudget(conn, deadline, func() error {
-				return broker.PersistRunnerDiagnostics(conn, run.Owner(), request.batch.entries, request.batch.dropped, previewStamp(now))
+				err := broker.PersistRunnerDiagnostics(conn, run.Owner(), request.batch.entries, request.batch.dropped, previewStamp(now))
+				if interrupted := conn.GetInterrupt().Err(); interrupted != nil && errors.Is(err, sqlite3.INTERRUPT) {
+					return interrupted
+				}
+				return err
 			})
 		case <-events.wake:
 			events.stepWriter(ctx)

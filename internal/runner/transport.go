@@ -82,6 +82,7 @@ type Transport struct {
 
 	sequence, childSequence, resizeGeneration, turn uint64
 	humanGeneration, pointerGeneration              uint64
+	editorInputGeneration                           uint64
 	inputReceived, inputForwarded                   uint64
 	classifier                                      terminal.InputClassifier
 	lastPrefixByte                                  time.Time
@@ -118,6 +119,7 @@ func (t *Transport) PendingInputBytes() int         { return len(t.input) }
 func (t *Transport) PendingDisplayBytes() int       { return len(t.display) }
 func (t *Transport) HumanGeneration() uint64        { return t.humanGeneration }
 func (t *Transport) PointerGeneration() uint64      { return t.pointerGeneration }
+func (t *Transport) EditorInputGeneration() uint64  { return t.editorInputGeneration }
 func (t *Transport) ResizeGeneration() uint64       { return t.resizeGeneration }
 func (t *Transport) ManualSubmitGeneration() uint64 { return t.manualSubmitGeneration }
 
@@ -408,6 +410,12 @@ func (t *Transport) markManual() {
 	t.manualOutput = outputBoundary{t.sequence, true}
 }
 
+func (t *Transport) recordEditorInput() {
+	t.editorInputGeneration = advanceTransportCounter(t.editorInputGeneration, 1)
+	t.cancelLookup()
+	t.markManual()
+}
+
 func (t *Transport) flushReplyPrefix() {
 	prefix := t.classifier.Flush()
 	t.lastPrefixByte = time.Time{}
@@ -415,8 +423,7 @@ func (t *Transport) flushReplyPrefix() {
 		return
 	}
 	t.humanGeneration = advanceTransportCounter(t.humanGeneration, uint64(len(prefix)))
-	t.cancelLookup()
-	t.markManual()
+	t.recordEditorInput()
 	if bytes.Equal(prefix, []byte{0x1b}) && !t.manualQueued && t.escapeOutput.known {
 		t.manualOutput = t.escapeOutput
 	}
@@ -457,8 +464,7 @@ func (t *Transport) retainHuman(data []byte) {
 		}
 	}
 	if editorInput {
-		t.cancelLookup()
-		t.markManual()
+		t.recordEditorInput()
 	}
 	if t.classifier.HasPendingPrefix() {
 		t.lastPrefixByte = now
