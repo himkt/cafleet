@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/himkt/cafleet/internal/backend"
 )
 
 const (
@@ -130,11 +131,8 @@ type CallerSharedServer struct {
 
 func (walk CallerAncestry) SharedServer() *CallerSharedServer {
 	for _, entry := range walk.entries {
-		for i, token := range entry.argv {
-			program := token[strings.LastIndexByte(token, '/')+1:]
-			if program == "codex" && slices.Contains(entry.argv[i+1:], "app-server") {
-				return &CallerSharedServer{Label: "codex app-server", PID: entry.pid}
-			}
+		if label, ok := backend.Codex.SharedServerLabel(entry.argv); ok {
+			return &CallerSharedServer{Label: label, PID: entry.pid}
 		}
 	}
 	return nil

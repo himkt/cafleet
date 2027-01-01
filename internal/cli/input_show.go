@@ -23,13 +23,14 @@ Usage: cafleet input [OPTIONS] <COMMAND>
 
 Commands:
   show       ` + inputShowSummary + `
-  reconcile  Record an evidence-based input disposition under synchronized ownership
+  reconcile  ` + inputReconcileSummary + `
   help       Print this message or the help of the given subcommand(s)
 
 Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 	children: map[string]commandSpec{
-		"show": brokerReadCommand(inputShow, inputIDArgument, inputShowSummary, "The programmatic-input receipt to read", parseAssignedID, runInputShow),
+		"show":      brokerReadCommand(inputShow, inputIDArgument, inputShowSummary, "The programmatic-input receipt to read", parseAssignedID, runInputShow),
+		"reconcile": inputReconcileCommand,
 	},
 }
 
