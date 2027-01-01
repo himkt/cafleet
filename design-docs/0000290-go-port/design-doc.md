@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 0/18 tasks complete
+**Progress**: 3/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -124,9 +124,9 @@ Run the Lean checks, documentation checks and standalone Rust library checks aga
 
 ### Step 1: Establish reproducible baselines
 
-- [ ] Build the reference at the pinned commit, record its version and assets, and validate the existing mise checks and Lean proofs. Inventory the current Rust checks, contracts, screen registry and release cases in the obligation matrix. Align the schema, test placement and command rules before the first affected change. <!-- completed: -->
-- [ ] Add the differential harness and both test-only entry points with private scratch, versioned inline fixtures, independent expectations and measurable observations. Land the shared SQL asset and mechanically verify that the Rust build preserves its existing schema and installation behavior. <!-- completed: -->
-- [ ] Add isolated Go candidate tasks, the asset generator and its selection and failure checks, and pin the toolchain. Verify cgo-free cross-build and native startup with the current target mapping before selecting production dependencies. <!-- completed: -->
+- [x] Build the reference at the pinned commit, record its version and assets, and validate the existing mise checks and Lean proofs. Inventory the current Rust checks, contracts, screen registry and release cases in the obligation matrix. Align the schema, test placement and command rules before the first affected change. <!-- completed: 2027-01-01T08:51 -->
+- [x] Add the differential harness and both test-only entry points with private scratch, versioned inline fixtures, independent expectations and measurable observations. Land the shared SQL asset and mechanically verify that the Rust build preserves its existing schema and installation behavior. <!-- completed: 2027-01-01T08:51 -->
+- [x] Add isolated Go candidate tasks, the asset generator and its selection and failure checks, and pin the toolchain. Verify cgo-free cross-build and native startup with the current target mapping before selecting production dependencies. <!-- completed: 2027-01-01T08:51 -->
 
 ### Step 2: Close architecture risks early
 

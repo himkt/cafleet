@@ -7,6 +7,7 @@ config_roots = [
 
 [tools]
 "aqua:pnpm/pnpm" = "12.30.1"
+"core:go" = "1.27.5"
 "core:node" = "26.15.1"
 "core:rust" = { version = "1.101.0", components = ["clippy", "rustfmt", "llvm-tools-preview"] }
 "core:zig" = "0.17.1"
@@ -142,3 +143,77 @@ description = "Install the cafleet CLI from the working tree (re-run after sourc
 [tasks.build]
 run = "cargo build --release"
 description = "Build the release binary into target/release/cafleet"
+
+[tasks.go-generate]
+description = "Generate the Go candidate's embedded assets"
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = "go run ./internal/cmd/genassets"
+
+[tasks.go-test]
+description = "Run the Go candidate tests"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = "go test ./..."
+
+[tasks.go-build]
+description = "Build cgo-free candidates for the release targets and check the native version"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = '''
+set -eu
+out=target/go-candidate
+host_os=$(go env GOHOSTOS)
+host_arch=$(go env GOHOSTARCH)
+native=
+
+build_candidate() {
+  GOOS="$1" GOARCH="$2" go build -o "$out/$3/cafleet" ./cmd/cafleet
+  if [ "$1/$2" = "$host_os/$host_arch" ]; then
+    native=$3
+  fi
+}
+
+build_candidate darwin arm64 aarch64-apple-darwin
+build_candidate linux amd64 x86_64-unknown-linux-musl
+build_candidate linux arm64 aarch64-unknown-linux-musl
+
+if [ -z "$native" ]; then
+  printf 'No candidate release target for Go host %s/%s\n' "$host_os" "$host_arch" >&2
+  exit 1
+fi
+version=$(cat VERSION)
+actual=$("$out/$native/cafleet" --version)
+if [ "$actual" != "cafleet $version" ]; then
+  printf 'Expected cafleet %s; got %s\n' "$version" "$actual" >&2
+  exit 1
+fi
+printf '%s\n' "$actual"
+'''
+
+[tasks.go-parity]
+description = "Compare Go and Rust versions and embedded inputs"
+depends = ["//:go-generate"]
+enable_tools = ["core:go", "core:rust"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = '''
+set -eu
+root=$(pwd -P)
+export CARGO_TARGET_DIR="$root/target"
+unset CARGO_BUILD_TARGET
+mise //:build
+
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+scratch_path=$(realpath "$scratch")
+export CAFLEET_RUST_OBSERVATION="$scratch_path/rust-observation.json"
+export CAFLEET_RUST_REFERENCE="$CARGO_TARGET_DIR/release/cafleet"
+RUST_TEST_THREADS=1 mise //:test db::tests::go_port_observation -- -- --ignored --exact
+test -s "$CAFLEET_RUST_OBSERVATION"
+go test -count=1 ./internal/cli
+'''

@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, test, typecheck]
+        task: [lint, test, typecheck, go-test, go-build, go-parity]
         runner: [ubuntu-latest, macos-15]
         include:
           - task: proof
@@ -24,7 +24,7 @@ jobs:
         with:
           experimental: true
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.task != 'proof'
+        if: matrix.task == 'lint' || matrix.task == 'test' || matrix.task == 'typecheck' || matrix.task == 'go-parity'
         with:
           path: |
             ~/.cargo/registry
