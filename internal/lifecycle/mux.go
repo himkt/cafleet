@@ -21,21 +21,24 @@ type Multiplexer interface {
 }
 
 func MuxForPlacement(placement broker.Placement, deadline *time.Time) (Multiplexer, error) {
-	var runner mux.CommandRunner = mux.SystemRunner{}
+	return muxForServer(mux.CallerServer{Backend: placement.Backend, Name: placement.MuxServer}, mux.SystemRunner{}, deadline)
+}
+
+func muxForServer(server mux.CallerServer, runner mux.CommandRunner, deadline *time.Time) (Multiplexer, error) {
 	if deadline != nil {
 		runner = mux.WithDeadline(runner, *deadline, time.Now)
 	}
 	var adapter Multiplexer
-	switch placement.Backend {
+	switch server.Backend {
 	case "tmux":
-		adapter = mux.NewTmux(runner, placement.MuxServer)
+		adapter = mux.NewTmux(runner, server.Name)
 	case "herdr":
-		adapter = mux.NewHerdr(runner, placement.MuxServer)
+		adapter = mux.NewHerdr(runner, server.Name)
 	default:
-		return nil, fmt.Errorf("unsupported recorded multiplexer backend '%s'", placement.Backend)
+		return nil, fmt.Errorf("unsupported recorded multiplexer backend '%s'", server.Backend)
 	}
-	if !runner.BinaryExists(placement.Backend) {
-		return nil, fmt.Errorf("%s binary not found on PATH", placement.Backend)
+	if !runner.BinaryExists(server.Backend) {
+		return nil, fmt.Errorf("%s binary not found on PATH", server.Backend)
 	}
 	return adapter, nil
 }
