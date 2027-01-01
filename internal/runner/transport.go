@@ -91,6 +91,7 @@ type Transport struct {
 	manualSubmitGeneration                          uint64
 	pendingSubmits                                  []pendingManualSubmit
 	verifiedSubmit, verifiedSubmitOutput            uint64
+	latestInputProof                               *DrainedInput
 }
 
 func NewTransport(model *screen.Model, limits TransportLimits, now func() time.Time) (*Transport, error) {
@@ -183,7 +184,18 @@ func advanceTransportCounter(counter, delta uint64) uint64 {
 	return counter + delta
 }
 
-func (t *Transport) InvalidateInputDrain() { t.turn = advanceTransportCounter(t.turn, 1) }
+func (t *Transport) InvalidateInputDrain() {
+	t.turn = advanceTransportCounter(t.turn, 1)
+	t.latestInputProof = nil
+}
+
+func (t *Transport) CurrentInputProof(deadline time.Time) *DrainedInput {
+	proof := t.latestInputProof
+	if t.ValidateInputProof(proof, deadline) != nil || proof.PointerGeneration != t.pointerGeneration {
+		return nil
+	}
+	return new(*proof)
+}
 
 func (t *Transport) checkDeadline(deadline time.Time) error {
 	if !deadline.IsZero() && !t.now().Before(deadline) {
@@ -631,11 +643,13 @@ func (t *Transport) finishDrain(observer TransportObserver, deadline time.Time, 
 	if blocker := observationBlocker(health); blocker != "" {
 		return InputDrain{Blocker: blocker}, nil
 	}
-	return InputDrain{Proof: &DrainedInput{
+	proof := DrainedInput{
 		HumanGeneration: t.humanGeneration, PointerGeneration: t.pointerGeneration, OutputSequence: t.sequence,
 		owner: t, turn: t.turn, childSequence: t.childSequence, resizeGeneration: t.resizeGeneration,
 		acquiredAt: acquiredAt, health: health,
-	}}, nil
+	}
+	t.latestInputProof = new(proof)
+	return InputDrain{Proof: &proof}, nil
 }
 
 func (t *Transport) DrainExitedChild(native io.Reader, display TransportDisplay) (bool, error) {
