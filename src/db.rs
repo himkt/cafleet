@@ -1123,6 +1123,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit baseline export requires CAFLEET_RUST_OBSERVATION"]
+    fn go_port_observation() {
+        use crate::assets::{EXTENSIONS, PRESETS, SKILLS};
+        use std::collections::BTreeMap;
+        use std::fs::File;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        fn asset_text(files: &'static [(&str, &[u8])]) -> BTreeMap<&'static str, &'static str> {
+            files
+                .iter()
+                .map(|&(path, bytes)| {
+                    let text = std::str::from_utf8(bytes).unwrap_or_else(|error| {
+                        panic!("embedded asset {path} is not UTF-8: {error}")
+                    });
+                    (path, text)
+                })
+                .collect()
+        }
+
+        let path = std::env::var_os("CAFLEET_RUST_OBSERVATION")
+            .expect("CAFLEET_RUST_OBSERVATION names a new output file in private scratch");
+        let observation = serde_json::json!({
+            "Version": crate::cli::VERSION,
+            "SchemaSQL": SCHEMA_SQL,
+            "Skills": asset_text(SKILLS),
+            "Presets": asset_text(PRESETS),
+            "Extensions": asset_text(EXTENSIONS),
+        });
+        let file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap_or_else(|error| panic!("cannot create observation at {path:?}: {error}"));
+        serde_json::to_writer(file, &observation).expect("write the baseline observation");
+    }
+
+    #[test]
     fn member_schema_has_only_registration_columns() {
         let conn = test_support::initialized_memory_conn();
         let columns = conn
