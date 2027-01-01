@@ -25,18 +25,25 @@ func (c *InputCoordinator) TurnState() InputTurnState {
 		cutoff, _ := a.boundary()
 		if a.deferred() {
 			state.DeferredWork = true
-			state.FinalizingDeferred = a.stop != "" || a.accepted
+			state.DeferredClosing = !a.closeBy.IsZero()
+			state.FinalizingDeferred = (a.stop != "" && !state.DeferredClosing) || a.accepted
 			state.DeferredWriting = a.stage != "" && !a.verification
 			state.DeferredDeadline = &cutoff
 			state.DeferredDrainDeadline = &cutoff
 		} else {
 			state.ComposerDrainDeadline = &cutoff
+			if !a.closeBy.IsZero() {
+				state.ComposerDrainDeadline = new(c.options.Now())
+			}
 		}
 	}
 	return state
 }
 
 func (a *coordinatorAttempt) boundary() (time.Time, broker.StopCause) {
+	if !a.closeBy.IsZero() {
+		return a.closeBy, a.stop
+	}
 	if a.verification {
 		return a.verifyBy, "submit_unconfirmed"
 	}
@@ -70,7 +77,7 @@ func (c *InputCoordinator) HousekeepQueue(deadline time.Time) error {
 	if c.previewReadError != nil {
 		return c.previewReadError
 	}
-	if a := c.active; a != nil && !a.deferred() && (a.stop != "" || a.accepted) {
+	if a := c.active; a != nil && !a.deferred() && a.closeBy.IsZero() && (a.stop != "" || a.accepted) {
 		if _, err := c.PendingAttemptFailed(deadline, nil); err != nil {
 			return err
 		}
@@ -114,11 +121,19 @@ func (c *InputCoordinator) DeferredPreflight(deadline time.Time) (bool, error) {
 		return c.closing || c.deferredFailure || c.reconciliation != nil, nil
 	}
 	cutoff, cause := a.boundary()
-	if a.stop == "" && !a.accepted {
+	if !a.closeBy.IsZero() {
+		if c.options.Now().Before(cutoff) && c.pasteCloseSafe(a) {
+			return false, nil
+		}
+		a.closeBy = time.Time{}
+	} else if a.stop == "" && !a.accepted {
 		if c.options.Now().Before(cutoff) {
 			return false, nil
 		}
 		a.stop = cause
+		if c.preparePasteClose(a) {
+			return false, nil
+		}
 	}
 	return true, c.withBudget(deadline, func() error {
 		if err := c.checkOwner(); err != nil {
@@ -130,7 +145,8 @@ func (c *InputCoordinator) DeferredPreflight(deadline time.Time) (bool, error) {
 }
 
 func (c *InputCoordinator) DeferredTransportFailed() {
-	if a := c.active; a != nil && a.deferred() && a.stop == "" && !a.accepted {
+	if a := c.active; a != nil && a.deferred() && !a.accepted {
+		a.closeBy = time.Time{}
 		a.stop = "write_failed"
 		if a.verification {
 			a.stop = "submit_unconfirmed"
@@ -152,6 +168,7 @@ func (c *InputCoordinator) PendingAttemptFailed(deadline time.Time, cause error)
 	if a == nil || a.deferred() {
 		return nil, cause
 	}
+	a.closeBy = time.Time{}
 	cutoff, expiredCause := a.boundary()
 	if a.stop == "" && !a.accepted {
 		a.stop = "write_failed"

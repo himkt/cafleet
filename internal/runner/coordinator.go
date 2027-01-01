@@ -124,7 +124,7 @@ func (c *InputCoordinator) Receive(request control.InputRequest, observation Coo
 		case "submit_prompt", "submit_exec":
 			reply, err = c.receiveInput(request, observation, deadline)
 		case "receipt":
-			reply, err = c.receiveReceipt(request, deadline)
+			reply, err = c.receiptOperation(request, deadline, nil)
 		case "permission_inspect":
 			reply, err = c.receivePermission(request, observation, deadline)
 		case "permission_respond":
@@ -132,7 +132,11 @@ func (c *InputCoordinator) Receive(request control.InputRequest, observation Coo
 			if err != nil {
 				return err
 			}
-			if c.active != nil || blocked || c.closing || c.reconciliation != nil {
+			if c.reconciliation != nil {
+				reply = c.permissionReply(request, authority.Reply{Status: authority.Held, Reason: "input reconciliation is pending"}, c.options.Transport.Snapshot().OutputSequence)
+				return nil
+			}
+			if c.active != nil || blocked || c.closing {
 				return errors.New("an ordinary input attempt is unresolved")
 			}
 			reply, err = c.receivePermission(request, observation, deadline)
@@ -191,7 +195,7 @@ func (c *InputCoordinator) receiveInput(request control.InputRequest, observatio
 	if observation.PreviewOccupied || c.active != nil || c.permission != nil || c.reconciliation != nil || len(c.queue) > 0 || blocked {
 		deferReason = new("earlier_input")
 	} else {
-		inspection, err := c.inspectComposer(observation.View, kind, nil)
+		inspection, err := c.inspectComposer(observation.View, kind, coordinatorChunks(kind, request.Literal))
 		if err != nil {
 			return nil, err
 		}
@@ -199,6 +203,8 @@ func (c *InputCoordinator) receiveInput(request control.InputRequest, observatio
 			deferReason = new("composer_unavailable")
 		} else if reason := c.plainLimit(plan, observation.View, request.Literal); reason != "" {
 			return &control.InputReply{Submission: &control.InputSubmission{Status: "rejected", Stage: "zero_bytes", Reason: &reason}}, nil
+		} else if !inspection.Fits {
+			deferReason = new("composer_too_small")
 		}
 	}
 	if err := c.checkDeadline(deadline); err != nil {
@@ -220,10 +226,6 @@ func (c *InputCoordinator) receiveInput(request control.InputRequest, observatio
 	}
 	c.active = &coordinatorAttempt{input: input, expires: deadline}
 	return nil, nil
-}
-
-func (c *InputCoordinator) receiveReceipt(request control.InputRequest, deadline time.Time) (_ *control.InputReply, err error) {
-	return c.receiptOperation(request, deadline, nil)
 }
 
 func (c *InputCoordinator) receiptOperation(request control.InputRequest, deadline time.Time, pending *coordinatorReconciliation) (_ *control.InputReply, err error) {
@@ -357,6 +359,8 @@ func (c *InputCoordinator) submission(input broker.InputOperation, progress *coo
 				reply.Stage = "partial"
 			}
 		}
+	default:
+		panic("invalid ordinary input delivery projection")
 	}
 	if progress == nil && c.active != nil && c.active.input.receipt.InputID == input.InputID {
 		progress = c.active

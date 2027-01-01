@@ -11,6 +11,7 @@ import (
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/control"
 	"github.com/himkt/cafleet/internal/detector"
+	"github.com/himkt/cafleet/internal/terminal"
 )
 
 const (
@@ -24,7 +25,9 @@ type coordinatorAttempt struct {
 	input                  coordinatorInput
 	expires, draftBy       time.Time
 	verifyBy               time.Time
+	closeBy                time.Time
 	offer, submit          []byte
+	pasteEnd               []byte
 	offset                 int
 	stage                  string
 	outputSequence         uint64
@@ -76,7 +79,7 @@ func (c *InputCoordinator) startDeferred(turn CoordinatorTurn, deadline time.Tim
 		return nil
 	}
 	head := c.queue[0]
-	inspection, err := c.inspectComposer(view, head.receipt.Kind, nil)
+	inspection, err := c.inspectComposer(view, head.receipt.Kind, coordinatorChunks(head.receipt.Kind, head.literal))
 	if err != nil || !emptyCoordinatorComposer(inspection) {
 		return err
 	}
@@ -104,6 +107,9 @@ func (c *InputCoordinator) startDeferred(turn CoordinatorTurn, deadline time.Tim
 			return err
 		}
 		c.popQueue()
+		return nil
+	}
+	if !inspection.Fits {
 		return nil
 	}
 	change := broker.DeferredChange{Kind: broker.DeferredBegin}
@@ -155,6 +161,13 @@ func emptyCoordinatorComposer(inspection detector.ComposerInspection) bool {
 		inspection.Observation.VerifiedNoninteraction && !inspection.Clipped && !inspection.Scrolled
 }
 
+func coordinatorChunks(kind broker.InputKind, literal string) []string {
+	if kind == "exec" {
+		return []string{"! ", literal}
+	}
+	return []string{literal}
+}
+
 func (c *InputCoordinator) plainLimit(plan backend.ComposerPlan, view detector.View, literal string) string {
 	if plan.LiteralFraming() == "bracketed_paste" && view.Screen.BracketedPaste || plan.PlainLiteralAllowed(literal) {
 		return ""
@@ -168,6 +181,9 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		return nil, err
 	}
 	if a.stop != "" || a.accepted {
+		if !a.closeBy.IsZero() {
+			return c.advancePasteClose(turn, deadline)
+		}
 		return c.finishInput(deadline)
 	}
 	cutoff, expired := a.boundary()
@@ -177,7 +193,7 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		a.stop = "runner_stopped"
 	}
 	if a.stop != "" {
-		return c.finishInput(deadline)
+		return c.stopWithPasteClose(deadline)
 	}
 	writeBy := earlierCoordinatorDeadline(deadline, cutoff)
 	transport := c.options.Transport
@@ -190,7 +206,7 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		if a.verification {
 			a.stop = "submit_unconfirmed"
 		}
-		return c.finishInput(deadline)
+		return c.stopWithPasteClose(deadline)
 	}
 	view, ok := c.currentComposerView(turn)
 	if !ok {
@@ -211,18 +227,14 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		if !proof.ObservesChildOutputAfter(a.outputSequence) {
 			return nil, nil
 		}
-		chunks := []string{a.input.literal}
-		if a.input.receipt.Kind == "exec" {
-			chunks = []string{"! ", a.input.literal}
-		}
-		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, chunks)
+		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, coordinatorChunks(a.input.receipt.Kind, a.input.literal))
 		if err != nil {
 			return nil, err
 		}
 		switch {
 		case inspection.Guard == "interaction":
 			a.stop = "interaction_open"
-		case inspection.Clipped || inspection.Scrolled || inspection.Comparison == "partial":
+		case inspection.Clipped || inspection.Scrolled || inspection.Comparison == "partial" || inspection.Comparison == "complete" && !inspection.Fits:
 			a.stop = "composer_clipped"
 		case inspection.Comparison == "contradicts" || inspection.Comparison == "literal_with_trailing_newline":
 			a.stop = "literal_mismatch"
@@ -230,16 +242,16 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 			return nil, nil
 		}
 		if a.stop != "" {
-			return c.finishInput(deadline)
+			return c.stopWithPasteClose(deadline)
 		}
-		return c.writeInput(turn, a.submit, earlierCoordinatorDeadline(writeBy, a.draftBy), deadline, true)
+		return c.writeInput(turn, a.submit, writeBy, deadline, coordinatorSubmit)
 	}
 	if a.offset == 0 {
 		if c.writer.ValidateComposer(proof, writeBy) != nil {
 			return nil, nil
 		}
-		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, nil)
-		if err != nil || !emptyCoordinatorComposer(inspection) {
+		inspection, err := c.inspectComposer(view, a.input.receipt.Kind, coordinatorChunks(a.input.receipt.Kind, a.input.literal))
+		if err != nil || !emptyCoordinatorComposer(inspection) || !inspection.Fits {
 			return nil, err
 		}
 		plan := c.agent.ComposerPlan(backend.ComposerOperation(a.input.receipt.Kind))
@@ -256,26 +268,42 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 			return nil, err
 		}
 		a.offer, a.submit = stages[0], stages[1]
+		a.pasteEnd = nil
+		if framing == "bracketed_paste" {
+			a.pasteEnd = a.offer[len(a.offer)-len(terminal.PasteEnd):]
+		}
 	} else if proof.ObservesChildOutputAfter(a.outputSequence) {
 		// A redraw before the complete literal breaks the continuation's observed boundary.
 		a.stop = "short_write"
-		return c.finishInput(deadline)
+		return c.stopWithPasteClose(deadline)
 	}
-	return c.writeInput(turn, a.offer[a.offset:], writeBy, deadline, false)
+	return c.writeInput(turn, a.offer[a.offset:], writeBy, deadline, coordinatorLiteral)
 }
 
-func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cutoff, deadline time.Time, submit bool) (reply *control.InputReply, err error) {
+type coordinatorWriteStage int
+
+const (
+	coordinatorLiteral coordinatorWriteStage = iota
+	coordinatorSubmit
+	coordinatorPasteClose
+)
+
+func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cutoff, deadline time.Time, stage coordinatorWriteStage) (reply *control.InputReply, err error) {
 	a := c.active
 	if turn.Outer == nil || turn.Native == nil {
 		return nil, errors.New("input write requires outer and native endpoints")
 	}
-	guard := &coordinatorWriteGuard{coordinator: c, turn: turn, attempt: a, offered: offered, cutoff: cutoff, submit: submit}
+	guard := &coordinatorWriteGuard{coordinator: c, turn: turn, attempt: a, offered: offered, cutoff: cutoff, stage: stage}
 	// Hold the ownership transaction until the nonblocking native offer has returned.
 	tx, err := c.conn.BeginImmediate()
 	if err != nil {
 		return nil, err
 	}
-	_, writeErr := c.writer.WriteProgrammatic(turn.Native, offered, guard, earlierCoordinatorDeadline(deadline, a.expires))
+	completion := earlierCoordinatorDeadline(deadline, a.expires)
+	if stage == coordinatorPasteClose {
+		completion = cutoff
+	}
+	result, writeErr := c.writer.WriteProgrammatic(turn.Native, offered, guard, completion)
 	if err := tx.Rollback(); err != nil {
 		if guard.possible {
 			a.stop = "write_failed"
@@ -291,6 +319,17 @@ func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cuto
 		}
 		return nil, writeErr
 	}
+	if stage == coordinatorPasteClose {
+		if writeErr == nil && result.State == "pending" {
+			return nil, nil
+		}
+		a.closeBy = time.Time{}
+		if writeErr != nil || result.State != "complete" {
+			a.stop = "write_failed"
+		}
+		reply, err = c.finishInput(deadline)
+		return reply, errors.Join(writeErr, err)
+	}
 	if writeErr != nil {
 		switch {
 		case a.verification:
@@ -304,6 +343,45 @@ func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cuto
 		return reply, errors.Join(writeErr, err)
 	}
 	return nil, nil
+}
+
+func (c *InputCoordinator) pasteCloseSafe(a *coordinatorAttempt) bool {
+	t := c.options.Transport
+	return !c.closing && !t.childEOF && !t.ManualInputPending() && a.human == t.HumanGeneration() &&
+		a.resize == t.ResizeGeneration() && t.Snapshot().Screen.BracketedPaste
+}
+
+func (c *InputCoordinator) preparePasteClose(a *coordinatorAttempt) bool {
+	if len(a.pasteEnd) == 0 || a.offset >= len(a.offer) || a.stop == "write_failed" ||
+		!c.options.Now().Before(a.expires) || !c.pasteCloseSafe(a) {
+		return false
+	}
+	opening := len(terminal.PasteStart)
+	if a.input.receipt.Kind == "exec" {
+		opening += len("! ")
+	}
+	if a.offset < opening {
+		return false
+	}
+	a.closeBy = earlierCoordinatorDeadline(a.expires, c.options.Now().Add(coordinatorWriteReserve))
+	return true
+}
+
+func (c *InputCoordinator) stopWithPasteClose(deadline time.Time) (*control.InputReply, error) {
+	if c.preparePasteClose(c.active) {
+		return nil, nil
+	}
+	return c.finishInput(deadline)
+}
+
+func (c *InputCoordinator) advancePasteClose(turn CoordinatorTurn, deadline time.Time) (*control.InputReply, error) {
+	a := c.active
+	if !c.options.Now().Before(a.closeBy) || !c.pasteCloseSafe(a) {
+		a.closeBy = time.Time{}
+		return c.finishInput(deadline)
+	}
+	markerOffset := max(0, a.offset-(len(a.offer)-len(a.pasteEnd)))
+	return c.writeInput(turn, a.pasteEnd[markerOffset:], earlierCoordinatorDeadline(a.closeBy, deadline), deadline, coordinatorPasteClose)
 }
 
 func (c *InputCoordinator) finishInput(deadline time.Time) (*control.InputReply, error) {
@@ -344,7 +422,7 @@ type coordinatorWriteGuard struct {
 	attempt     *coordinatorAttempt
 	offered     []byte
 	cutoff      time.Time
-	submit      bool
+	stage       coordinatorWriteStage
 	possible    bool
 }
 
@@ -366,12 +444,14 @@ func (g *coordinatorWriteGuard) BeginWrite(transport *Transport, offered []byte,
 	}
 	cutoff := earlierCoordinatorDeadline(g.cutoff, deadline)
 	proof := g.turn.Proof
-	if err := transport.ValidateInputProof(proof, cutoff); err != nil {
-		return time.Time{}, errors.Join(errCoordinatorDrainChanged, err)
-	}
-	if !g.submit && g.attempt.offset == 0 {
-		if err := c.writer.ValidateComposer(proof, cutoff); err != nil {
+	if g.stage != coordinatorPasteClose {
+		if err := transport.ValidateInputProof(proof, cutoff); err != nil {
 			return time.Time{}, errors.Join(errCoordinatorDrainChanged, err)
+		}
+		if g.stage == coordinatorLiteral && g.attempt.offset == 0 {
+			if err := c.writer.ValidateComposer(proof, cutoff); err != nil {
+				return time.Time{}, errors.Join(errCoordinatorDrainChanged, err)
+			}
 		}
 	}
 	status, err := transport.PollPreviewOuter(g.turn.Outer, cutoff)
@@ -389,6 +469,12 @@ func (g *coordinatorWriteGuard) BeginWrite(transport *Transport, offered []byte,
 			return time.Time{}, err
 		}
 	}
+	if g.stage == coordinatorPasteClose {
+		if !c.pasteCloseSafe(g.attempt) {
+			return time.Time{}, errCoordinatorDrainChanged
+		}
+		return cutoff, transport.checkDeadline(cutoff)
+	}
 	return cutoff, transport.ValidateInputProof(proof, cutoff)
 }
 
@@ -399,6 +485,9 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 	if !g.possible || offered != len(g.offered) || written < 0 || written > offered {
 		a.stage = "unknown"
 		return errors.New("native input result does not match its offered stage")
+	}
+	if g.stage == coordinatorPasteClose {
+		return nil
 	}
 	if written == 0 && (writeErr == nil || errors.Is(writeErr, syscall.EAGAIN) ||
 		errors.Is(writeErr, syscall.EWOULDBLOCK) || errors.Is(writeErr, syscall.EINTR)) {
@@ -414,10 +503,10 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 		return nil
 	}
 	a.stage = "partial"
-	if g.submit && written == offered {
+	if g.stage == coordinatorSubmit && written == offered {
 		a.stage, a.verification = "submitted", true
 		a.verifyBy = earlierCoordinatorDeadline(a.expires, g.coordinator.options.Now().Add(coordinatorConfirmWindow))
-	} else if !g.submit {
+	} else if g.stage == coordinatorLiteral {
 		a.offset += written
 		if a.offset == len(a.offer) {
 			a.draftBy = earlierCoordinatorDeadline(a.expires, g.coordinator.options.Now().Add(coordinatorDraftWindow))
@@ -426,5 +515,5 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 	return nil
 }
 
-func (g *coordinatorWriteGuard) WritesComposerLiteral() bool { return !g.submit }
+func (g *coordinatorWriteGuard) WritesComposerLiteral() bool { return g.stage != coordinatorSubmit }
 func (g *coordinatorWriteGuard) Deferred() bool              { return g.attempt.deferred() }
