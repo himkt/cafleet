@@ -287,6 +287,74 @@ mod tests {
     use super::InputKind::{Manual, Paste, Pointer, Reply};
     use super::{InputClassifier, InputKind, PasteBoundary, PasteState};
 
+    #[test]
+    #[ignore = "explicit differential input replay entry"]
+    fn go_input_peer() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let operations = std::env::var_os("CAFLEET_INPUT_TRACE_INPUT").expect("input trace path");
+        let output = std::env::var_os("CAFLEET_INPUT_TRACE_OUTPUT").expect("new trace output path");
+        let operations = std::fs::read(operations).expect("read input trace operations");
+        let mut operations = operations.into_iter();
+        let mut input = InputClassifier::default();
+        let mut trace = String::new();
+        while let Some(operation) = operations.next() {
+            match operation {
+                b'p' => {
+                    let byte = operations.next().expect("push operation byte");
+                    let update = input.push(byte);
+                    let boundary = match update.boundary {
+                        None => "none",
+                        Some(PasteBoundary::Start) => "start",
+                        Some(PasteBoundary::End) => "end",
+                    };
+                    write!(trace, "push {byte:02x} {boundary} ").unwrap();
+                    if let Some(resolved) = update.resolved {
+                        let (kind, motion_only) = match resolved.kind {
+                            Manual => ("manual", false),
+                            Paste => ("paste", false),
+                            Pointer { motion_only } => ("pointer", motion_only),
+                            Reply => ("reply", false),
+                        };
+                        write!(trace, "{kind} {motion_only} ").unwrap();
+                        trace_input_bytes(&mut trace, Some(resolved.bytes));
+                    } else {
+                        trace.push_str("unresolved");
+                    }
+                }
+                b'f' => {
+                    trace.push_str("flush ");
+                    trace_input_bytes(&mut trace, input.flush());
+                }
+                _ => panic!("unknown input trace operation {operation:02x}"),
+            }
+            let (phase, matched) = match input.paste_state() {
+                PasteState::Outside => ("outside", 0),
+                PasteState::Opening { matched } => ("opening", matched),
+                PasteState::Active => ("active", 0),
+            };
+            writeln!(trace, " {} {phase} {matched}", input.has_pending_prefix()).unwrap();
+        }
+        let mut output = std::fs::File::create_new(output).expect("create input trace output");
+        output
+            .write_all(trace.as_bytes())
+            .expect("write input trace");
+    }
+
+    fn trace_input_bytes(trace: &mut String, bytes: Option<&[u8]>) {
+        use std::fmt::Write as _;
+
+        match bytes {
+            Some(bytes) => {
+                for byte in bytes {
+                    write!(trace, "{byte:02x}").unwrap();
+                }
+            }
+            None => trace.push_str("none"),
+        }
+    }
+
     fn pending(input: &mut InputClassifier, case: &str, bytes: &[u8]) {
         for &byte in bytes {
             let update = input.push(byte);

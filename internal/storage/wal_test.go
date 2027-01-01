@@ -26,11 +26,15 @@ CREATE TABLE payload(bytes BLOB); INSERT INTO payload VALUES(zeroblob(65536))`)
 	}
 
 	execSQL(t, writer, "BEGIN IMMEDIATE; UPDATE cafleet_database SET cafleet_version='"+cafleet.Version+"'; UPDATE payload SET bytes=zeroblob(1048576)")
+	if err := writer.CacheFlush(); err != nil {
+		t.Fatal(err)
+	}
 	checkValue(t, writer, releaseQuery, cafleet.Version)
 	checkValue(t, reader, releaseQuery, incompatibleVersion)
 	before := databaseFiles(t, path)
-	if len(before["-wal"]) <= len(committed["-wal"]) {
-		t.Fatal("in-flight transaction did not spill pages to WAL")
+	committedSize := len(committed["-wal"])
+	if len(before["-wal"]) <= committedSize || !bytes.Contains(before["-wal"][committedSize:], []byte(cafleet.Version)) {
+		t.Fatal("in-flight compatible release was not spilled to WAL")
 	}
 	if err := CheckRelease(path); err == nil {
 		t.Fatal("preflight accepted the main-file or in-flight version")
