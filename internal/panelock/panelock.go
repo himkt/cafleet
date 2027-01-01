@@ -61,11 +61,7 @@ func databaseLockPath(databaseURL, suffix, purpose, key string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	database, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", fmt.Errorf("cannot resolve database %s-lock identity: %s", purpose, lockIOError(err))
-	}
-	database, err = filepath.Abs(database)
+	database, err := config.CanonicalDatabasePath(path)
 	if err != nil {
 		return "", fmt.Errorf("cannot resolve database %s-lock identity: %s", purpose, lockIOError(err))
 	}

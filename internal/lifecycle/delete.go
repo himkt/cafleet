@@ -6,11 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/himkt/cafleet/internal/broker"
+	"github.com/himkt/cafleet/internal/config"
 	"github.com/himkt/cafleet/internal/host"
 	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/himkt/cafleet/internal/storage"
@@ -248,11 +248,7 @@ func deletionDatabase(conn *sqlite3.Conn, databaseURL string) (storage.Identity,
 	if !ok || path == "" {
 		return storage.Identity{}, errors.New("deletion requires a selected SQLite database path")
 	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return storage.Identity{}, err
-	}
-	resolved, err = filepath.Abs(resolved)
+	resolved, err := config.CanonicalDatabasePath(path)
 	if err != nil {
 		return storage.Identity{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 )
 
 const identityFixture = "0123456789abcdef0123456789abcdef"
@@ -93,6 +94,28 @@ func TestReadIdentityCapturesCanonicalFileAndDurableInstance(t *testing.T) {
 	if !got.Same(want) || got.CanonicalPath() != canonical || got.InstanceID != identityFixture {
 		t.Fatalf("ReadIdentity through symlink = %+v, want %+v", got, want)
 	}
+
+	t.Run("parent of symlinked working directory", func(t *testing.T) {
+		_, other := initializedFile(t)
+		physical := filepath.Join(filepath.Dir(path), "child")
+		logical := filepath.Join(filepath.Dir(other), "link")
+		if err := os.Mkdir(physical, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(physical, logical); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(physical)
+		t.Setenv("PWD", logical)
+		conn, err := Invocation(filepath.Join("..", filepath.Base(path)), time.Now().Add(5*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleanupConn(t, conn)
+		if got, err := ReadIdentity(conn); err != nil || !got.Same(want) {
+			t.Fatalf("relative database identity = %+v, %v; want %+v", got, err, want)
+		}
+	})
 }
 
 func TestReadIdentityRejectsInvalidDurableRecords(t *testing.T) {

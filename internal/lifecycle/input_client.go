@@ -6,7 +6,6 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -157,15 +156,11 @@ func ValidateInputDatabase(conn *sqlite3.Conn, settings InputSettings, memoryMes
 	if err != nil {
 		return err
 	}
-	selected, err = filepath.EvalSymlinks(selected)
+	selected, err = config.CanonicalDatabasePath(selected)
 	if err != nil {
 		return err
 	}
-	configured, err = filepath.EvalSymlinks(configured)
-	if err != nil {
-		return err
-	}
-	configured, err = filepath.Abs(configured)
+	configured, err = config.CanonicalDatabasePath(configured)
 	if err != nil {
 		return err
 	}

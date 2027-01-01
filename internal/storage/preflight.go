@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/himkt/cafleet/internal/config"
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/vfs"
 	"golang.org/x/sys/unix"
@@ -141,14 +142,7 @@ func databaseFileHandle(handle any) (databaseFile, error) {
 }
 
 func canonicalPath(path string) (string, error) {
-	if path == "" {
-		return "", errors.New("empty database path")
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", err
-	}
-	resolved, err = filepath.Abs(resolved)
+	resolved, err := config.CanonicalDatabasePath(path)
 	if err != nil {
 		return "", err
 	}

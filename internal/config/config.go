@@ -51,6 +51,21 @@ func DatabasePath(url string) (string, error) {
 	return path, nil
 }
 
+func CanonicalDatabasePath(path string) (string, error) {
+	if path == "" {
+		return "", errors.New("empty database path")
+	}
+	if !filepath.IsAbs(path) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		// Getwd can return a symlink from PWD. Resolve it before walking "..".
+		path = cwd + string(os.PathSeparator) + path
+	}
+	return filepath.EvalSymlinks(path)
+}
+
 func absolutePath(name, value string) (string, error) {
 	if !utf8.ValidString(value) {
 		return "", fmt.Errorf("%s is not valid UTF-8", name)

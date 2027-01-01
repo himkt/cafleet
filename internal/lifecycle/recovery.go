@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -458,11 +457,7 @@ func checkRecoveryPane(databaseURL string, run broker.RunRecord, placement broke
 	if err != nil {
 		return err
 	}
-	canonical, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return err
-	}
-	canonical, err = filepath.Abs(canonical)
+	canonical, err := config.CanonicalDatabasePath(path)
 	if err != nil {
 		return err
 	}
