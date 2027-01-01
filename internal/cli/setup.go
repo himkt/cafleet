@@ -29,23 +29,32 @@ Options:
       --database-url <URL>       ` + databaseHelp + `
   -h, --help                     Print help
 `,
-	run: runSetup,
+	run:      runSetup,
+	validate: validateArguments(parseSetupArguments),
 }
 
 func runSetup(ctx commandContext, args []string) error {
+	selected, err := parseSetupArguments(&ctx, args)
+	if err != nil {
+		return err
+	}
+	return executeSetup(ctx, selected)
+}
+
+func parseSetupArguments(ctx *commandContext, args []string) ([]string, error) {
 	var selected []string
 	agents := install.Agents()
 	choices := strings.Join(agents, ", ")
 	for len(args) > 0 {
 		if args[0] == "--" {
 			if len(args) > 1 {
-				return usageError(setupCommandUsage, "unexpected argument '%s' found", args[1])
+				return nil, usageError(setupCommandUsage, "unexpected argument '%s' found", args[1])
 			}
 			break
 		}
 		rest, handled, err := ctx.consumeCommon(args)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if handled {
 			args = rest
@@ -53,7 +62,7 @@ func runSetup(ctx commandContext, args []string) error {
 		}
 		name, inline, assigned := strings.Cut(args[0], "=")
 		if name != setupAgentFlag {
-			return unexpectedOption(setupCommandUsage, args[0])
+			return nil, unexpectedOption(setupCommandUsage, args[0])
 		}
 		args = args[1:]
 		var values []string
@@ -66,17 +75,17 @@ func runSetup(ctx commandContext, args []string) error {
 			}
 			values, args = args[:count], args[count:]
 			if len(values) == 0 {
-				return ctx.missingOptionValue(args, setupAgentOption, choices)
+				return nil, ctx.missingOptionValue(args, setupAgentOption, choices)
 			}
 		}
 		for _, agent := range values {
 			if !slices.Contains(agents, agent) {
-				return invalidOptionValue(setupAgentOption, agent, choices)
+				return nil, invalidOptionValue(setupAgentOption, agent, choices)
 			}
 			selected = append(selected, agent)
 		}
 	}
-	return executeSetup(ctx, selected)
+	return selected, nil
 }
 
 func executeSetup(ctx commandContext, selected []string) error {

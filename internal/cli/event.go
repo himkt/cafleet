@@ -32,7 +32,7 @@ Commands:
 Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 	children: map[string]commandSpec{
-		"show": brokerReadCommand(eventShow, eventIDArgument, eventShowSummary, "The runtime event to read", runEventShow),
+		"show": brokerReadCommand(eventShow, eventIDArgument, eventShowSummary, "The runtime event to read", parseAssignedID, runEventShow),
 	},
 }
 

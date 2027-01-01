@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 7/18 tasks complete
+**Progress**: 6/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -146,7 +146,7 @@ Reproduce the comparisons at the Step 2 implementation commit with `mise //:go-t
 
 ### Step 3: Port the CLI, storage and host adapters
 
-- [x] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: 2027-01-01T09:40 -->
+- [ ] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: -->
 - [ ] Port the SQLite broker, lifecycle records, event and receipt persistence, and fence checks. Verify fresh schema initialization, exact-release refusal, deadline restoration and transaction recovery at the CLI and runner boundaries. <!-- completed: -->
 - [ ] Port process and multiplexer operations, startup, cleanup and the local control codec. Verify lifecycle failure compensation, protocol rejection, socket identity and explicit pane actions through the normal entry points. <!-- completed: -->
 
@@ -156,6 +156,12 @@ The Go candidate now dispatches setup and doctor through the shared option parse
 
 - macOS arm64 matched the installed inventory of 33 files and 29 SQLite catalog rows, existing configuration, selection and partial failures. A parent path containing a symlink followed by `..` must traverse the symlink before creating missing directories. A closed output pipe preserves success without passing an ignored SIGPIPE disposition to new children.
 - macOS arm64 and the offline Linux arm64 guest passed the CLI doctor comparisons and the health and status tests. Check the complete Director inventory before contacting member sockets. Decode the gap timestamp and compute its age with the same wall clock grammar, including lower-case separators and leap seconds. The guest exercised private socket ownership and a nested PID namespace. Version and multiplexer tests used controlled executables. Actual frontend delivery, full command coverage and host release acceptance remain open.
+
+#### Open decision on automatic multiplexer lookup
+
+An additional caller check on macOS and Linux arm64 reopened the first Step 3 task. Run the caller probes with inert, distinguishable executables of the same name. Set the first PATH entry to a relative directory or an empty entry and the next entry to an absolute directory. Rust checks availability in the absolute directory and then starts the first relative or current-directory executable. The Go doctor caller starts the absolute executable. The Go multiplexer runner currently follows Rust. Absolute-first and relative-only availability checks agree.
+
+Resolve the automatic lookup policy and add a regression check before accepting parity for this case. The proposed rule uses the executable selected by absolute-path lookup for automatic multiplexer operations. Keep explicit user command resolution in `launch --` under the existing launch contract.
 
 ### Step 4: Port terminal behavior and delivery
 

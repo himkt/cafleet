@@ -44,8 +44,8 @@ Commands:
 Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 			children: map[string]commandSpec{
-				"list": brokerReadCommand(memberList, brokerFleetID, "List every active registry entry of the fleet", "The fleet whose roster is listed", runMemberList),
-				"show": brokerReadCommand(memberShow, memberID, "Show one member's detail", "The member to show", runMemberShow),
+				"list": brokerReadCommand(memberList, brokerFleetID, "List every active registry entry of the fleet", "The fleet whose roster is listed", parseBrokerID, runMemberList),
+				"show": brokerReadCommand(memberShow, memberID, "Show one member's detail", "The member to show", parseBrokerID, runMemberShow),
 			},
 		},
 	}

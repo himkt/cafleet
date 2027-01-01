@@ -45,7 +45,7 @@ func brokerCommands() map[string]commandSpec {
 Usage: cafleet fleet [OPTIONS] <COMMAND>
 
 Commands:
-  create  Register the calling Director in a new fleet
+  create  ` + fleetCreateSummary + `
   list    List non-deleted fleets
   show    Show a fleet, including a deleted one
   delete  End a fleet's ordinary members, then deregister the fleet
@@ -54,17 +54,20 @@ Commands:
 Options:
 ` + brokerDatabaseHelp + brokerHelpOption,
 			children: map[string]commandSpec{
+				"create": fleetCreateCommand,
 				"list": {
 					usage: brokerFleetList + " [OPTIONS]",
 					help: "List non-deleted fleets\n\nUsage: " + brokerFleetList + " [OPTIONS]\n\nOptions:\n" +
 						brokerDatabaseHelp + "      --json                \n" + brokerHelpOption,
-					run: runBrokerFleetList,
+					run:      runBrokerFleetList,
+					validate: validateBrokerArguments(brokerFleetList, "", parseBrokerID),
 				},
 				"show": {
 					usage: brokerFleetShow + " [OPTIONS] " + brokerFleetID,
 					help: "Show a fleet, including a deleted one\n\nUsage: " + brokerFleetShow + " [OPTIONS] " + brokerFleetID +
 						"\n\nArguments:\n  <FLEET_ID>  \n\nOptions:\n" + brokerDatabaseHelp + "      --json                \n" + brokerHelpOption,
-					run: runBrokerFleetShow,
+					run:      runBrokerFleetShow,
+					validate: validateBrokerArguments(brokerFleetShow, brokerFleetID, parseBrokerID),
 				},
 			},
 		},
@@ -105,14 +108,16 @@ Options:
   -h, --help
           Print help
 `,
-					run: runBrokerMessageSend,
+					run:      runBrokerMessageSend,
+					validate: validateBrokerArguments(brokerMessageSend, brokerMessageBody, parseBrokerID),
 				},
 				"show": {
 					usage: brokerMessageShow + " [OPTIONS] " + brokerMessageID,
 					help: "Read the original message body and PTY write state\n\nUsage: " + brokerMessageShow + " [OPTIONS] " + brokerMessageID +
 						"\n\nArguments:\n  <MESSAGE_ID>  Message to fetch\n\nOptions:\n" +
 						brokerDatabaseHelp + "      --json                Output in JSON format\n" + brokerHelpOption,
-					run: runBrokerMessageShow,
+					run:      runBrokerMessageShow,
+					validate: validateBrokerArguments(brokerMessageShow, brokerMessageID, parseBrokerID),
 				},
 			},
 		},
@@ -147,6 +152,13 @@ func (a *brokerArguments) usage(ctx commandContext, command, positional string, 
 
 func parseBrokerArguments(ctx *commandContext, args []string, command, positional string) (brokerArguments, error) {
 	return parseBrokerArgumentsWithID(ctx, args, command, positional, parseBrokerID)
+}
+
+func validateBrokerArguments(command, positional string, parseID func(string, string) (int64, error)) func(*commandContext, []string) error {
+	return func(ctx *commandContext, args []string) error {
+		_, err := parseBrokerArgumentsWithID(ctx, args, command, positional, parseID)
+		return err
+	}
 }
 
 func parseBrokerArgumentsWithID(ctx *commandContext, args []string, command, positional string,
@@ -323,13 +335,14 @@ func writeBrokerJSON(out io.Writer, value any) error {
 	return writeOutput(out, string(result)+"\n")
 }
 
-func brokerReadCommand(command, arg, summary, description string, run func(commandContext, []string) error) commandSpec {
+func brokerReadCommand(command, arg, summary, description string, parseID func(string, string) (int64, error), run func(commandContext, []string) error) commandSpec {
 	usage := command + " [OPTIONS] " + arg
 	return commandSpec{
 		usage: usage, options: []string{"--json"},
 		help: summary + "\n\nUsage: " + usage + "\n\nArguments:\n  " + arg + "  " + description + "\n\nOptions:\n" +
 			brokerDatabaseHelp + "      --json                Output in JSON format\n" + brokerHelpOption,
-		run: run,
+		run:      run,
+		validate: validateBrokerArguments(command, arg, parseID),
 	}
 }
 

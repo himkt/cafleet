@@ -23,12 +23,23 @@ type commandSpec struct {
 	options  []string
 	children map[string]commandSpec
 	run      func(commandContext, []string) error
+	validate func(*commandContext, []string) error
 }
 
-var rootCommand = commandSpec{
-	usage:   "cafleet [OPTIONS] <COMMAND>",
-	options: []string{"--version", "-V"},
-	help: `CAFleet — CLI for the message broker and member registry.
+func (spec commandSpec) isLeaf() bool { return spec.run != nil || spec.validate != nil }
+
+func validateArguments[T any](parse func(*commandContext, []string) (T, error)) func(*commandContext, []string) error {
+	return func(ctx *commandContext, args []string) error {
+		_, err := parse(ctx, args)
+		return err
+	}
+}
+
+func rootCommand() commandSpec {
+	return commandSpec{
+		usage:   "cafleet [OPTIONS] <COMMAND>",
+		options: []string{"--version", "-V"},
+		help: `CAFleet — CLI for the message broker and member registry.
 
 Usage: cafleet [OPTIONS] <COMMAND>
 
@@ -39,6 +50,7 @@ Commands:
   member   ` + memberSummary + `
   message  Durable point-to-point messages
   event    ` + eventSummary + `
+  input    ` + inputSummary + `
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -46,13 +58,15 @@ Options:
   -h, --help                Print help
   -V, --version             Print version
 `,
-	children: rootCommands(),
+		children: rootCommands(),
+	}
 }
 
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
 	maps.Copy(commands, memberCommands())
 	commands["event"] = eventCommand
+	commands["input"] = inputCommand
 	commands["setup"] = setupCommand
 	commands["doctor"] = doctorCommand
 	return commands
@@ -110,7 +124,9 @@ func writeOutput(out io.Writer, text string) error {
 }
 
 func Run(args []string, stdout, stderr io.Writer) int {
-	err := dispatch(rootCommand, commandContext{stdin: os.Stdin, stdout: stdout}, args, true)
+	err := routeCommand(rootCommand(), commandContext{stdin: os.Stdin, stdout: stdout}, args, "", func(_ string, ctx commandContext, args []string) error {
+		return ctx.spec.run(ctx, args)
+	})
 	var result commandResult
 	if errors.As(err, &result) {
 		if result.status != 0 {
@@ -126,12 +142,12 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) error {
+func routeCommand(spec commandSpec, ctx commandContext, args []string, path string, leaf func(string, commandContext, []string) error) error {
 	ctx.spec = spec
 	ctx.databaseAtLevel = false
 	ctx.repeatedDatabaseURL = false
-	if spec.run != nil {
-		return spec.run(ctx, args)
+	if spec.isLeaf() {
+		return leaf(path, ctx, args)
 	}
 	for len(args) > 0 {
 		rest, handled, err := ctx.consumeCommon(args)
@@ -143,7 +159,7 @@ func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) er
 			continue
 		}
 		switch {
-		case root && (args[0] == "--version" || args[0] == "-V"):
+		case path == "" && (args[0] == "--version" || args[0] == "-V"):
 			if ctx.repeatedDatabaseURL {
 				return ctx.databaseRepeatError()
 			}
@@ -155,7 +171,11 @@ func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) er
 				if ctx.repeatedDatabaseURL {
 					ctx.ancestorDatabaseError = ctx.databaseRepeatError()
 				}
-				return dispatch(child, ctx, args[1:], false)
+				childPath := args[0]
+				if path != "" {
+					childPath = path + " " + childPath
+				}
+				return routeCommand(child, ctx, args[1:], childPath, leaf)
 			}
 			if strings.HasPrefix(args[0], "-") {
 				if len(args) > 1 {
@@ -201,7 +221,7 @@ func (ctx *commandContext) consumeCommon(args []string) ([]string, bool, error) 
 			return nil, true, usageError(ctx.spec.usage, "invalid UTF-8 was detected in one or more arguments")
 		}
 		if ctx.databaseAtLevel {
-			if ctx.spec.run != nil {
+			if ctx.spec.isLeaf() {
 				return nil, true, ctx.databaseRepeatError()
 			}
 			ctx.repeatedDatabaseURL = true

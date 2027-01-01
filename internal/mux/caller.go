@@ -141,7 +141,11 @@ func (walk CallerAncestry) SharedServer() *CallerSharedServer {
 }
 
 func (s CallerServer) VerifyCallerPane(pane string, walk CallerAncestry, nestedPIDNamespace func() (bool, error)) (refusal string, err error) {
-	pid, err := s.PaneProcess(pane)
+	return s.VerifyCallerPaneWith(pane, walk, nestedPIDNamespace, s.PaneProcess)
+}
+
+func (s CallerServer) VerifyCallerPaneWith(pane string, walk CallerAncestry, nestedPIDNamespace func() (bool, error), readProcess func(string) (*int64, error)) (refusal string, err error) {
+	pid, err := readProcess(pane)
 	if err != nil {
 		return "", err
 	}
