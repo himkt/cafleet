@@ -90,7 +90,7 @@ func TestSystemRunnerDistinguishesSpawnFromStartedFailures(t *testing.T) {
 func TestSystemRunnerDoesNotSpawnAtZeroBudget(t *testing.T) {
 	argv, pidFile := systemTestArgv(t, "capture")
 	got, err := (SystemRunner{}).RunFor(argv, 0)
-	assertSystemFailure(t, got, err, RunTimeout, "")
+	assertSystemFailure(t, got, err, RunNotStarted, "command deadline expired before launch")
 	if _, err := os.Stat(pidFile); !os.IsNotExist(err) {
 		t.Fatalf("zero-budget child PID file: %v", err)
 	}
