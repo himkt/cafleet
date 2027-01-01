@@ -16,8 +16,9 @@ const eventPayloadLimit = 16 * 1024
 
 type eventRecord struct {
 	id, runID, sequence, memberID, fleetID, directorID int64
-	interactionID                                      *int64
+	interactionID, messageID                           *int64
 	kind, observedAt, payload                          string
+	archiveReason                                      *string
 	backend, identity, instance                        string
 	interaction                                        *eventInteraction
 }
@@ -33,45 +34,64 @@ func VerifiedMessageEventID(conn *sqlite3.Conn, message Message) (*int64, error)
 	if conn.GetAutocommit() {
 		return nil, errors.New("event association verification requires a read transaction")
 	}
-	event, err := eventForMessage(conn, message.MessageID)
+	event, err := readEventRecord(conn, "WHERE e.message_id=?1", message.MessageID)
 	if err != nil || event == nil {
 		return nil, err
 	}
-	identity, err := storage.DecodeIdentity(event.identity)
-	if err != nil {
-		return nil, eventInvalid("member_runs.database_identity_json", err.Error())
-	}
-	fields, err := eventObject(jsontext.Value(event.identity), "member_runs.database_identity_json")
-	if err != nil {
+	if err := event.verify(conn, &message); err != nil {
 		return nil, err
-	}
-	if identity.InstanceID != event.instance || len(fields) != 4 {
-		return nil, eventInvalid("member_runs.database_identity_json", "event run belongs to a different database")
-	}
-	if err := identity.CheckFile(conn); err != nil {
-		return nil, eventInvalid("member_runs.database_identity_json", "event run belongs to a different database")
-	}
-	path, err := eventValue[string](fields["canonical_path"], "database_identity_json.canonical_path")
-	if err != nil {
-		return nil, err
-	}
-
-	payload, err := event.verifyPayload(conn, path)
-	if err != nil {
-		return nil, err
-	}
-	if len(payload) > eventPayloadLimit {
-		return nil, eventInvalid("payload_json", "payload exceeds bound")
-	}
-	if message.FromMemberID != event.memberID || message.ToMemberID != event.directorID || message.Text != string(payload) {
-		return nil, eventInvalid("message_id", "event/message association mismatch")
 	}
 	return &event.id, nil
 }
 
-func eventForMessage(conn *sqlite3.Conn, id int64) (_ *eventRecord, err error) {
+func (event *eventRecord) verify(conn *sqlite3.Conn, selected *Message) error {
+	identity, err := storage.DecodeIdentity(event.identity)
+	if err != nil {
+		return eventInvalid("member_runs.database_identity_json", err.Error())
+	}
+	fields, err := eventObject(jsontext.Value(event.identity), "member_runs.database_identity_json")
+	if err != nil {
+		return err
+	}
+	if identity.InstanceID != event.instance || len(fields) != 4 {
+		return eventInvalid("member_runs.database_identity_json", "event run belongs to a different database")
+	}
+	if err := identity.CheckFile(conn); err != nil {
+		return eventInvalid("member_runs.database_identity_json", "event run belongs to a different database")
+	}
+	payload, err := event.verifyPayload(conn, identity.CanonicalPath())
+	if err != nil {
+		return err
+	}
+	if len(payload) > eventPayloadLimit {
+		return eventInvalid("payload_json", "payload exceeds bound")
+	}
+	if event.messageID == nil {
+		if selected != nil {
+			return eventInvalid("message_id", "only inbox events bind a message")
+		}
+		return nil
+	}
+	if min(event.id, event.runID, event.memberID, event.fleetID, event.directorID) <= 0 {
+		return eventInvalid("event_id", "runtime event association requires positive identifiers")
+	}
+	if selected == nil {
+		message, err := GetMessage(conn, *event.messageID)
+		if err != nil {
+			return err
+		}
+		selected = &message
+	}
+	if selected.MessageID != *event.messageID || selected.FromMemberID != event.memberID ||
+		selected.ToMemberID != event.directorID || selected.Text != string(payload) {
+		return eventInvalid("message_id", "event/message association mismatch")
+	}
+	return nil
+}
+
+func readEventRecord(conn *sqlite3.Conn, selector string, id int64) (_ *eventRecord, err error) {
 	const query = `SELECT e.event_id, e.run_id, e.event_seq, e.interaction_id,
-		e.kind, e.observed_at, e.payload_json, e.archive_reason,
+		e.kind, e.observed_at, e.payload_json, e.message_id, e.archive_reason,
 		r.member_id, r.fleet_id, r.director_member_id, r.backend, r.database_identity_json,
 		db.instance_id, m.fleet_id, d.fleet_id, f.director_member_id, m.status, d.status,
 		i.interaction_id, i.run_id, i.episode_seq, i.classification,
@@ -83,8 +103,8 @@ func eventForMessage(conn *sqlite3.Conn, id int64) (_ *eventRecord, err error) {
 		LEFT JOIN fleets AS f ON f.fleet_id=r.fleet_id
 		LEFT JOIN member_interactions AS i ON i.interaction_id=e.interaction_id
 		LEFT JOIN runtime_database_identity AS db ON db.singleton_id=1
-		WHERE e.message_id=?1`
-	stmt, _, err := conn.Prepare(query)
+		`
+	stmt, _, err := conn.Prepare(query + selector)
 	if err != nil {
 		return nil, databaseError(err)
 	}
@@ -98,15 +118,22 @@ func eventForMessage(conn *sqlite3.Conn, id int64) (_ *eventRecord, err error) {
 
 	c := eventColumns{stmt: stmt}
 	event := &eventRecord{id: c.integer(), runID: c.integer(), sequence: c.integer(),
-		interactionID: c.optionalInteger(), kind: c.text(), observedAt: c.text(), payload: c.text()}
-	archive := c.optionalText()
+		interactionID: c.optionalInteger(), kind: c.text(), observedAt: c.text(), payload: c.text(),
+		messageID: c.optionalInteger(), archiveReason: c.optionalText()}
 	if c.err != nil {
 		return nil, c.err
 	}
-	if archive != nil {
+	if (event.messageID == nil) == (event.archiveReason == nil) {
 		return nil, eventInvalid("member_runtime_events.message_id/archive_reason", "exactly one notification destination is required")
 	}
+	if reason := event.archiveReason; reason != nil &&
+		!slices.Contains([]string{"member_inactive", "fleet_deleted", "director_inactive", "head_not_ready", "duplicate_delivery"}, *reason) {
+		return nil, eventInvalid("member_runtime_events.archive_reason", *reason)
+	}
 
+	if stmt.ColumnType(c.index) == sqlite3.NULL {
+		return nil, fmt.Errorf("Run %d not found", event.runID)
+	}
 	event.memberID, event.fleetID, event.directorID = c.integer(), c.integer(), c.integer()
 	event.backend, event.identity, event.instance = c.text(), c.text(), c.text()
 	memberFleet, directorFleet, fleetDirector := c.integer(), c.integer(), c.integer()
@@ -119,9 +146,6 @@ func eventForMessage(conn *sqlite3.Conn, id int64) (_ *eventRecord, err error) {
 		fleetDirector != event.directorID || event.memberID == event.directorID {
 		return nil, eventInvalid("member_runs.ownership", "member/fleet/Director mismatch")
 	}
-	if min(id, event.id, event.runID, event.memberID, event.fleetID, event.directorID) <= 0 {
-		return nil, eventInvalid("event_id", "runtime event association requires positive identifiers")
-	}
 	if event.interactionID != nil {
 		i := &eventInteraction{id: c.integer(), runID: c.integer(), episode: c.integer(),
 			class: c.text(), opened: c.text(), evidence: c.text(), closed: c.optionalText(), reason: c.optionalText()}
@@ -133,6 +157,12 @@ func eventForMessage(conn *sqlite3.Conn, id int64) (_ *eventRecord, err error) {
 		}
 		if i.runID != event.runID {
 			return nil, eventInvalid("member_runtime_events.interaction_id", "cross-run interaction")
+		}
+		if !slices.Contains([]string{"permission_request", "question", "unknown_interaction"}, i.class) {
+			return nil, eventInvalid("member_interactions.classification", i.class)
+		}
+		if i.reason != nil && !slices.Contains([]string{"not_visible", "superseded", "process_exited", "monitor_lost"}, *i.reason) {
+			return nil, eventInvalid("member_interactions.close_reason", *i.reason)
 		}
 		event.interaction = i
 	}

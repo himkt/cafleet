@@ -111,9 +111,6 @@ func (event *eventRecord) verifyInteraction(payload *eventPayload) error {
 	if i == nil || i.episode <= 0 {
 		return eventInvalid("episode_seq", "interactive transition requires a positive episode")
 	}
-	if !slices.Contains([]string{"permission_request", "question", "unknown_interaction"}, i.class) {
-		return eventInvalid("member_interactions.classification", i.class)
-	}
 	if err := validateEventEvidence(jsontext.Value(i.evidence), nil); err != nil {
 		return err
 	}
@@ -127,9 +124,6 @@ func (event *eventRecord) verifyInteraction(payload *eventPayload) error {
 	}
 	if i.closed == nil || *i.closed != event.observedAt || i.reason == nil {
 		return eventInvalid("interaction_id", "event facts must match the linked interaction")
-	}
-	if !slices.Contains([]string{"not_visible", "superseded", "process_exited", "monitor_lost"}, *i.reason) {
-		return eventInvalid("member_interactions.close_reason", *i.reason)
 	}
 	payload.CloseReason = i.reason
 	return nil
