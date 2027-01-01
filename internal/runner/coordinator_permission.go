@@ -34,6 +34,7 @@ type permissionScreen struct {
 	observed detector.Observation
 	request  *authority.Request
 	plans    []backend.AnswerPlan
+	choices  map[string]control.InputSupportedChoice
 }
 
 func (c *InputCoordinator) receivePermission(request control.InputRequest, observation CoordinatorObservation, deadline time.Time) (*control.InputReply, error) {
@@ -171,6 +172,18 @@ func (c *InputCoordinator) permissionScreen(view detector.View) (permissionScree
 		}
 		result.plans = append(result.plans, plan)
 		request.Plans = append(request.Plans, converted)
+		if key := converted.Key.Choice; key != "" {
+			label, ok := matched.ChoiceLabels[key]
+			if !ok || label == "" {
+				return permissionScreen{}, errors.New("tested permission choice has no observed label")
+			}
+			if result.choices == nil {
+				result.choices = make(map[string]control.InputSupportedChoice)
+			}
+			result.choices[key] = control.InputSupportedChoice{
+				ChoiceID: key, Label: label, Scope: string(plan.ChoiceScope),
+			}
+		}
 	}
 	result.request = request
 	return result, nil
@@ -235,13 +248,11 @@ func (c *InputCoordinator) permissionInspection(live authority.Observation, scre
 			inspection.SupportedDecisions = append(inspection.SupportedDecisions, key.Decision)
 			continue
 		}
-		i := slices.IndexFunc(screen.plans, func(plan backend.AnswerPlan) bool { return plan.ChoiceID == key.Choice })
-		if i < 0 || i >= len(screen.observed.Choices) {
+		choice, ok := screen.choices[key.Choice]
+		if !ok {
 			return nil, errors.New("tested permission choice has no observed label")
 		}
-		inspection.SupportedChoices = append(inspection.SupportedChoices, control.InputSupportedChoice{
-			ChoiceID: key.Choice, Label: screen.observed.Choices[i], Scope: string(screen.plans[i].ChoiceScope),
-		})
+		inspection.SupportedChoices = append(inspection.SupportedChoices, choice)
 	}
 	return &control.InputReply{Inspection: inspection}, nil
 }

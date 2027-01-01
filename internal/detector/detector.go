@@ -35,7 +35,10 @@ type ComposerInspection struct {
 	Clipped, Scrolled, Fits bool
 }
 
-type AnswerMatch struct{ FocusedChoiceID *string }
+type AnswerMatch struct {
+	FocusedChoiceID *string
+	ChoiceLabels    map[string]string
+}
 
 const (
 	permissionRequest      = "permission_request"
@@ -231,9 +234,15 @@ func MatchAnswers(backend string, view View, observed Observation) (map[string]A
 		if match.focus == nil {
 			return nil, fmt.Errorf("answerable form %s has no focus anchor", match.id)
 		}
-		focused := focusedChoice(view, match)
+		answer := AnswerMatch{
+			FocusedChoiceID: focusedChoice(view, match),
+			ChoiceLabels:    make(map[string]string, len(match.choices)),
+		}
+		for _, choice := range match.choices {
+			answer.ChoiceLabels[choice.id] = choice.label
+		}
 		for _, id := range rules {
-			result[id] = AnswerMatch{FocusedChoiceID: focused}
+			result[id] = answer
 		}
 		break
 	}
