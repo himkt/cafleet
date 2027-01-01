@@ -4,7 +4,7 @@ monorepo_root = true
 config_roots = ["docs"]
 
 [tools]
-"aqua:pnpm/pnpm" = "12.30.1"
+"aqua:pnpm/pnpm" = "12.31.0"
 "core:go" = "1.27.5"
 "core:node" = "26.15.1"
 "github:leanprover/lean4" = "4.37.1"
