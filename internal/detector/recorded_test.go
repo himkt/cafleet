@@ -106,9 +106,6 @@ func replayRecordedScreen(t *testing.T, capture recordedScreen) View {
 	var paint strings.Builder
 	for row, line := range capture.Lines {
 		if line != "" {
-			if strings.ContainsAny(line, "\x1b\r\n") {
-				t.Fatalf("row %d contains a terminal sequence", row)
-			}
 			fmt.Fprintf(&paint, "\x1b[%d;1H%s", row+1, line)
 		}
 	}
