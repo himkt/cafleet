@@ -148,6 +148,7 @@ fn capability(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
         name.as_str(),
         "workflow"
             | "messaging"
+            | "lookup"
             | "repo-query"
             | "spawn-plan"
             | "wake"
@@ -163,7 +164,7 @@ fn capability(conn: &Connection, actor: &Actor, params: &Value) -> Result<Value>
     if current != expected_generation {
         return Err(fail("conflict", format!("current generation is {current}")));
     }
-    let previous = if enabled(conn, fleet, &name)? {
+    let previous = if (name == "lookup" && current == 0) || enabled(conn, fleet, &name)? {
         "enabled"
     } else {
         "disabled"

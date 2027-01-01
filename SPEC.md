@@ -67,13 +67,15 @@ PTY transport continues under SQLite contention. Events become durable at commit
 
 ## Follow a message
 
-A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. A recipient seeing a `fetch` reference runs `cafleet message show MESSAGE_ID --json` on the original database and reads the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
+A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. Use the [automatic lookup](assets/skills/cafleet/cli.md#automatic-lookup) attached to the current `fetch` reference when available. Otherwise run `cafleet message show MESSAGE_ID --json` on the original database and read the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
 
 ### Recipient PTY delivery
 
 The runner can stage a fetch reference when it fits a fresh, verified empty editor under [shared terminal guarantees](#shared-terminal-guarantees). A reserved message goes first, then the lowest eligible queued message ID per recipient. Delivery verifies the ordinary or event-bound association before writing. Self-sends follow the same delivery path. Any stored message can be looked up before notification.
 
 `sent` records acceptance of the complete reference write by the terminal and the corresponding database update. A reply gives separate evidence that the recipient acted. If SQLite is busy after the write, the same owner retries accounting for that write. A known zero-byte literal attempt can leave the row queued. A possibly effective interrupted write that cannot safely resume yields uncertainty and disarms automatic retry. Automatic Enter requires a fresh match for the exact staged reference and remains disarmed after interference. Inspect the receipt and pane before arranging a resend. If the reference cannot fit, enlarge the pane and wait for fresh output.
+
+For supported frontends, a complete automatic Enter arms a private, single-use lookup for that exact reference for up to two seconds. The registered recipient's pre-inference hook supplies its native session and turn IDs. The owner validates the actor, generations, prompt and committed ordinary message before issuing the body. Manual input revokes pending authorization. An issued receipt records the handoff and fences replay. Missing context still permits exact lookup by ID. PTY accounting and event verification retain their own acceptance criteria.
 
 See the [message reference](assets/skills/cafleet/cli.md#messages) and [delivery reporting](assets/skills/cafleet/cli.md#delivery-reporting). The decisions are specified by `Cli.messageCommand` in the [CLI contract](lean/Spec/Cli/Core.lean) and `Runner.applyAccounting` in the [runner contract](lean/Spec/Runner.lean). The [reachable-history contract](lean/Spec/Runner/Message/History.lean) states `Runner.message_attempt_bound`.
 

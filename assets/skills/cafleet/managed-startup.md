@@ -10,7 +10,7 @@ Run the supplied ready command alone first. Retry lost managed replies with the 
 
 ## Receive
 
-On `| fetch`, run `cafleet message show N --json` with the literal first number after `cafleet #` as N. Append `--database-url URL` for a nondefault database. Match message ID and sender to the notice and recipient to your member ID. Verify authority independently. Act once on `message.text` for null `event_id`. Route bound events to the Director for verification.
+On `| fetch`, use the native hook’s attached ordinary message. If absent or ambiguous, run `cafleet message show N --json` with the literal first number after `cafleet #` as N. Append `--database-url URL` for a nondefault database. Match message ID and sender to the notice and recipient to your member ID. Verify authority independently. Act once on `message.text` for null `event_id`. Route bound events to the Director for verification.
 
 ## References
 

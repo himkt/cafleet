@@ -103,6 +103,7 @@ pub(crate) struct TransportLimits {
     pub(crate) bytes_per_tick: usize,
 }
 pub(crate) struct Transport {
+    pub(super) lookup: Option<crate::agent::lookup::Channel>,
     terminal: TerminalState,
     size: TerminalSize,
     capture: Option<crate::agent::inspect::CaptureRecorder>,
@@ -239,6 +240,7 @@ impl Transport {
             editor_input_generation: 0,
             human_generation: 0,
             pointer_generation: 0,
+            lookup: None,
             input_classifier: InputClassifier::default(),
             last_prefix_byte: None,
             manual_submit: ManualSubmit::default(),
@@ -615,6 +617,9 @@ impl Transport {
 
     fn count_input(&mut self, classified: InputCounts) {
         if classified.affects_editor() {
+            if let Some(channel) = &self.lookup {
+                channel.cancel();
+            }
             self.manual_output_boundary = Some(self.screen_seq());
             self.editor_input_generation = self
                 .editor_input_generation
@@ -818,6 +823,9 @@ impl Transport {
         let write_deadline = guard.begin_write(self, bytes, completion_deadline)?;
         self.invalidate_input_drain();
         check_deadline(self.clock.now(), write_deadline)?;
+        if let Some(channel) = &self.lookup {
+            channel.cancel();
+        }
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let may_have_written = match &result {

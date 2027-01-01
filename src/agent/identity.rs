@@ -454,7 +454,12 @@ pub(crate) fn request(
             "private endpoint does not belong to the registered owner",
         ));
     }
-    let deadline = Instant::now() + CLIENT_BUDGET;
+    let deadline = Instant::now()
+        + if operation == super::lookup::OPERATION {
+            Duration::from_millis(1700)
+        } else {
+            CLIENT_BUDGET
+        };
     write_frame(
         &mut stream,
         &Request {
@@ -485,6 +490,7 @@ pub(crate) fn request(
 
 fn dispatch(
     conn: &mut Connection,
+    lookup: Option<&super::lookup::Channel>,
     owner: &ProcessIdentity,
     stream: &mut UnixStream,
     deadline: Instant,
@@ -517,6 +523,12 @@ fn dispatch(
         Ok(authority.actor)
     };
     crate::db::with_database_deadline(conn, deadline, |conn| {
+        if operation == super::lookup::OPERATION {
+            return match lookup {
+                Some(lookup) => lookup.attach(conn, &request, authorize),
+                None => Ok(serde_json::json!({})),
+            };
+        }
         if short {
             if matches!(operation.as_str(), "handover" | "evidence-export") {
                 return Err(fail(
@@ -544,7 +556,11 @@ pub(crate) struct Endpoint {
 }
 
 impl Endpoint {
-    pub(crate) fn start(database_url: &str, database: &Value) -> Result<Self> {
+    pub(crate) fn start(
+        database_url: &str,
+        database: &Value,
+        lookup: Option<super::lookup::Channel>,
+    ) -> Result<Self> {
         let owner = ProcessIdentity::current()?;
         let mut conn = crate::db::connect(database_url)?;
         ensure_same_database(&conn, database)?;
@@ -573,8 +589,13 @@ impl Endpoint {
                         match listener.accept() {
                             Ok((mut stream, _)) => {
                                 let deadline = Instant::now() + SERVER_BUDGET;
-                                let reply = match dispatch(&mut conn, &owner, &mut stream, deadline)
-                                {
+                                let reply = match dispatch(
+                                    &mut conn,
+                                    lookup.as_ref(),
+                                    &owner,
+                                    &mut stream,
+                                    deadline,
+                                ) {
                                     Ok(data) => Response::Ok(data),
                                     Err(CafleetError::DatabaseBusy(_)) => Response::Error(
                                         "busy: retry the original request ID".into(),

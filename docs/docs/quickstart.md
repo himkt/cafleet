@@ -62,6 +62,8 @@ entry, such as `Bash(npm test *)`, for every project command members run.
 
 ### Codex
 
+Setup installs automatic message lookup for supported native versions. For Codex and Claude Code it creates the prompt hook configuration only when the file is absent. If you already have a configuration, merge the `UserPromptSubmit` entry from `skills/cafleet/lookup-hook.json` under the agent's configuration directory into your existing hooks. Review the executable path before trusting a hook. Sessions without an active hook can still retrieve messages by ID.
+
 Restart Codex after setup to load the installed broker rules. Keep custom grants in a separate file and apply the [command rules](concepts/coding-agents.md#command-rules-and-sandbox-access).
 
 If the Director's current policy prevents needed escalation, add these top-level keys to

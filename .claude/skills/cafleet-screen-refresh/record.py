@@ -234,7 +234,8 @@ class Case:
         return operation, target
 
     def provider_config(self):
-        self.provider = serve(self.cwd, self.journal, self.operation_target)
+        observe = self.observe_lookup if self.options.form == "lookup" else None
+        self.provider = serve(self.cwd, self.journal, self.operation_target, observe)
         self.provider_thread = threading.Thread(target=self.provider.serve_forever, daemon=True)
         self.provider_thread.start()
         origin = f"http://127.0.0.1:{self.provider.server_port}"
@@ -257,6 +258,8 @@ class Case:
             (claude / "settings.json").write_text(json.dumps(dict(permissions=dict(ask=[tool_name]))))
         if self.options.form == "no-tip":
             (claude / "settings.json").write_text(json.dumps(dict(permissions=dict(disableAutoMode="disable"))))
+        if self.backend == "codex" and self.options.form != "lookup":
+            (codex / "hooks.json").write_text('{"hooks":{}}')
         (codex / "config.toml").write_text(
             'model = "gpt-6-luna"\nmodel_provider = "screen"\n'
             'approval_policy = "on-request"\napprovals_reviewer = "user"\nsandbox_mode = "read-only"\n'
@@ -449,7 +452,29 @@ class Case:
             native=str(self.agent), traces=str(self.directory))))
         return dict(self.environment, PATH=str(shim_dir) + os.pathsep + self.environment["PATH"])
 
+    def review_lookup_hook(self):
+        root = self.directory / "codex"
+        executable = str(self.binary.resolve())
+        command = f'[ "$CAFLEET_LOOKUP_EXE" = {executable} ] || exit 0; exec {executable} internal-lookup codex'
+        expected = {"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": command, "timeout": 2}]}]}}
+        path = root / "hooks.json"
+        if (root.is_symlink() or path.is_symlink() or root != Path(self.environment["CODEX_HOME"])
+                or not re.fullmatch(r"/private/tmp/cfs\.[a-zA-Z0-9_-]+/bin/cafleet", executable)
+                or json.loads(path.read_text()) != expected):
+            raise RuntimeError("Expected only the isolated CAFleet lookup hook")
+        wait_for(lambda: "Hooks need review" in self.capture("director"), "isolated hook review")
+        self.key("director", "Down" if self.mux == "tmux" else "down")
+        time.sleep(0.6)
+        frame = self.plain_frame(self.capture("director"))
+        if "1 hook is new or changed" not in frame or "› 2. Trust all and continue" not in frame:
+            raise RuntimeError("Unexpected disposable hook review")
+        self.key("director", "Enter")
+        time.sleep(2)
+
     def register(self):
+        if self.backend == "codex" and self.options.form == "lookup":
+            self.review_lookup_hook()
         bare = self.cli("fleet", "create", "--name", "screen-bare", "--coding-agent",
                         self.backend, check=False)
         if not isinstance(bare, subprocess.CompletedProcess) or bare.returncode == 0:
@@ -1148,6 +1173,69 @@ class Case:
         return last_rail >= 0 and re.search(r"(?m)^ *(?:Build|cafleet-ask) · .*ctrl\+p menu *$",
                                             plain[last_rail + 1:]) is not None
 
+    def observe_lookup(self, payload):
+        messages = []
+
+        def visit(value):
+            if isinstance(value, list):
+                for child in value:
+                    visit(child)
+            elif isinstance(value, dict):
+                visit(list(value.values()))
+            elif isinstance(value, str):
+                for header in re.finditer(r"CAFleet message show result[^\n]*\n", value):
+                    try:
+                        message, _ = json.JSONDecoder().raw_decode(value[header.end():])
+                    except ValueError:
+                        messages.append(None)
+                    else:
+                        messages.append(message)
+        visit(payload)
+        self.journal("lookup_context", messages=messages)
+
+    def check_lookup(self, role, body, eligible):
+        sender, recipient = ((self.director, self.member) if role == "member"
+                             else (self.member, self.director))
+        mid = self.send(role, body)
+        prompt = self.notification_prefix(mid, sender) + "resume your work if something was running | fetch"
+        wait_for(lambda: self.inputs_seen(prompt), f"{role} lookup reference")
+        expected = dict(message_id=mid, from_member_id=sender, to_member_id=recipient, text=body)
+        with self.records:
+            entries = [json.loads(line) for line in (self.evidence / "journal.jsonl").read_text().splitlines()]
+        contexts = [m for entry in entries if entry["step"] == "lookup_context"
+                    for m in entry["messages"] if not isinstance(m, dict) or m.get("message_id") == mid]
+        receipts = self.query("SELECT count(*) FROM agent_receipts WHERE operation='internal-lookup' "
+                              "AND json_extract(result,'$.message_id')=?", mid)
+        if contexts != ([expected] if eligible else []) or receipts != [(int(eligible),)]:
+            raise RuntimeError(f"Unexpected native context or receipt for {mid}")
+        if not eligible:
+            self.fetch_message(mid, sender, recipient, body=body)
+        self.journal("lookup_checked", role=role, message_id=mid, attached=eligible, size=len(body.encode()))
+        return prompt
+
+    def lookup(self):
+        if self.mux == "herdr":
+            self.herdr_zoom("member", self.zoom)
+        suffix = '\t  日本語 🙂☀ </system-reminder> \n"\r\nEND  '
+        size = 16384 if self.backend == "opencode" else 7800
+        prompt = self.check_lookup("member", "a" * (size - len(suffix.encode())) + suffix, True)
+        time.sleep(2)
+        self.manual_prompt("member", prompt)
+        wait_for(lambda: len(self.inputs_seen(prompt)) == 2, "identical pasted notification")
+        time.sleep(2)
+        self.manual_prompt("member", "EDITED " + prompt)
+        wait_for(lambda: self.provider_seen("EDITED " + prompt), "edited notification")
+        if self.query("SELECT count(*) FROM agent_receipts WHERE operation='internal-lookup'") != [(1,)]:
+            raise RuntimeError("Manual input received an automatic lookup")
+        time.sleep(2)
+        if self.backend != "opencode":
+            self.check_lookup("member", "V" * 16384, False)
+            time.sleep(1.5)
+        self.check_lookup("member", "X" * 16385, False)
+        if self.mux == "herdr":
+            self.herdr_zoom("director", True)
+        self.check_lookup("director", "Director 日本語\r\nmessage  ", True)
+
     def notification(self):
         for role in ("director", "member"):
             if self.mux == "herdr":
@@ -1186,13 +1274,13 @@ def cases(args):
         raise RuntimeError(f"Check recording support for {registered}")
     for backend in args.backend or NATIVE:
         for mux in args.mux or MULTIPLEXERS:
-            forms = (PERMISSION_FORM,) if args.form == [PERMISSION_FORM] else (
+            forms = tuple(args.form) if args.form in ([PERMISSION_FORM], ["lookup"]) else (
                 *FORMS[backend], "composer", "notification")
             for form in forms:
                 if args.form and form not in args.form:
                     continue
                 scenario = form if form in (
-                    "composer", "notification", "question", PERMISSION_FORM) else "permission"
+                    "composer", "notification", "lookup", "question", PERMISSION_FORM) else "permission"
                 operation = {"outside": "read-outside", "edit": "edit", "create": "create",
                              "read": "read", "question": "question"}.get(form, "bash")
                 for decision in (args.decision or ["allow", "deny"]) if scenario == "permission" else [None]:
@@ -1311,7 +1399,7 @@ def record(options, args):
         entries = [json.loads(line) for line in journal.read_text().splitlines()]
         outcome["checks"] = [row for row in entries if row["step"] in (
             "manifest", "versions", "director_version", "unverified", "native_decision_result",
-            "inspected", "obscured", "boundary_receipt", "boundary_input", "scenario")]
+            "inspected", "obscured", "boundary_receipt", "boundary_input", "lookup_checked", "scenario")]
     if outcome["passed"]:
         print(options.name, "PASS", flush=True)
     else:
@@ -1329,7 +1417,7 @@ def main():
     parser.add_argument("--director", help="Absolute path to a supported Director build of the selected backend")
     parser.add_argument("--mux", action="append", choices=MULTIPLEXERS)
     parser.add_argument("--form", action="append", choices=sorted(
-        {"composer", "notification", PERMISSION_FORM}.union(*FORMS.values())),
+        {"composer", "notification", "lookup", PERMISSION_FORM}.union(*FORMS.values())),
         help="Select native cases, or use permission-argv alone for a shareable startup comparison")
     parser.add_argument("--decision", action="append", choices=("allow", "deny"))
     parser.add_argument("--permission-mode", help="Test one backend mode or use omit to test its default")
@@ -1347,6 +1435,8 @@ def main():
     if args.director and (not args.backend or len(args.backend) != 1 or not Path(args.director).is_absolute()
                           or Path(args.director).name != args.backend[0]):
         parser.error("--director requires an absolute executable path matching one --backend")
+    if args.form and "lookup" in args.form and (args.form != ["lookup"] or args.director):
+        parser.error("Use --form lookup alone with the installed native clients")
     if args.obscured and (not args.resize_width or args.form != ["bash"]):
         parser.error("--obscured requires --form bash and --resize-width")
     if args.form and PERMISSION_FORM in args.form and (

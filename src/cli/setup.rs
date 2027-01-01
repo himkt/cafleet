@@ -1382,7 +1382,8 @@ mod tests {
             .require_current()
             .unwrap();
         let check_hook = |path: &Path, backend: &str| {
-            let config: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let config: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             let hook = &config["hooks"]["UserPromptSubmit"][0]["hooks"][0];
             assert_eq!(hook["type"], "command", "{backend}");
             assert_eq!(hook["timeout"], 2, "{backend}");
@@ -1394,6 +1395,10 @@ mod tests {
         };
         let claude_settings = dir.path().join(".claude/settings.json");
         check_hook(&claude_settings, "claude");
+        check_hook(
+            &dir.path().join(".claude/skills/cafleet/lookup-hook.json"),
+            "claude",
+        );
         let claude_user_config = b"{\n  \"hooks\": {}\n}\n\n";
         fs::write(&claude_settings, claude_user_config).unwrap();
         let skill = dir.path().join(".claude/skills/cafleet/SKILL.md");
@@ -1425,6 +1430,10 @@ mod tests {
         let retry = setup(&path, &codex_args, false);
         assert!(retry.status.success(), "{retry:?}");
         assert_eq!(fs::read(codex_hooks).unwrap(), codex_user_config);
+        check_hook(
+            &dir.path().join(".codex/skills/cafleet/lookup-hook.json"),
+            "codex",
+        );
         assert_eq!(fs::read(claude_settings).unwrap(), claude_user_config);
         assert!(!dir.path().join(".config/opencode").exists());
     }

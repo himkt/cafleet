@@ -585,9 +585,20 @@ pub(crate) fn run_service(
         clock.now(),
         &mut descriptor.spawn,
     )?;
-    let _agent_endpoint = crate::agent::identity::Endpoint::start(
+    let lookup = run
+        .native_version
+        .as_deref()
+        .and_then(|v| crate::agent::lookup::Channel::new(&run.backend, v, Some(run.run_id)));
+    if lookup.is_some()
+        && let Err(cause) =
+            crate::agent::lookup::configure(&mut descriptor.spawn, &settings.database_url)
+    {
+        eprintln!("Native lookup unavailable: {cause}");
+    }
+    let agent_endpoint = crate::agent::identity::Endpoint::start(
         &settings.database_url,
         &run.database_identity_json,
+        lookup.clone(),
     )
     .inspect_err(|cause| eprintln!("Private member agent endpoint unavailable: {cause}"))
     .ok();
@@ -607,6 +618,9 @@ pub(crate) fn run_service(
         },
         clock.clone(),
     )?;
+    if agent_endpoint.is_some() {
+        transport.lookup = lookup;
+    }
     if let Some(generation) = crate::agent::inspect::enabled_generation(&conn, run.fleet_id)? {
         match crate::agent::inspect::CaptureRecorder::start(
             &settings.database_url,

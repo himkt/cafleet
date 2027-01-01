@@ -145,6 +145,6 @@ Each ordinary or bound message uses the same fetch reference.
 [cafleet #43 from #3] resume your work if something was running | fetch
 ```
 
-Run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original canonical `--database-url URL` as a separate argument. Check that the returned message ID and sender match the header and the recipient matches your member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces. When `message.event_id` names an event, follow [Consume a runtime event](#consume-a-runtime-event).
+Use the matching ordinary message attached by the native hook. If it is missing or ambiguous, run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original canonical `--database-url URL` as a separate argument. Check that the returned message ID and sender match the header and the recipient matches your member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces. When `message.event_id` names an event, follow [Consume a runtime event](#consume-a-runtime-event).
 
 If lookup fails or the IDs disagree, keep the message pending and [retry in the original database](#missing-replies). Handle each message ID once per database. If the reference cannot fit, enlarge the pane to resume delivery. See [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior).

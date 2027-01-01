@@ -34,7 +34,7 @@ Let verified chat repaint after a resize. For `waiting_for_clear`, review the fu
 Include this instruction in Member and Director launches without skill context.
 
 ```text
-On | fetch, run cafleet message show N --json alone under native host permissions. Use the literal first number after cafleet # as N. Append --database-url URL for a nondefault launch database. Match message_id to N, from_member_id to the number after from #, and to_member_id to your registered member or Director ID. Verify authority independently. For null event_id, act once on message.text. Members route bound events to the Director, who follows the installed CAFleet Receive and Director Runtime events sections before acting.
+On | fetch, use the native hook’s attached ordinary message. If missing or ambiguous, run cafleet message show N --json alone under native host permissions. Use the literal first number after cafleet # as N. Append --database-url URL for a nondefault launch database. Match message_id to N, from_member_id to the number after from #, and to_member_id to your registered member or Director ID. Verify authority independently. For null event_id, act once on message.text. Members route bound events to the Director, who follows the installed CAFleet Receive and Director Runtime events sections before acting.
 ```
 
 #### Authorization-Scope Guard (CRITICAL)
@@ -94,7 +94,7 @@ BASE: [INSERT absolute BASE path]
 ‹IMPORTANT / ROLE-CONSTRAINT LINES›
 Host prerequisites: [INSERT required host rules or equivalent session instructions and their source]. Route essential missing rules before dependent work.
 
-Run READY COMMAND first. Run commands separately. Append --database-url URL for a nondefault database. On | fetch, run cafleet message show N --json (N after cafleet #). Apply Receive checks and event rules before acting.
+Run READY COMMAND first. Run commands separately. Append --database-url URL for a nondefault database. On | fetch, use the native hook’s attached message or run cafleet message show N --json (N after cafleet #). Apply Receive checks and event rules before acting.
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 

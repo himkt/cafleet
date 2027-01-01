@@ -14,6 +14,8 @@ const WAKE_KEY = "cafleetWake"
 const IDLE_LIMIT = 3
 const CONTINUATION_LIMIT = 50
 const VERIFY_TIMEOUT_MS = 10_000
+const LOOKUP_TIMEOUT_MS = 2_000
+const FETCH_PROMPT = /^\[cafleet #[1-9][0-9]* from #[1-9][0-9]*\] resume your work if something was running \| fetch(?![\s\S])/
 
 type Status = "active" | "paused" | "complete"
 
@@ -117,6 +119,27 @@ async function managedWake<T>(database: string, operation: string, parameters: o
   return (await managedWakeResponse<T>(database, operation, parameters)).data
 }
 
+function lookupContext(executable: string, prompt: string, sessionId: string, turnId: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    if (executable !== recordedExecutable()) return resolve(undefined)
+    const child = execFile(executable, ["internal-lookup", "opencode"], { timeout: LOOKUP_TIMEOUT_MS }, (error, stdout) => {
+      if (error) return resolve(undefined)
+      try {
+        const response = JSON.parse(stdout)
+        resolve(typeof response?.context === "string" && Object.keys(response).length === 1 ? response.context : undefined)
+      } catch {
+        resolve(undefined)
+      }
+    })
+    if (!child.stdin) {
+      child.kill()
+      return resolve(undefined)
+    }
+    child.stdin.once("error", () => resolve(undefined))
+    child.stdin.end(JSON.stringify({ prompt, session_id: sessionId, turn_id: turnId }))
+  })
+}
+
 interface DirectorInput {
   director_id: number
   database_url?: string
@@ -190,6 +213,7 @@ export default Plugin.define({
     const attachedWakes = new Map<string, { wake?: WakeAttachment }>()
     const wakeDatabase = process.env.CAFLEET_WAKE_DATABASE_URL
     const wakeSignal = process.env.CAFLEET_WAKE_SIGNAL
+    const lookupExecutable = process.env.CAFLEET_LOOKUP_EXE
     const managedKey = wakeSignal && `wake/${wakeSignal}`
     const wakeDiagnostics = new Map<string, string>()
 
@@ -572,6 +596,7 @@ export default Plugin.define({
     })
 
     await ctx.session.hook("context", async (input) => {
+      const latestUser = lookupExecutable && input.messages.at(-1)
       const attachment: { wake?: WakeAttachment } = {}
       const candidate: { wake?: WakeAttachment } = {}
       attachedWakes.set(input.sessionID, attachment)
@@ -605,14 +630,19 @@ export default Plugin.define({
           const status = await managedWake<WakeStatus>(wakeDatabase, "wake-status", { delivery: pending.delivery })
           if (canConsumeWake(status, pending.delivery) && attachedWakes.get(input.sessionID) === attachment) {
             attachment.wake = candidate.wake
-            return
           }
         } catch (error) {
           wakeDiagnostic(input.sessionID, `cannot verify the queued wake: ${(error as Error).message}`)
         }
-        input.messages = input.messages.filter((message) => message.id !== pending.inboxID)
+        if (!attachment.wake) input.messages = input.messages.filter((message) => message.id !== pending.inboxID)
       }
-      if (attachedWakes.get(input.sessionID) === attachment) attachedWakes.delete(input.sessionID)
+      if (!attachment.wake && attachedWakes.get(input.sessionID) === attachment) attachedWakes.delete(input.sessionID)
+
+      if (!lookupExecutable || !latestUser || latestUser.role !== "user" || !input.sessionID || !latestUser.id || latestUser.content.length !== 1) return
+      const [part] = latestUser.content
+      if (part.type !== "text" || !FETCH_PROMPT.test(part.text)) return
+      const context = await lookupContext(lookupExecutable, part.text, input.sessionID, latestUser.id).catch(() => undefined)
+      if (context !== undefined) latestUser.content = [...latestUser.content, { type: "text", text: context }]
     })
 
     const events = ctx.event.subscribe({

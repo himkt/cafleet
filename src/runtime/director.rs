@@ -131,6 +131,11 @@ pub(crate) fn run(
             environment: Vec::new(),
             size,
         };
+        if let Ok(settings) = Settings::new(database_url.clone())
+            && let Err(cause) = crate::agent::lookup::configure(&mut spec, &settings.database_url)
+        {
+            eprintln!("Native lookup unavailable: {cause}");
+        }
         let mut wake = if open_code {
             prepare_wake(&mut spec, database_url.clone(), relay.clock.now())
                 .inspect_err(|cause| eprintln!("Private Director wake signal unavailable: {cause}"))
@@ -318,9 +323,14 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
         {
             eprintln!("Private operator binding unavailable: {cause}");
         }
-        let endpoint = crate::agent::identity::Endpoint::start(&settings.database_url, &database)
-            .inspect_err(|cause| eprintln!("Private Director agent endpoint unavailable: {cause}"))
-            .ok();
+        let lookup = crate::agent::lookup::Channel::new(agent.name(), version, None);
+        let endpoint = crate::agent::identity::Endpoint::start(
+            &settings.database_url,
+            &database,
+            lookup.clone(),
+        )
+        .inspect_err(|cause| eprintln!("Private Director agent endpoint unavailable: {cause}"))
+        .ok();
         let mut director = Director::new(
             session,
             settings,
@@ -329,6 +339,9 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             pty_capability,
             self.clock.now(),
         );
+        if endpoint.is_some() {
+            self.transport.lookup = lookup;
+        }
         director.agent_endpoint = endpoint;
         let plan = agent.composer_plan(ComposerOperation::Prompt);
         self.transport.set_preview_submit(plan.submit());
