@@ -307,6 +307,7 @@ type ObservationController struct {
 	request          *ObservedRequest
 	answers          map[string]detector.AnswerMatch
 	generation       uint64
+	requestReady     func() bool
 }
 
 func NewObservationController(run broker.RunRecord) (*ObservationController, error) {
@@ -395,7 +396,7 @@ func (controller *ObservationController) Poll(frame ObservationFrame, moment Obs
 	if err := controller.order.check(frame.OutputSeq, moment); err != nil {
 		return EpisodeUpdate{}, err
 	}
-	if frame.OutputSeq != controller.order.seq || frame.View.Screen.SynchronizedOutput != controller.synchronized ||
+	if controller.started && controller.geometry == nil || frame.OutputSeq != controller.order.seq || frame.View.Screen.SynchronizedOutput != controller.synchronized ||
 		controller.update.NextDeadline != nil && !moment.Monotonic.Before(*controller.update.NextDeadline) {
 		return controller.Observe(frame, moment)
 	}
@@ -446,11 +447,17 @@ func sameObservationValue[T comparable](a, b *T) bool {
 }
 
 func (controller *ObservationController) CurrentRequest() *ObservedRequest {
-	if controller.synchronized {
+	if controller.synchronized || controller.requestReady != nil && !controller.requestReady() {
 		return nil
 	}
 	return cloneObservationField(controller.request)
 }
+
+func (controller *ObservationController) ActiveEpisode() (int64, broker.InteractionClass, bool) {
+	return controller.tracker.ActiveEpisode()
+}
+
+func (controller *ObservationController) RequestGeneration() uint64 { return controller.generation }
 
 func (controller *ObservationController) Health(writer ObservationWriterStatus) control.ObservationHealth {
 	degraded := writer.Diagnostic != nil || writer.GapOpenSince != nil || writer.Fenced

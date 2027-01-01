@@ -21,25 +21,33 @@ const latestRunnerDiagnosticRows = 5
 
 func PersistRunnerDiagnostics(conn *sqlite3.Conn, owner RunOwner, entries []RunnerDiagnosticEntry, dropped uint64, at string) error {
 	return ownedTransaction(conn, owner, func(run RunRecord) error {
-		for _, entry := range entries {
-			if err := upsertRunnerDiagnostic(conn, run.RunID, entry); err != nil {
-				return err
-			}
+		return PersistRunnerDiagnosticsInTransaction(conn, run, entries, dropped, at)
+	})
+}
+
+// PersistRunnerDiagnosticsInTransaction writes diagnostics for a run validated in the caller's transaction.
+func PersistRunnerDiagnosticsInTransaction(conn *sqlite3.Conn, run RunRecord, entries []RunnerDiagnosticEntry, dropped uint64, at string) error {
+	if conn.GetAutocommit() {
+		return errors.New("runner diagnostics require a caller-owned transaction")
+	}
+	for _, entry := range entries {
+		if err := upsertRunnerDiagnostic(conn, run.RunID, entry); err != nil {
+			return err
 		}
-		if dropped > 0 {
-			overflow := RunnerDiagnosticEntry{
-				Source: "event_writer", Message: fmt.Sprintf("diagnostic buffer overflow: %d entries dropped", dropped),
-				FirstAt: at, LastAt: at, Count: 1,
-			}
-			if err := upsertRunnerDiagnostic(conn, run.RunID, overflow); err != nil {
-				return err
-			}
+	}
+	if dropped > 0 {
+		overflow := RunnerDiagnosticEntry{
+			Source: "event_writer", Message: fmt.Sprintf("diagnostic buffer overflow: %d entries dropped", dropped),
+			FirstAt: at, LastAt: at, Count: 1,
 		}
-		return execStatement(conn, `DELETE FROM member_runner_diagnostics WHERE run_id=?1 AND diagnostic_id NOT IN (
-			SELECT diagnostic_id FROM member_runner_diagnostics WHERE run_id=?1
-			ORDER BY last_at DESC, diagnostic_id DESC LIMIT ?2)`, func(stmt *sqlite3.Stmt) error {
-			return errors.Join(stmt.BindInt64(1, run.RunID), stmt.BindInt64(2, runnerDiagnosticRows))
-		})
+		if err := upsertRunnerDiagnostic(conn, run.RunID, overflow); err != nil {
+			return err
+		}
+	}
+	return execStatement(conn, `DELETE FROM member_runner_diagnostics WHERE run_id=?1 AND diagnostic_id NOT IN (
+		SELECT diagnostic_id FROM member_runner_diagnostics WHERE run_id=?1
+		ORDER BY last_at DESC, diagnostic_id DESC LIMIT ?2)`, func(stmt *sqlite3.Stmt) error {
+		return errors.Join(stmt.BindInt64(1, run.RunID), stmt.BindInt64(2, runnerDiagnosticRows))
 	})
 }
 
