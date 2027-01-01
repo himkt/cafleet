@@ -875,24 +875,23 @@ impl ProcessTable for SystemProcessTable {
         }))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     fn entry(&self, pid: i64) -> Result<Option<ProcessEntry>> {
-        #[cfg(target_os = "macos")]
         let Some(process) = ProcessIdentity::read(pid)? else {
             return Ok(None);
         };
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "ppid=", "-o", "args=", "-p", &pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| CafleetError::App(format!("cannot run ps: {error}")))?;
-        let entry = parse_ps_output(pid, &String::from_utf8_lossy(&output.stdout))?;
-        #[cfg(target_os = "macos")]
-        if let Some(mut entry) = entry {
-            entry.argv = kernel_arguments(&process, entry.parent)?;
-            return Ok(Some(entry));
-        }
-        Ok(entry)
+        let info = process_short_info(pid)?;
+        ensure(
+            i64::from(info.pbsi_pid) == pid,
+            "unexpected process identity",
+        )?;
+        let parent = i64::from(info.pbsi_ppid);
+        let argv = kernel_arguments(&process, parent)?;
+        ensure(
+            process.matches()? && i64::from(process_short_info(pid)?.pbsi_ppid) == parent,
+            "process ancestry changed during verification",
+        )?;
+        Ok(Some(ProcessEntry { parent, argv }))
     }
 
     #[cfg(target_os = "linux")]
@@ -952,28 +951,6 @@ pub(crate) fn parse_nspid_nested(status: &str) -> Result<bool> {
         CafleetError::App(format!("malformed /proc/self/status NSpid line: {line}"))
     })?;
     Ok(fields.len() > 1)
-}
-
-#[cfg_attr(
-    target_os = "linux",
-    allow(dead_code, reason = "the ps reader runs only outside Linux")
-)]
-pub(crate) fn parse_ps_output(pid: i64, output: &str) -> Result<Option<ProcessEntry>> {
-    let Some(line) = output.lines().find(|line| !line.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let mut fields = line.split_whitespace();
-    let parent = fields
-        .next()
-        .and_then(|field| field.parse().ok())
-        .ok_or_else(|| CafleetError::App(format!("ps printed no parent for {pid}: {line}")))?;
-    let argv: Vec<String> = fields.map(str::to_owned).collect();
-    if argv.is_empty() {
-        return Err(CafleetError::App(format!(
-            "ps printed no command for {pid}: {line}"
-        )));
-    }
-    Ok(Some(ProcessEntry { parent, argv }))
 }
 
 #[cfg(test)]

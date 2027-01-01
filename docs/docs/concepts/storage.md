@@ -38,7 +38,7 @@ Use a fresh database for each CAFleet version or incompatible development build.
 2. After upgrading, run `cafleet setup` once. It creates the version's `~/.local/share/cafleet/cafleet_<VERSION>.db` and installs the embedded assets; until then `cafleet doctor` reports the database as absent.
 3. Create your fleets anew.
 
-For an explicit `--database-url`, select a fresh path when running setup. When moving from v0.45.0 to v0.46.0, use v0.45.0 to quiesce the old fleets and keep their database and artifacts for history. Use the v0.46.0 executable and its freshly installed assets to launch new sessions.
+For an explicit `--database-url`, select a fresh path when running setup. Use the previous release to quiesce its fleets and preserve their database and artifacts for history. Start new sessions with the matching executable, fresh database and freshly installed assets.
 
 ## Installed assets
 

@@ -79,7 +79,7 @@ You can invoke the same skill separately to replace a member after a demonstrate
 
 Compare [backend capabilities](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/coding-agents.md) for reasoning effort and sandbox isolation. See [Pane layout](members.md#pane-layout) to identify members by pane title or label.
 
-The backend's measured framing and plain-input limit determine whether the [fetch reference](members.md#pane-size) fits. See [Backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior) for the fit checks and the modules that define the measured values.
+The backend's measured framing and plain-input limit determine whether the [notification](members.md#pane-size) fits. See [Backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior) for the fit checks and the modules that define the measured values.
 
 ## Backend configuration
 

@@ -84,6 +84,7 @@ pub(crate) struct Placement {
     pub(crate) mux_window_id: Option<String>,
     pub(crate) mux_window_name: Option<String>,
     pub(crate) window_ordinal: i64,
+    pub(crate) column_side: crate::multiplexer::layout::ColumnSide,
     pub(crate) mux_pane_id: Option<String>,
     pub(crate) coding_agent: String,
     pub(crate) created_at: String,
@@ -91,7 +92,7 @@ pub(crate) struct Placement {
 }
 
 /// The columns [`Placement::from_row`] reads from placement `p` and member `m`.
-pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.mux_pane_id, p.coding_agent, m.registered_at, p.mux_server";
+pub(crate) const PLACEMENT_COLUMNS: &str = "p.backend, p.mux_session, p.mux_window_id, p.mux_window_name, p.window_ordinal, p.mux_pane_id, p.coding_agent, m.registered_at, p.mux_server, p.column_side";
 
 impl Placement {
     pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
@@ -103,6 +104,7 @@ impl Placement {
             mux_window_id: column(row, offset + 2, "member_placements.mux_window_id")?,
             mux_window_name: column(row, offset + 3, "member_placements.mux_window_name")?,
             window_ordinal: row.get(offset + 4)?,
+            column_side: row.get(offset + 9)?,
             mux_pane_id: column(row, offset + 5, "member_placements.mux_pane_id")?,
             coding_agent: read_placement_name(
                 row,
@@ -154,6 +156,7 @@ fn read_placement_name(
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MemberRecord {
+    pub(crate) description: String,
     pub(crate) member_id: i64,
     pub(crate) fleet_id: i64,
     pub(crate) name: String,

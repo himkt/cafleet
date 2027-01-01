@@ -488,6 +488,26 @@ private def publishedCause (body : EventBody) (delivery : Delivery) : List (Stri
     if delivery.status == .uncertain then [cause stop.text] else []
   | _ => []
 
+private def directorAction (run : Run) (body : EventBody) (id : Nat) (interaction : Option Nat) :
+    Except String Wire.Value := do
+  let action (kind instruction : String) (args : List String) : Wire.Value :=
+    let argv := ["cafleet"] ++ args ++ ["--json", "--database-url", "sqlite:///" ++ run.owner.database.canonicalPath]
+    .obj [("kind", .str kind), ("instruction", .str instruction), ("inspect_argv", .arr (argv.map Wire.Value.str))]
+  match body with
+  | .opened _ classification =>
+    if classification == .unknownInteraction then return .null
+    let some current := interaction | throw (invalid "interaction_id" "an opening requires an interaction")
+    return action ("review_" ++ classification.text)
+      "Verify the event and inspect the current request under the Director's approval policy."
+      ["permission", "inspect", toString current, "--event-id", toString id, "--from-member-id", toString run.directorId]
+  | .stalled input true _ =>
+    return action "reconcile_uncertain_input" "Inspect the uncertain input and the member's pane before reconciliation."
+      ["input", "show", toString input]
+  | .stalled _ false _ =>
+    return action "review_stalled_delivery" "Verify the editor before resuming delivery."
+      ["member", "capture", toString run.memberId]
+  | _ => return .null
+
 def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option Nat)
     (delivery : Option Delivery) : Except String String := do
   let classification := match t.body with
@@ -523,7 +543,8 @@ def eventPayload (run : Run) (t : Transition) (id : Nat) (interactionId : Option
     ("source", .str (if classification.isSome then "runner_screen" else "runner_lifecycle")),
     ("evidence", .obj (evidenceFields e.backend e.nativeVersion e.ruleId e.screenSeq ++
       [("evidence_digest", .str e.digest)]))]
-  let encoded ← Wire.encode (.obj (common ++ extra))
+  let action ← directorAction run t.body id interactionId
+  let encoded ← Wire.encode (.obj (common ++ extra ++ [("director_action", action)]))
   require (encoded.utf8ByteSize <= 16384) "payload_json" "complete payload exceeds bound"
   return encoded
 

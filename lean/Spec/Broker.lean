@@ -156,9 +156,9 @@ def registerFleet (db : Rows) (boot : FleetBootstrap) (launch : LaunchIdentity)
   if boot.id != expectId then
     throw (.broker (.application "fleet allocation changed during registration"))
   let memberId ← (allocate db.memberSequence (db.members.map (·.id))).mapError .broker
-  let director : MemberRow := ⟨memberId, boot.id, "Director", boot.stamp, "active"⟩
+  let director : MemberRow := ⟨memberId, boot.id, "Director", boot.stamp, "active", "Root Director for this fleet"⟩
   let raw : PlacementRow := ⟨memberId, launch.session, launch.server, launch.backend, launch.agent,
-    0, some launch.windowId, some windowName, some launch.paneId⟩
+    0, some launch.windowId, some windowName, some launch.paneId, "left"⟩
   let fleet : FleetRow := ⟨boot.id, boot.name, boot.stamp, none, some memberId, 0⟩
   let placement ← (read (Storage.decodePlacement director raw)).mapError .broker
   let created ← (read (Storage.decodeFleet fleet)).mapError .broker
@@ -177,6 +177,7 @@ structure PendingPlacement where
   backend : String
   agent : String
   ordinal : Int
+  side : String
   deriving DecidableEq, Repr
 
 inductive WindowAllocation where
@@ -185,6 +186,7 @@ inductive WindowAllocation where
   deriving DecidableEq, Repr
 
 structure MemberRegistration where
+  description : String
   name : String
   stamp : String
   target : PendingPlacement
@@ -206,9 +208,9 @@ def registerMember (db : Rows) (fleetId : Int) (registration : MemberRegistratio
         throw (.application s!"fleet {fleetId} window ordinal changed under the layout lock")
       else pure (db.fleets.map fun f => if priorOrdinal f then { f with lastWindowOrdinal := target.ordinal } else f)
   let id ← allocate db.memberSequence (db.members.map (·.id))
-  let member : MemberRow := ⟨id, fleetId, registration.name, registration.stamp, "active"⟩
+  let member : MemberRow := ⟨id, fleetId, registration.name, registration.stamp, "active", registration.description⟩
   let placement : PlacementRow := ⟨id, target.session, director.server, target.backend, target.agent,
-    target.ordinal, none, none, none⟩
+    target.ordinal, none, none, none, target.side⟩
   let run : RunIntent := ⟨id, registration.generation, registration.owner, registration.intent⟩
   let next := { db with
     fleets := fleets
@@ -281,15 +283,42 @@ def getMember (db : Rows) (id fleetId : Int) : Except Error (Option MemberRecord
   let some placement := db.placements.find? (·.member == id) | return none
   return some (← memberRecord fleet member placement)
 
-def listMembers (db : Rows) (id : Int) : Except Error (List MemberRecord) := do
+structure MemberActivity where
+  member : MemberRecord
+  lastSent : Option String
+  lastReceived : Option String
+  idleSeconds : Option Int
+  deriving DecidableEq, Repr
+
+private def maxText (a b : Option String) : Option String :=
+  match a, b with
+  | none, b => b
+  | a, none => a
+  | some a, some b => some (if a < b then b else a)
+
+def memberActivity (messages : List MessageRow) (member : MemberRecord) (nowNs : Int) : Except Error MemberActivity := do
+  let maximum := fun predicate => (messages.filter predicate).foldl
+    (fun latest row => maxText latest (some row.createdAt)) none
+  let sent := maximum (·.sender == member.member.id)
+  let received := maximum (·.recipient == member.member.id)
+  let idle ← match maxText sent received with
+    | none => pure none
+    | some latest => do
+      let timestamp ← read (Storage.parseAgeTimestamp latest)
+      pure (some (max 0 (nowNs - timestamp) / 1000000000))
+  return ⟨member, sent, received, idle⟩
+
+def listMembers (db : Rows) (id nowNs : Int) : Except Error (List MemberActivity) := do
   let fleet ← requireLiveFleet db id
   let members := (db.members.filter fun m => m.fleet == id && m.status == "active").mergeSort (fun a b => a.id ≤ b.id)
   let joined := members.filterMap fun m => (db.placements.find? (·.member == m.id)).map (m, ·)
-  joined.mapM fun (member, placement) => memberRecord fleet member placement
+  joined.mapM fun (member, placement) => do
+    let record ← memberRecord fleet member placement
+    memberActivity db.messages record nowNs
 
 attribute [spec_entry] requireFleet requireLiveFleet directorPlacement showMessage send finish
   sendTransaction allocateFleet verifyUnbound registerFleet registerMember publishPlacement deregisterMember
-  deleteFleet listFleets getMember listMembers rollback_preserves_rows committed_lost_reply_preserves_update
+  deleteFleet listFleets getMember memberActivity listMembers rollback_preserves_rows committed_lost_reply_preserves_update
 
 #print axioms rollback_preserves_rows
 #print axioms committed_lost_reply_preserves_update

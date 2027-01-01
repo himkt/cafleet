@@ -12,6 +12,7 @@ use rusqlite::Connection;
 pub(crate) struct KeyAcknowledgment {
     pub(crate) member_id: i64,
     pub(crate) pane_id: String,
+    pub(crate) keys: Vec<String>,
 }
 
 fn effect_error(member_id: i64, cause: CafleetError, started: bool) -> CafleetError {
@@ -95,6 +96,7 @@ pub(crate) fn press_member_with_mux(
             CafleetError::App(cause.to_string())
         })?;
         Ok(KeyAcknowledgment {
+            keys: keys.canonical(),
             member_id,
             pane_id: pane_id.clone(),
         })

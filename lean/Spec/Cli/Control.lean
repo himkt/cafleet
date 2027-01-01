@@ -378,7 +378,8 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
   let submitted := reply.status == .accepted
   if inv.flag "--json" then
     let body := [("member_id", number id), ("pane_id", .str target.paneId)] ++
-      (if exec then [("coding_agent", .str m.placement.agent)] else []) ++
+      (if exec then [("coding_agent", .str m.placement.agent), ("command", .str literal),
+        ("dispatched", .bool submitted)] else [("text", .str literal)]) ++
       [("input_id", nullable count reply.inputId), ("delivery", deliveryValue delivery)]
     emit host (.json (.obj body))
   else
@@ -389,6 +390,14 @@ def dispatchMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) 
       | false, false => s!"Queued prompt for member {id} ({target.paneId})."
     emit host (.text (line ++ deliveryLines delivery reply.inputId inv.databaseUrl))
   return 0
+
+private def canonicalKey : Multiplexer.Key → String
+  | .literal c => String.singleton c
+  | .named "BSpace" _ => "Backspace"
+  | .named name _ => name
+  | .fn n => s!"F{n}"
+  | .ctrl c => s!"Ctrl+{c}"
+  | .shiftTab => "Shift+Tab"
 
 def pressDiagnostic (id : Int) (started : Bool) : String :=
   if started then
@@ -511,7 +520,8 @@ private def pressMemberAt (host : CommonHost) (evidence : Evidence) (inv : Invoc
   | .startedFailure cause => throw (Failure.app cause (pressDiagnostic id true))
   | .acknowledged => pure ()
   if inv.flag "--json" then
-    emit host (.json (.obj [("member_id", number id), ("pane_id", .str pressedPane.paneId)]))
+    emit host (.json (.obj [("member_id", number id), ("pane_id", .str pressedPane.paneId),
+      ("keys", .arr (keys.map (fun key => .str (canonicalKey key)))), ("status", .str "acknowledged")]))
   else
     emit host (.text s!"Acknowledged keys for member {id} ({pressedPane.paneId}).")
   return 0
@@ -539,10 +549,13 @@ def captureMember (host : CommonHost) (evidence : Evidence) (inv : Invocation) :
   let argv ← appResult ((Multiplexer.captureArgs server target.paneId lines).mapError ("capture failed: " ++ ·))
   request "capture pane" argv
   let raw ← appResult (observed.captured.mapError ("capture failed: " ++ ·))
-  let content := Formatting.stripAnsi (Multiplexer.captureWindow raw lines.toNat)
+  let window := Multiplexer.captureWindow raw lines.toNat
+  let content := if inv.flag "--ansi" then window else Formatting.stripAnsi window
   if inv.flag "--json" then
+    let digest ← appResult (Digest.sha256 content.toUTF8)
     emit host (.json (.obj [("member_id", number id), ("pane_id", .str target.paneId),
-      ("lines", number lines), ("content", .str content), ("captured_at", .str host.wallTime.stamp)]))
+      ("lines", number lines), ("content", .str content), ("captured_at", .str host.wallTime.stamp),
+      ("content_sha256", .str digest)]))
   else emit host (.capture content)
   return 0
 

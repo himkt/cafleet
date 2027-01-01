@@ -49,7 +49,7 @@ theorem database_duplicate_rejected (options : DatabaseOptions) (level : Level)
 
 inductive Command where
   | launch | memberRun | setup | doctor
-  | fleetCreate | fleetList | fleetDelete
+  | fleetCreate | fleetList | fleetShow | fleetDelete
   | memberCreate | memberDelete | memberShow | memberList | memberPrompt | memberExec
   | memberPress | memberCapture
   | messageSend | messageShow | eventShow | inputShow | inputReconcile
@@ -63,6 +63,7 @@ def Command.path : Command → List String
   | .doctor => ["doctor"]
   | .fleetCreate => ["fleet", "create"]
   | .fleetList => ["fleet", "list"]
+  | .fleetShow => ["fleet", "show"]
   | .fleetDelete => ["fleet", "delete"]
   | .memberCreate => ["member", "create"]
   | .memberDelete => ["member", "delete"]
@@ -81,7 +82,7 @@ def Command.path : Command → List String
   | .permissionRespond => ["permission", "respond"]
 
 def Command.all : List Command :=
-  [.launch, .memberRun, .setup, .doctor, .fleetCreate, .fleetList, .fleetDelete,
+  [.launch, .memberRun, .setup, .doctor, .fleetCreate, .fleetList, .fleetShow, .fleetDelete,
    .memberCreate, .memberDelete, .memberShow, .memberList, .memberPrompt, .memberExec,
    .memberPress, .memberCapture, .messageSend, .messageShow, .eventShow, .inputShow,
    .inputReconcile, .permissionInspect, .permissionRespond]
@@ -142,9 +143,9 @@ def Command.syntax : Command → Syntax
   | .setup => { options := [⟨"--coding-agent", agents, false⟩], repeated := some "--coding-agent" }
   | .doctor | .fleetList => { options := [json] }
   | .fleetCreate => { options := [required "--name", required "--coding-agent" agents, json] }
-  | .fleetDelete | .memberList => { options := [json], positions := [pos "FLEET_ID"] }
+  | .fleetShow | .fleetDelete | .memberList => { options := [json], positions := [pos "FLEET_ID"] }
   | .memberCreate =>
-      { options := [required "--fleet-id" .integer, required "--name",
+      { options := [required "--fleet-id" .integer, required "--name", ⟨"--description", .text, false⟩,
                     ⟨"--coding-agent", agents, false⟩, ⟨"--model", .text, false⟩,
                     ⟨"--effort", .text, false⟩, ⟨"--permission-mode", .text, false⟩, fileArg, json]
         positions := [body "PROMPT"], exclusive := [("<PROMPT>", "--file")] }
@@ -157,7 +158,7 @@ def Command.syntax : Command → Syntax
       { options := [director, json]
         positions := [pos "MEMBER_ID" .positive, ⟨required "<KEY>", 64, false⟩] }
   | .memberCapture =>
-      { options := [⟨"--lines", .integer, false⟩, json]
+      { options := [⟨"--lines", .integer, false⟩, ⟨"--ansi", .flag, false⟩, json]
         positions := [pos "MEMBER_ID"] }
   | .messageSend =>
       { options := [required "--from-member-id" .integer, required "--to-member-id" .integer,

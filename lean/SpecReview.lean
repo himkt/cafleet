@@ -661,6 +661,9 @@ private def checkAgentFetch : IO Unit := do
   for (director, recipient) in [
       (none, 12), (some (⟨11, 3, database⟩ : Agent.Director), 11)] do
     let preview (tag : String) : Agent.Input := .preview director recipient database (envelope ++ tag)
+    let inline := Agent.receive {} (preview "body: ready | fetch") (reply request 42 8 recipient)
+    expectDecision "inline receipt preserves embedded separators without lookup"
+      inline.effects [.received key "ready | fetch" true]
     for (id, sender, actualRecipient) in [(43, 8, recipient), (42, 9, recipient), (42, 8, 13)] do
       let rejected := Agent.receive {} (preview "fetch") (reply request id sender actualRecipient)
       expectDecision s!"recipient {recipient}: mismatched lookup leaves the receive identity unhandled"
@@ -1023,7 +1026,7 @@ private def checkNotificationSubmitAuthority : IO Unit := do
   let eligible := { matched with replies := [⟨occupied.nextId, .ptyWrite write, .outstanding⟩] }
   let (issued, effects) ← run "exact staged literal authorizes Enter" occupied eligible
   let placement : Storage.Placement := ⟨fixture.scenario.recipient, "session", "server", "tmux",
-    "codex", opening.wallStamp, 0, some ⟨"@1", "worker", "%2"⟩⟩
+    "codex", opening.wallStamp, 0, some ⟨"@1", "worker", "%2"⟩, "left"⟩
   let binding := Binding.member placement
   let receipt ← recordedWriteReceipt occupied eligible binding
   let ledger := Ledger.openFor occupied binding
@@ -1233,7 +1236,7 @@ private def checkFetchPlanning : IO Unit := do
       headAssociation := association
       preReserveAssociation := association }
     let step ← compare "ordinary fetch" wideStart ordinary
-    expectExact "ordinary bodies produce exactly the same fetch bytes as a bound event"
+    expectExact "ordinary bodies requiring lookup produce exactly the same fetch bytes as a bound event"
       (requests step.effects) expected
 where
   compare (label : String) (start : Runner.State) (turn : Runner.Turn) : IO Runner.Planning.StepView := do
@@ -1272,7 +1275,7 @@ private def checkRunnerWriteEvidence : IO Unit := do
   let some opening := Crash.beforeCrash.head?
     | throw <| IO.userError "Runner.WriteBoundary: missing strict fixture opening"
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
-    0, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩, "left"⟩
   let binding := Binding.member placement
   let receipt ← recordedWriteReceipt start opening binding
   expectExact "Runner.WriteBoundary: the raw turn issues the exact first literal"
@@ -1333,7 +1336,7 @@ private def checkLiteralBoundary : IO Unit := do
     | throw <| IO.userError "Runner.WriteBoundary: expected a newly acquired proof"
   let write : WriteRequest := { Crash.firstWrite with offset := 2, bytes := Crash.firstWrite.bytes.drop 2 }
   let placement : Storage.Placement := ⟨2, "session", "server", "tmux", "codex", opening.wallStamp,
-    0, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩, "left"⟩
   let binding := Binding.member placement
   let owner := state.scenario.owner
   let activity : Activity := ⟨state.outer.editorGeneration, proof.humanGeneration, proof.pointerGeneration,
@@ -1498,7 +1501,7 @@ private def checkCheckedPendingAccounting : IO Unit := do
     let recipient := fixture.scenario.recipient
     let binding : Runner.WriteBoundary.Binding := match role with
       | .member => .member ⟨recipient, "session", "server", "tmux", "codex", opening.wallStamp,
-          0, some ⟨"@1", "worker", "%2"⟩⟩
+          0, some ⟨"@1", "worker", "%2"⟩, "left"⟩
       | .director => .director (Runner.Witness.directorTestIdentity owner recipient)
     let receipt ← recordedWriteReceipt fixture.start opening binding
     let turns : List Runner.Checked.Turn := (opening, [receipt]) :: remaining.map (fun turn => (turn, []))

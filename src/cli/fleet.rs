@@ -56,6 +56,12 @@ pub(crate) enum FleetCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Show a fleet, including a deleted one.
+    Show {
+        fleet_id: i64,
+        #[arg(long)]
+        json: bool,
+    },
     /// End a fleet's ordinary members, then deregister the fleet.
     Delete {
         #[arg(value_name = "FLEET_ID")]
@@ -97,6 +103,14 @@ pub(crate) fn run(
                     )
                 },
                 || format_fleet_list(&fleets),
+            )
+        }
+        FleetCommand::Show { fleet_id, json } => {
+            let fleet = broker::require_fleet(conn, fleet_id)?;
+            emit(
+                json,
+                || crate::output::json::fleet(&fleet),
+                || crate::output::format_fleet_show(&fleet),
             )
         }
         FleetCommand::Delete { fleet_id, json } => {
@@ -1639,7 +1653,7 @@ mod tests {
                 placement["mux_window_name"] = json!(name);
                 let expected = serde_json::json!({
                     "fleet_id":2,"name":fleet.name,"created_at":stored.created_at,
-                    "director":{"member_id":2,"name":director.name,
+                    "director":{"member_id":2,"name":director.name,"description":"Root Director for this fleet","status":"active",
                         "registered_at":director.registered_at,"kind":"director",
                         "placement":placement,"runtime":null}
                 });
@@ -1657,7 +1671,7 @@ mod tests {
                 lines.next().expect("roster columns");
                 let pane_id = pane.mux_pane_id.as_deref().unwrap();
                 let expected_row = format!(
-                    "  2          Director       director  codex     {displayed:<13}  {pane_id}"
+                    "  2          Director       director  codex     {displayed:<13}  {pane_id:<7}  -"
                 );
                 assert_eq!(lines.next(), Some(expected_row.as_str()), "{backend:?}");
                 assert_eq!(lines.next(), None, "{backend:?}");

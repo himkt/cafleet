@@ -14,6 +14,11 @@ pub(super) fn notification_header(message_id: i64, sender_id: i64) -> String {
     format!("[cafleet #{message_id} from #{sender_id}]")
 }
 
+pub(super) fn notification_envelope(message_id: i64, sender_id: i64) -> String {
+    let header = notification_header(message_id, sender_id);
+    format!("{header} resume your work if something was running | ")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Activity {
     editor: u64,

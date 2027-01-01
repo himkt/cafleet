@@ -1,6 +1,6 @@
 # Run a fleet
 
-Create independent coding-agent sessions in tmux or herdr, assign work and receive durable replies through fetch references typed into the Director's pane.
+Create independent coding-agent sessions in tmux or herdr, assign work and receive durable replies through notifications typed into the Director's pane.
 
 ## Prerequisites
 

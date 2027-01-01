@@ -113,7 +113,14 @@ impl Lookup {
         let Some((backend, _)) = &self.native else {
             return Ok(());
         };
+        if literal.split_once(" | ").map(|(_, payload)| payload) != Some("fetch") {
+            return Ok(());
+        }
         let message = broker::get_message(conn, id)?;
+        let envelope = super::marker::notification_envelope(id, message.from_member_id);
+        if literal != format!("{envelope}fetch") {
+            return Ok(());
+        }
         if message.status != MessageStatus::Sent
             || message.to_member_id != recipient
             || message.text.len() > 16384
@@ -223,7 +230,7 @@ mod tests {
         let mut conn = crate::db::test_support::initialized_memory_conn();
         let (fleet, sender) = create_fleet_fixture(&mut conn, "lookup");
         let recipient = register(&mut conn, fleet, "recipient", Some("%1"));
-        let message = broker::send_message(&mut conn, sender, recipient, "body").unwrap();
+        let message = broker::send_message(&mut conn, sender, recipient, "ready | fetch").unwrap();
         let id = message.message_id;
         let literal = crate::runtime::preview::test_support::fetch_literal(&message);
         let tx = conn.transaction().unwrap();
@@ -244,6 +251,9 @@ mod tests {
         lookup.submitted(&tx, recipient, id, &literal, now).unwrap();
         assert!(!path.exists());
         lookup.bind("codex", Some("0.178.0"), &child);
+        let inline = crate::runtime::preview::test_support::ordinary_literal(&message);
+        lookup.submitted(&tx, recipient, id, &inline, now).unwrap();
+        assert!(!socket(lookup.directory.path(), "codex", &inline).exists());
         lookup.submitted(&tx, recipient, id, &literal, now).unwrap();
         let mut unrelated = UnixStream::connect(&path).unwrap();
         lookup.poll(now);

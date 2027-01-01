@@ -245,6 +245,7 @@ pub(crate) fn shutdown(
 }
 
 pub(crate) struct PendingMemberSpec {
+    pub(crate) description: String,
     pub(crate) fleet_id: i64,
     pub(crate) name: String,
     pub(crate) placement: NewPlacement,
@@ -281,6 +282,7 @@ fn register_pending_run(
             &tx,
             member.fleet_id,
             &member.name,
+            &member.description,
             &member.placement,
         )?;
         if let Some(read) = member.advances_window_ordinal_from {
@@ -1029,6 +1031,7 @@ mod tests {
         let member = PendingMemberSpec {
             fleet_id: fixture.run.fleet_id,
             name: "pending-worker".into(),
+            description: "pending".into(),
             placement: slot,
             window_name: "overflow".into(),
             advances_window_ordinal_from: Some(0),

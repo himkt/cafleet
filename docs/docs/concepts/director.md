@@ -13,10 +13,10 @@ Launch checks `TMUX` and `HERDR_ENV` before starting the command. Exactly one mu
 | Example after `--` | Director frontend |
 |---|---|
 | `claude` | Claude Code. Use `claude --resume` to select an existing conversation. |
-| `codex --no-daemon` | Codex with session-local tools. You can append native arguments, for example `resume --last`. |
+| `codex --no-daemon` | Codex with session-local tools. Plain `codex` and other option orders are also eligible when the process tree verifies a local session. |
 | `opencode mini --standalone` | OpenCode with a private server for CAFleet's goal plugin. You can append native arguments. |
 
-For example, run `cafleet launch -- claude --resume`, select a conversation and ask Claude to run `cafleet fleet create --name example --coding-agent claude`. Registration checks the running agent, minimum version, interactive chat, database and pane. The conversation stays open if a check fails.
+For example, run `cafleet launch -- claude --resume`, select a conversation and ask Claude to run `cafleet fleet create --name example --coding-agent claude`. Registration checks the running agent, minimum version, interactive chat, database and pane. The conversation stays open if a check fails. For a sandbox denial during process or pane inspection, request host approval for that command in the same session. Check `cafleet fleet list --json` before retrying after an uncertain result.
 
 For a separate database, run these commands in your shell.
 
@@ -37,7 +37,7 @@ Each launch can host one active fleet at a time. If registration fails, check th
 
 The Director and each live member reconcile delivery on a regular 250 ms cadence. They inspect a newly occupied slot on the next turn, then every 50 ms. The Director continues receiving messages after the last member exits.
 
-Both roles stage a [fetch reference](members.md#pane-size) when the editor is empty and readable. The reserved queued message takes priority. Otherwise the smallest queued message ID for the recipient wins. CAFleet marks the message `sent` when it records the complete write. Automatic Enter then requires a fresh match. Check the native transcript to confirm submission.
+Both roles stage a [short message or fetch reference](members.md#pane-size) when the editor is empty and readable. The reserved queued message takes priority. Otherwise the smallest queued message ID for the recipient wins. CAFleet marks the message `sent` when it records the complete write. Automatic Enter then requires a fresh match. Check the native transcript to confirm submission.
 
 When database contention delays recording a complete write, CAFleet keeps the current notification in the slot and retries only the database update. Manual input continues and automatic Enter waits for the result. If you submit manually and CAFleet verifies that the editor has cleared, it saves that observation. A successful retry then releases the slot without another Enter. A permanent recording failure fences automatic delivery for that PTY. See [Missing replies](members.md#missing-replies) for recovery.
 

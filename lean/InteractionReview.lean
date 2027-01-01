@@ -89,7 +89,7 @@ private def checkPostSubmitInteraction : IO Unit := do
 
 private def memberBinding (scenario : Scenario) (stamp : String) : WriteBoundary.Binding :=
   .member ⟨scenario.recipient, "session", "server", "tmux", "codex", stamp,
-    0, some ⟨"@1", "worker", "%2"⟩⟩
+    0, some ⟨"@1", "worker", "%2"⟩, "left"⟩
 
 private def retainedApproval (fixture : Example) (template : Turn) (binding : WriteBoundary.Binding)
     (bracketed : Bool := false) :
@@ -163,7 +163,7 @@ private def checkNotificationInteractionGate : IO Unit := do
   expectExact "retained approval emits no reservation or PTY request" effects []
   let reserve : Request := .reserve owner ⟨row.recipient, row.id, proposal.wallStamp⟩
   let write : WriteRequest := ⟨.message ⟨⟨owner.database, row.recipient⟩, row.id⟩, .literal, 1, 0,
-    "\x1b[200~[cafleet #1 from #3] resume your work if something was running | fetch\x1b[201~".toUTF8.data.toList⟩
+    "\x1b[200~[cafleet #1 from #3] resume your work if something was running | body: hi\x1b[201~".toUTF8.data.toList⟩
   let id : RequestId := ⟨1, 1⟩
   let opened := { served proposal 351 with
     inserts := [row]

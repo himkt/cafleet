@@ -231,7 +231,7 @@ private def messageCommandWithRead (host : CommonHost) (evidence : MessageEviden
         pure (Broker.finish db (.ok update) commit)
     modify fun state => { state with storage := result.rows }
     let row ← brokerResult result.reply
-    emit host (Formatting.sentMessage row.id sender recipient stamp json)
+    emit host (Formatting.sentMessage row.id sender recipient stamp row.text json)
     return 0
   | _ => throw (Failure.missingEvidence "message command routing")
 

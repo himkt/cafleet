@@ -26,7 +26,7 @@ CAFleet reads live pane geometry, scans the Director window first and then check
 
 Safe placement preserves existing pane and runner identities. After external resizing or rearrangement, CAFleet uses supported live geometry with the same managed panes and the Director still anchored.
 
-CAFleet labels member panes `<member ID> - <member name>` where possible, using herdr labels or tmux pane titles. Enable `pane-border-status` to see the title in tmux. `member list` shows the recorded window label and pane ID. Text create, list and show output quotes and escapes labels containing control characters or Unicode line separators. JSON preserves the exact label. An empty label is valid, and `(pending)` represents an absent label in text output.
+CAFleet labels member panes `<member ID> - <member name>` where possible, using herdr labels or tmux pane titles. Enable `pane-border-status` to see the title in tmux. `member list` shows the recorded window label, pane ID and idle time since the last sent or received message. Text create, list and show output quotes and escapes labels containing control characters or Unicode line separators. JSON preserves the exact label. An empty label is valid, and `(pending)` represents an absent label in text output.
 
 Member creations and deletions in one fleet wait for each other, up to 60 seconds, so concurrent calls never pick the same slot. If you close an overflow window by hand while its members stay registered, the next `member create` fails and names the window and its members; run `cafleet member delete MEMBER_ID` for each, then retry. The [fleet window layout contract](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/cli.md#member-create) defines capacity, slot selection, naming and the layout lock.
 
@@ -67,7 +67,7 @@ See the [doctor checks](https://github.com/himkt/cafleet/blob/main/assets/skills
 sqlite3 -readonly '/tmp/director-example.db' 'SELECT message_id, from_member_id, status_state, status_timestamp FROM messages WHERE to_member_id = 42 ORDER BY created_at DESC, message_id DESC LIMIT 20;'
 ```
 
-For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the generated fetch reference for the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
+For `waiting_for_clear`, inspect the editor for the staged message. If you resized the pane, wait for chat to repaint first. Compare the full draft with the generated notification for the stored message and check the native transcript for prior submission. Press Enter from verified chat only when you intend to send everything in the editor.
 
 To discard a staged notification, replace it with a request to read the original by ID and **submit the request manually**. If the header is gone, submit a request to identify the missing message. Confirm the ID with the sender or the lookup above and check both endpoints before acting. Clearing alone keeps the slot occupied. [Delivery resumes](director.md#automatic-submission) once CAFleet has recorded the write and verified a fresh, empty editor after submission. Use a fresh PTY if the frontend supplies no usable release evidence.
 
@@ -139,12 +139,13 @@ An interaction, insufficient pane space or a blocking `uncertain` receipt resets
 
 ### Pane size
 
-Each ordinary or bound message uses the same fetch reference.
+Read a short ordinary message directly after the first `| body: `. The entire notification must fit the editor and framing limits within 512 Unicode scalars. A bound event, an oversized body or a message containing controls, line separators or trailing whitespace uses `| fetch`.
 
 ```text
+[cafleet #42 from #3] resume your work if something was running | body: ready
 [cafleet #43 from #3] resume your work if something was running | fetch
 ```
 
-Use the matching ordinary message attached by the native hook. If it is missing or ambiguous, run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original canonical `--database-url URL` as a separate argument. Check that the returned message ID and sender match the header and the recipient matches your member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces. When `message.event_id` names an event, follow [Consume a runtime event](#consume-a-runtime-event).
+For `| fetch`, use the matching ordinary message attached by the native hook. If it is missing or ambiguous, run `cafleet message show 43 --json` using the ID in the header. For a non-default database, append the original canonical `--database-url URL` as a separate argument. Check that the returned message ID and sender match the header and the recipient matches your member ID. Use `message.text` for the exact body, including newlines, tabs and trailing spaces. When `message.event_id` names an event, follow [Consume a runtime event](#consume-a-runtime-event).
 
 If lookup fails or the IDs disagree, keep the message pending and [retry in the original database](#missing-replies). Handle each message ID once per database. If the reference cannot fit, enlarge the pane to resume delivery. See [Composer geometry](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior).

@@ -325,6 +325,7 @@ structure SlotPlacement where
   target : PaneTarget
   advanceFrom : Option Nat
   managed : Option ManagedWindow
+  side : Layout.Side
   deriving BEq, Repr
 
 private def paneColumns (panes : List LivePane) : List (List LivePane) :=
@@ -432,11 +433,11 @@ def choosePlacement (fleet : Int) (server : Server) (director : Context) (direct
   | .error .missingDirector => throw "fleet layout is missing its Director window"
   | .error (.invalidOrdinal _ n) => throw s!"fleet layout encountered an invalid window ordinal {n}"
   | .ok (.newWindow ordinal name _) =>
-    return ⟨ordinal, name, .newWindow director.session name, some lastOrdinal, none⟩
+    return ⟨ordinal, name, .newWindow director.session name, some lastOrdinal, none, .left⟩
   | .ok (.existing window side) =>
     let managed ← orError (planning.find? (fun entry => entry.1.ordinal == window.ordinal))
       "selected window has no registered placement"
-    return ⟨window.ordinal, window.windowName, ← splitTarget window side, none, some managed.1⟩
+    return ⟨window.ordinal, window.windowName, ← splitTarget window side, none, some managed.1, side⟩
 
 def tmuxCreateArgs (server : Server) (target : PaneTarget) (cwd : String)
     (command : List String) : Except String (List String) := do

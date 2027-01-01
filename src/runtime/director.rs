@@ -58,16 +58,15 @@ fn probe_director_version(
     executable: &std::path::Path,
     now: Instant,
 ) -> Result<String> {
-    let prefix = agent.native_argv_prefix();
-    ensure(
-        launched_argv.get(1..).is_some_and(|args| {
-            args.iter()
-                .take(prefix.len())
-                .map(String::as_str)
-                .eq(prefix.iter().copied())
-        }),
-        "cafleet launch does not have a supported Director editor",
-    )?;
+    if agent == CodingAgent::Opencode {
+        let prefix = agent.native_argv_prefix();
+        ensure(
+            launched_argv
+                .get(1..=prefix.len())
+                .is_some_and(|args| args == prefix),
+            "OpenCode Director registration requires 'cafleet launch -- opencode mini --standalone'",
+        )?;
+    }
     agent.probe_native_version(executable, now + Duration::from_secs(2))
 }
 
@@ -808,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn director_probes_only_the_eligible_argv_prefix_within_two_seconds() {
+    fn director_accepts_local_codex_sessions_and_requires_standalone_opencode() {
         let dir = tempfile::tempdir().unwrap();
         let fast = executable_stub(
             dir.path(),
@@ -821,8 +820,18 @@ printf 'codex-cli 0.177.4\n'"#,
             probe_director_version(CodingAgent::Codex, argv, executable, Instant::now())
         };
         let reversed = ["codex", "--model", "M", "--no-daemon"].map(String::from);
-        assert!(probe(&reversed, &fast).is_err());
+        assert!(
+            probe_director_version(
+                CodingAgent::Opencode,
+                &["opencode".into()],
+                &fast,
+                Instant::now()
+            )
+            .is_err()
+        );
         assert!(!dir.path().join("fast-codex.started").exists());
+        assert_eq!(probe(&["codex".into()], &fast).unwrap(), VERSION);
+        assert_eq!(probe(&reversed, &fast).unwrap(), VERSION);
         let ordered = ["codex", "--no-daemon", "--model", "M"].map(String::from);
         assert_eq!(probe(&ordered, &fast).unwrap(), VERSION);
         assert!(dir.path().join("fast-codex.started").exists());
@@ -1217,7 +1226,7 @@ exit 23"#,
         }
 
         fn literal(&self, message: &MessageRecord) -> String {
-            crate::runtime::preview::test_support::fetch_literal(message)
+            crate::runtime::preview::test_support::ordinary_literal(message)
         }
 
         fn hold_reader_at_paste(&mut self, id: i64) -> Rc<Connection> {

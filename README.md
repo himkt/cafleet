@@ -44,7 +44,7 @@ Start your Director inside tmux or herdr to receive messages automatically. To u
 cafleet launch -- codex --no-daemon
 ```
 
-CAFleet waits for an empty chat editor before inserting a fetch reference. The recipient retrieves the exact message by ID from the fleet's database. If you edit the reference, submit it manually to resume delivery. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for recovery.
+CAFleet waits for an empty chat editor before inserting a short message or a fetch reference. Use the inline body directly or retrieve the exact message by ID from the fleet's database. If you edit the notification, submit it manually to resume delivery. See [Director sessions](https://www.himkt.dev/cafleet/concepts/director) for recovery.
 
 ## Documentation
 

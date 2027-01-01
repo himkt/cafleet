@@ -5,11 +5,9 @@ use std::collections::BTreeSet;
 pub(crate) const DEFAULT_MIN_ROWS: i64 = 14;
 pub(crate) const MAX_PANES_PER_COLUMN: i64 = 8;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColumnSide {
-    Left,
-    Right,
-}
+use crate::broker::stored_enum;
+
+stored_enum!(ColumnSide, "member_placements.column_side", {Left => "left", Right => "right"});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WindowOccupancy {

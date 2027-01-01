@@ -12,12 +12,26 @@ Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verifie
 
 ### Spawn Protocol
 
+Use the commands below directly. Substitute literal IDs and the selected backend and model. Read the relevant section of [cli.md](cli.md) for extra options. Run a single command's `--help` only when the installed CLI rejects the documented syntax.
+
+```sh
+cafleet doctor --json
+cafleet fleet create --name NAME --coding-agent AGENT --json
+cafleet member create --fleet-id FLEET_ID --name NAME --coding-agent AGENT --model MODEL --file PROMPT_PATH --json
+cafleet member list FLEET_ID --json
+cafleet message send --from-member-id DIRECTOR_ID --to-member-id MEMBER_ID "Assignment"
+```
+
+Use the first two commands once per new fleet. Create each planned member with the selected launch options. List members when you need to check placement and send the assignment after the ready handshake. For cleanup follow [Shutdown](#shutdown).
+
 1. Resolve BASE, each member's eligibility and model, and the host prerequisites before rendering its prompt. Run `cafleet doctor --json`; resolve actual issues and check the reported cause of an unverified `multiplexer.caller_pane`.
 2. Run `cafleet fleet create --name <name> --coding-agent <backend> --json`; keep the literal returned fleet and Director IDs and follow [Director launch recovery](#director-launch-recovery) on refusal. Pass the selected non-default database to this and every subsequent command.
 3. [Render and validate](#canonical-spawn-prompt-skeleton) each role target in the selected backend's installation. [Create the member](#member-create), then record its ready and dispatch each assignment once its prerequisites exist, independent of other members. If a member sends `role-unavailable`, verify the path and heading, send the corrected reference or replace the member, then dispatch.
 4. Handle each [wake](#director-wake) until [Shutdown](#shutdown).
 
 ### Director launch recovery
+
+For `Operation not permitted` or `Permission denied` while inspecting processes, the database or the multiplexer, request host approval for the same standalone command in this Director session. Verify the result with `cafleet fleet list --json` before repeating a possibly committed registration.
 
 Verify the executable, database, backend and placement against the launch. When CAFleet cannot verify the pane, ask the operator through {decision_surface} to start `cafleet launch` from the intended tmux or herdr pane. Register from inside the verified session. Check `cafleet fleet list` before retrying after a naming error.
 
