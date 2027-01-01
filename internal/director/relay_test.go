@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,6 +18,7 @@ import (
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/detector"
 	"github.com/himkt/cafleet/internal/lifecycle"
+	"github.com/himkt/cafleet/internal/runner"
 	"github.com/himkt/cafleet/internal/screen"
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
@@ -150,6 +152,104 @@ func TestDirectorRelayOuterEOFRetiresOnlyReservedHeadAndRemovesSession(t *testin
 	}
 	if got := sessionTestScalar(t, conn, "SELECT count(*) FROM fleets WHERE deleted_at IS NULL"); got != "1" {
 		t.Fatalf("session teardown changed fleet history: %s live fleet rows", got)
+	}
+}
+
+func TestDirectorRelayRetiresAttemptedPreviewWithCurrentBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason  string
+		accountingErr sqlite3.ErrorCode
+		changeBinding bool
+	}{
+		{name: "pending", reason: "accounting_pending", accountingErr: sqlite3.BUSY},
+		{name: "fenced", reason: "fenced", accountingErr: sqlite3.CONSTRAINT},
+		{name: "binding changed", reason: "accounting_pending", accountingErr: sqlite3.BUSY, changeBinding: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, attachment := newRelayTestRegistry(t)
+			peer := sessionTestOpen(t, attachment.Database.CanonicalPath())
+			head := relayTestSend(t, conn, "attempted notification")
+			next := relayTestSend(t, conn, "following notification")
+			if err := conn.CreateFunction("fixture_accounting_failure", 0, 0, func(ctx sqlite3.Context, _ ...sqlite3.Value) {
+				ctx.ResultError(tc.accountingErr)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			sessionTestExec(t, conn, "CREATE TEMP TRIGGER refuse_sent_preview BEFORE UPDATE OF status_state ON messages "+
+				"WHEN NEW.status_state='sent' BEGIN SELECT fixture_accounting_failure(); END")
+
+			host := &relayTestHost{}
+			start := time.Now()
+			empty := relayTestObservation(t, 1, "")
+			relay := relayState{host: host, now: start}
+			if err := relay.attach(RelayTick{Now: start, Observation: empty, Attachment: attachment}); err != nil {
+				t.Fatal(err)
+			}
+			relayTestBind(t, peer, attachment.Native.PID)
+			binding, err := relay.session.Binding(conn)
+			if err != nil || binding == nil {
+				t.Fatalf("Director binding = %+v, %v", binding, err)
+			}
+			relay.binding = binding
+
+			reserved := start.Add(10 * time.Millisecond)
+			attempted := reserved.Add(10 * time.Millisecond)
+			const stamp = "2006-01-02T15:04:05.000000+00:00"
+			reservationSQL := fmt.Sprintf("SELECT coalesce(preview_reserved_at,'') FROM messages WHERE message_id=%d", head.MessageID)
+			clock := func() time.Time {
+				if sessionTestScalar(t, peer, reservationSQL) == "" {
+					return reserved
+				}
+				return attempted
+			}
+			relay.preview, err = runner.NewPreview(conn, runner.PreviewOptions{
+				RecipientID: binding.DirectorID, Source: "director", Backend: relay.agent, Framing: "bracketed_paste",
+				DatabaseURL: "sqlite:///" + attachment.Database.CanonicalPath(), Placement: binding.Placement,
+				Now: clock,
+				Validate: func(tx *sqlite3.Conn) (bool, error) {
+					current, err := relay.session.Binding(tx)
+					return reflect.DeepEqual(current, binding), err
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			relay.now = start.Add(30 * time.Millisecond)
+			relay.advance(RelayTick{Now: relay.now, Observation: empty})
+			frame := "\x1b[200~" + relayTestLiteral(head) + "\x1b[201~"
+			if relay.delivery.Reason != tc.reason || relay.delivery.MessageID == nil ||
+				*relay.delivery.MessageID != head.MessageID || !slices.Equal(host.writes, []string{frame}) {
+				t.Fatalf("delivery after staging = %+v, child offers %q; want %s and one framed notification",
+					relay.delivery, host.writes, tc.reason)
+			}
+			relayTestMessageState(t, peer, head.MessageID, "queued")
+			if got := sessionTestScalar(t, peer, reservationSQL); got != reserved.UTC().Format(stamp) {
+				t.Fatalf("durable reservation = %q; want %s", got, reserved.UTC().Format(stamp))
+			}
+
+			wantTime := attempted
+			if tc.changeBinding {
+				sessionTestExec(t, peer, fmt.Sprintf("UPDATE member_placements SET mux_window_name='renamed' WHERE member_id=%d", binding.DirectorID))
+				fresh, err := relay.session.Binding(peer)
+				if err != nil || fresh == nil || reflect.DeepEqual(fresh, binding) {
+					t.Fatalf("replacement binding = %+v, %v; want changed placement on the same session", fresh, err)
+				}
+				wantTime = reserved
+			}
+			relay.cleanup()
+			relayTestSessionCount(t, peer, "0")
+			got, err := broker.GetMessage(peer, head.MessageID)
+			if err != nil || got.StatusState != "uncertain" || got.StatusTimestamp != wantTime.UTC().Format(stamp) {
+				t.Fatalf("retired head = %+v, %v; want uncertain at %s", got, err, wantTime.UTC().Format(stamp))
+			}
+			if got := sessionTestScalar(t, peer, reservationSQL); got != "" {
+				t.Fatalf("retired reservation = %q; want it cleared", got)
+			}
+			relayTestMessageState(t, peer, next.MessageID, "queued")
+			if !slices.Equal(host.writes, []string{frame}) {
+				t.Fatalf("relay shutdown offered more than the original frame: %q", host.writes)
+			}
+		})
 	}
 }
 
