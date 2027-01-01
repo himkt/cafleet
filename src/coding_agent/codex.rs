@@ -28,6 +28,8 @@ pub(super) fn word_boundary(
     previous: &str,
     next: &str,
     word_width: usize,
+    remaining: usize,
+    next_cell_width: usize,
     notification: bool,
 ) -> (bool, usize) {
     use unicode_linebreak::linebreaks;
@@ -35,7 +37,11 @@ pub(super) fn word_boundary(
 
     let punctuation = previous.ends_with('-') || previous.ends_with(':') && next.starts_with('{');
     if !notification {
-        return (punctuation, word_width);
+        let slash_wrap = remaining == 1
+            && next_cell_width == 1
+            && word_width > remaining
+            && previous.ends_with('/');
+        return (punctuation || slash_wrap, word_width);
     }
     let joined = format!("{previous}{next}");
     let boundary = punctuation

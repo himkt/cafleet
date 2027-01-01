@@ -640,6 +640,8 @@ impl ComposerTextSpec {
                             &previous.payload,
                             &row.payload,
                             row.first_word_width,
+                            previous.remaining,
+                            row.first_cell_width,
                             notification_wrap.is_some(),
                         )
                     } else {

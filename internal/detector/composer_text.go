@@ -225,7 +225,8 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 			} else {
 				wrap, wordWidth := previous.wrapped, payload.firstWord
 				if backend == "codex" {
-					boundary, measuredWidth := codexWordBoundary(previous.text, payload.text, wordWidth, notification)
+					boundary, measuredWidth := codexWordBoundary(previous.text, payload.text, wordWidth,
+						previous.remaining, payload.firstCell, notification)
 					wordWidth = measuredWidth
 					wrap = wrap || boundary && wordWidth > previous.remaining
 				} else if backend == "claude" && notification && paintedWidth == width {

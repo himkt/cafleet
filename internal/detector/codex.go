@@ -11,10 +11,11 @@ import (
 
 const codexModalTailRows = 24
 
-func codexWordBoundary(previous, next string, wordWidth int, notification bool) (bool, int) {
+func codexWordBoundary(previous, next string, wordWidth, remaining, nextCell int, notification bool) (bool, int) {
 	boundary := strings.HasSuffix(previous, "-") || strings.HasSuffix(previous, ":") && strings.HasPrefix(next, "{")
 	if !notification {
-		return boundary, wordWidth
+		slashWrap := remaining == 1 && nextCell == 1 && wordWidth > remaining && strings.HasSuffix(previous, "/")
+		return boundary || slashWrap, wordWidth
 	}
 	boundary = boundary || strings.HasSuffix(previous, "/") || strings.HasSuffix(previous, ":") && strings.HasPrefix(next, "[")
 	joined := previous + next
