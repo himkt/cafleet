@@ -26,6 +26,7 @@ import (
 )
 
 const attachmentRejected = "fixture rejected Director attachment"
+const attachmentReplyPrefixBytes = 8192
 
 func TestAttachmentRoundTripWakesOnlyAPrivateChild(t *testing.T) {
 	for _, outcome := range []string{"accepted", "rejected"} {
@@ -155,9 +156,10 @@ func TestAttachmentSendsRustTupleAndReadsBoundedReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	runner := attachmentProcess(t, os.Getpid())
+	rejection := strings.Repeat("01234567", attachmentReplyPrefixBytes/8)
 	for _, tc := range []struct{ name, reply, wantError string }{
 		{"empty reply", "", "PTY closed during registration"},
-		{"large rejection", strings.Repeat("x", 8193), ""},
+		{"large rejection", rejection + "!", rejection},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := attachmentTempRoot(t)
@@ -176,8 +178,11 @@ func TestAttachmentSendsRustTupleAndReadsBoundedReply(t *testing.T) {
 				}()
 				return nil
 			})
-			if err == nil || tc.wantError != "" && err.Error() != tc.wantError || tc.wantError == "" && len(err.Error()) > 8192 {
-				t.Fatalf("sender error = %v; want a bounded rejection or the empty reply diagnostic %q", err, tc.wantError)
+			if err == nil {
+				t.Fatal("sender accepted the rejection reply")
+			}
+			if got := err.Error(); got != tc.wantError {
+				t.Fatalf("sender rejection (%d bytes) differs from the expected %d bytes", len(got), len(tc.wantError))
 			}
 			select {
 			case got := <-done:
@@ -388,8 +393,26 @@ func attachmentReplyToSender(ctx context.Context, path, reply string) (_ []byte,
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.WriteString(stream, reply); err != nil {
-		return nil, err
+	prefix := reply[:min(len(reply), attachmentReplyPrefixBytes)]
+	n, err := io.WriteString(stream, prefix)
+	if err != nil {
+		return wire, err
+	}
+	if n != len(prefix) {
+		return wire, io.ErrShortWrite
+	}
+	if len(reply) == len(prefix) {
+		return wire, nil
+	}
+	n, err = io.WriteString(stream, reply[len(prefix):])
+	if n == 0 && len(reply)-len(prefix) == 1 && errors.Is(err, unix.EPIPE) {
+		return wire, nil
+	}
+	if err != nil {
+		return wire, err
+	}
+	if n != len(reply)-len(prefix) {
+		return wire, io.ErrShortWrite
 	}
 	return wire, nil
 }
