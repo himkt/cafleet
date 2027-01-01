@@ -201,6 +201,9 @@ func newDoctorRuntimeFixture(t *testing.T) doctorRuntimeFixture {
 		SELECT id,1,'Member ' || id,'active','2026-10-26T10:00:00.000000+00:00'
 		FROM (SELECT 11 AS id UNION ALL SELECT 12 UNION ALL SELECT 13 UNION ALL SELECT 14 UNION ALL SELECT 15 UNION ALL SELECT 16);
 		UPDATE fleets SET director_member_id=11 WHERE fleet_id=1;
+		INSERT INTO member_placements
+			(member_id,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,backend,mux_server,coding_agent)
+		VALUES (11,'fixture',NULL,NULL,0,'left',NULL,'tmux','/private/stub','codex');
 		INSERT INTO messages (message_id,from_member_id,to_member_id,created_at,status_state,status_timestamp,text)
 		VALUES (51,11,12,'2026-10-26T10:00:00.000000+00:00','queued','2026-10-26T10:00:00.000000+00:00','private fixture body');`)
 	return doctorRuntimeFixture{writer: conn, path: path, url: "sqlite:///" + path, identity: identity, namespace: namespace, process: proc.Identity}
