@@ -35,7 +35,7 @@ func PersistRunnerDiagnostics(conn *sqlite3.Conn, owner RunOwner, entries []Runn
 				return err
 			}
 		}
-		return execRunnerDiagnostic(conn, `DELETE FROM member_runner_diagnostics WHERE run_id=?1 AND diagnostic_id NOT IN (
+		return execStatement(conn, `DELETE FROM member_runner_diagnostics WHERE run_id=?1 AND diagnostic_id NOT IN (
 			SELECT diagnostic_id FROM member_runner_diagnostics WHERE run_id=?1
 			ORDER BY last_at DESC, diagnostic_id DESC LIMIT ?2)`, func(stmt *sqlite3.Stmt) error {
 			return errors.Join(stmt.BindInt64(1, run.RunID), stmt.BindInt64(2, runnerDiagnosticRows))
@@ -47,7 +47,7 @@ func upsertRunnerDiagnostic(conn *sqlite3.Conn, runID int64, entry RunnerDiagnos
 	if !utf8.ValidString(entry.Message) || !utf8.ValidString(entry.FirstAt) || !utf8.ValidString(entry.LastAt) {
 		return errors.New("runner diagnostic requires UTF-8 text")
 	}
-	return execRunnerDiagnostic(conn, `INSERT INTO member_runner_diagnostics(run_id,source,message,first_at,last_at,count)
+	return execStatement(conn, `INSERT INTO member_runner_diagnostics(run_id,source,message,first_at,last_at,count)
 		VALUES(?1,?2,?3,?4,?5,?6)
 		ON CONFLICT(run_id,source,message) DO UPDATE SET last_at=excluded.last_at,
 		count=CASE WHEN typeof(member_runner_diagnostics.count+excluded.count)='integer'
@@ -56,18 +56,6 @@ func upsertRunnerDiagnostic(conn *sqlite3.Conn, runID int64, entry RunnerDiagnos
 			stmt.BindText(3, entry.Message), stmt.BindText(4, entry.FirstAt),
 			stmt.BindText(5, entry.LastAt), stmt.BindInt64(6, entry.Count))
 	})
-}
-
-func execRunnerDiagnostic(conn *sqlite3.Conn, query string, bind func(*sqlite3.Stmt) error) (err error) {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return databaseError(err)
-	}
-	defer closeMessageStatement(stmt, &err)
-	if err := bind(stmt); err != nil {
-		return databaseError(err)
-	}
-	return databaseError(stmt.Exec())
 }
 
 func LatestRunnerDiagnostics(conn *sqlite3.Conn, runID int64) (_ []RunnerDiagnosticEntry, err error) {

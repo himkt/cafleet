@@ -55,6 +55,18 @@ func invalidUTF8Column(sequence string, offset, column int) error {
 	return fmt.Errorf("database error: incomplete utf-8 byte sequence from index %d at index %d", offset, column)
 }
 
+func execStatement(conn *sqlite3.Conn, query string, bind func(*sqlite3.Stmt) error) (err error) {
+	stmt, _, err := conn.Prepare(query)
+	if err != nil {
+		return databaseError(err)
+	}
+	defer closeMessageStatement(stmt, &err)
+	if err := bind(stmt); err != nil {
+		return databaseError(err)
+	}
+	return databaseError(stmt.Exec())
+}
+
 func databaseError(err error) error {
 	if err == nil {
 		return nil
