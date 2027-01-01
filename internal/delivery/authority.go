@@ -5,6 +5,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -83,18 +84,11 @@ func RecoverPreview(conn *sqlite3.Conn, previous, reconciler PreviewOwner) (int6
 		if conn.Changes() != 1 {
 			return errors.New("preview recovery takeover lost ownership")
 		}
-		return deliveryStatement(conn, `UPDATE messages SET status_state='uncertain',
-			status_timestamp=preview_reserved_at, preview_reserved_at=NULL
-			WHERE to_member_id=?1 AND status_state='queued' AND preview_reserved_at IS NOT NULL
-			RETURNING message_id`, func(stmt *sqlite3.Stmt) error {
-			if stmt.Step() {
-				retired = stmt.ColumnInt64(0)
-				if stmt.Step() {
-					return errors.New("preview recovery found multiple reserved messages")
-				}
-			}
-			return stmt.Err()
-		}, recipient)
+		id, err := broker.RetirePreview(conn, recipient, nil)
+		if err == nil && id != nil {
+			retired = *id
+		}
+		return err
 	})
 	if err != nil {
 		return 0, err
