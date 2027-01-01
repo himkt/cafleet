@@ -32,15 +32,23 @@ var rootCommand = commandSpec{
 Usage: cafleet [OPTIONS] <COMMAND>
 
 Commands:
-  setup  ` + setupSummary + `
-  help   Print this message or the help of the given subcommand(s)
+  setup    ` + setupSummary + `
+  fleet    Fleet lifecycle
+  message  Durable point-to-point messages
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --database-url <URL>  ` + databaseHelp + `
   -h, --help                Print help
   -V, --version             Print version
 `,
-	children: map[string]commandSpec{"setup": setupCommand},
+	children: rootCommands(),
+}
+
+func rootCommands() map[string]commandSpec {
+	commands := brokerCommands()
+	commands["setup"] = setupCommand
+	return commands
 }
 
 type commandContext struct {
