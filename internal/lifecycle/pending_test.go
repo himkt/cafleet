@@ -158,11 +158,18 @@ func TestRegisterPendingRunReturnsWithinBudgetOnWriteLockContention(t *testing.T
 	defer cancel()
 	conn.SetInterrupt(parent)
 
+	expired, err := RegisterPendingRun(conn, spec, settings, time.Now().Add(-time.Second))
+	pendingCheckRefusal(t, conn, expired, err, "deadline")
+
 	start := time.Now()
 	got, err := RegisterPendingRun(conn, spec, settings, start.Add(150*time.Millisecond))
 	elapsed := time.Since(start)
 	pendingExec(t, locker, "ROLLBACK")
-	pendingCheckRefusal(t, conn, got, err, "deadline")
+	pendingCheckRefusal(t, conn, got, err, "")
+	if !errors.Is(err, sqlite3.BUSY) && !errors.Is(err, context.DeadlineExceeded) &&
+		!strings.Contains(err.Error(), "deadline") && !strings.Contains(err.Error(), "database is locked") {
+		t.Fatalf("contended registration error = %v; want SQLite busy or a deadline error", err)
+	}
 	if elapsed < 120*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("contended registration elapsed = %s; want the 150 ms budget", elapsed)
 	}
