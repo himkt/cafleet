@@ -1,65 +1,38 @@
 # Code Quality
 
-## No meaningless fallbacks
+## Required values and defaults
 
-Do NOT reach for a defaulting accessor when the value is guaranteed to exist. Use direct access and let the code fail loudly if the assumption is wrong.
+Check the presence of required values at the point where the program reads them. Surface missing input or corrupt stored state as an error. Assert an internal invariant when reasoning about the program establishes that it must hold. Apply a default when the interface defines it for a valid missing or optional value.
 
-**Banned patterns:**
+| Language | Required value |
+|---|---|
+| Go | Check `value, ok := m[key]` when absence matters. Check the error from reads and decoders before using their result. |
+| Rust | Index a map when the key is an invariant. Use `?` for a recoverable error or `.expect(...)` with the reason the value must exist. |
+| TypeScript | Use the declared value for required typed fields. Validate input from outside the type boundary before using it. |
 
-| Language | Banned | Use instead |
-|----------|--------|-------------|
-| Rust | `map.get("key").cloned().unwrap_or_default()`, `opt.unwrap_or(0)` when the invariant guarantees presence | `map["key"]`, `opt.expect("<why the invariant holds>")` |
-| Rust | `row.get("col").unwrap_or_else(\|_\| String::new())` | `row.get("col")?` / `.expect(...)` — surface the error |
-| TypeScript | `value \|\| "Unknown"`, `value ?? "?"` | `value` (trust the type) |
+## Comments
 
-**Exceptions** (where a default IS appropriate):
-- A default that is the documented correct behavior for an expected absent value (e.g. an optional config field with a sensible default)
-- Data from external/untrusted sources where the schema is not guaranteed
-
-When in doubt, prefer a loud panic or a typed error over a silent wrong value.
-
-## No unnecessary comments
-
-Only add comments where the logic is genuinely non-obvious. Do NOT add:
-- Comments that restate the code (`// Create the session`, `// Return the result`)
-- Doc comments that restate the test name or type name
-- Multi-paragraph explanations of design decisions (put those in design docs)
-- Comments explaining what a function's parameters do (use the type signature)
+Express intent through names, types and control flow. Use comments for invariants, ordering constraints and external behavior that the code cannot express. Record design rationale in its design document.
 
 ## Test placement
 
 Keep each test group that detects a distinct material failure or checks behavior required by the [conformance and release requirements](../../docs/docs/contributing.md#testing-and-release-acceptance). Identify the defect and its observable consequence, then choose the shortest independent check at each required conformance level. When replacing tests, transfer unique assertions first and remove superseded cases and any fixtures or helpers they alone used.
 
-### Rust tests
+### Go CLI tests
 
-Every Rust test is an in-file unit test. It lives in one `#[cfg(test)] mod tests` block at the end of the implementation file whose behavior it exercises, and `mise //:test` runs it.
+- Use Go's `testing` package in `_test.go` files beside the code that owns the behavior. Keep test helpers and subprocess entry points in test files. Share a helper where the package has multiple callers for the same setup.
+- Run the production entry point responsible for the behavior. Assert observable outputs and effects such as the exact bytes offered to the PTY, durable broker rows, or installed bytes matching the embedded assets.
+- Use named subtests for related scenarios with distinct consequences. Keep synthetic inputs as literals or generated data in test files. Use private, disposable state for real process, SQLite, PTY and socket fixtures.
+- Replay every recording in `assets/conformance/screens/` as described in [Native screen conformance](../../docs/docs/contributing.md#native-screen-conformance). Exercise distinct runtime decisions separately from screen replay.
+- Inject time into deterministic runner, broker and transport scenarios. Use real waits and deadlines when the test exercises a process, PTY, socket or lock under real timing.
+- Put fault injection behind test-owned boundaries. When reproducing release comparisons, run independent processes with explicit executable paths and disposable state. Keep raw runtime captures in private scratch and record reproducible commands and sanitized results in the design directory.
 
-Keep test-only code in the production crate it exercises. Share fixture operations through inline `#[cfg(test)]` modules in that crate.
+### Rust terminal library tests
 
-- Place each test in the file that defines the entry point it asserts on. When a test drives several files, the file that owns the asserted behavior owns the test. Group related tests in nested modules inside `mod tests`.
-- Put a helper shared by tests in several files into the implementation file that owns the type it builds, as `#[cfg(test)] pub(crate) mod test_support`. A test-only constructor or method on a production type is a `#[cfg(test)] impl` block beside that type. A helper used only by one file's tests stays inside that file's `mod tests`. Crate-wide test macros are defined at the top of `main.rs`, before the first `mod` declaration. Reuse an existing helper or production function (clocks, digests, frame codecs, fixtures) before writing another.
-- Write inputs as literals or generated bytes in the test module. Validate every recording in `assets/conformance/screens/` as described in [Native screen conformance](../../docs/docs/contributing.md#native-screen-conformance), including uncited screens.
-- Test production decisions and outputs. Use embedded assets as inputs or expected outputs, such as comparing installed bytes with embedded bytes.
-- Name a re-executed child test with `test_path!` beside the child, so moving a module keeps every launcher correct.
-- Test-only harness code is itself test code: it is an inline `#[cfg(test)]` module of the implementation file it instruments.
-- Write related cases as one table-driven test over a named case array, naming the case in every assertion message. Add a row for a distinct boundary, failure path or outcome.
-- Runner code in `src/runtime/` and `src/broker/runtime/` takes time from the injected `time::Clock`, and its tests use `TestClock`; real sleeps and real deadlines belong only to tests that drive real processes, PTYs, sockets or locks.
-- Drive runner behavior through the scenario harness in `src/runtime/service.rs` `test_support`, asserting events, rows and child bytes.
-
-**Forbidden patterns:**
-- A test-only `.rs` file or directory: `*_tests.rs`, `*_tests/`, `tests/`, a `#[path]`-mounted test file, or a `#[cfg(test)] mod name;` declaration that loads a separate file.
-- A crate dedicated to tests, fixtures, or test helpers.
-- A test-only fixture file or fixture directory outside the normative inputs above.
-- A test module that exercises another file's implementation.
-- A module named `tests` that holds only shared helpers; name it `test_support`.
-- Snapshots of incidental asset text, keys, counts, IDs or layout.
-
-### Go candidate tests
-
-Use Go's `testing` package in `_test.go` files beside the code that owns the behavior. Keep synthetic fixtures as literals or generated bytes in those files. Replay native captures from `assets/conformance/screens/`.
-
-Keep parity process entry points and fault injection in test code on both sides. Compare observable results from the same named scenarios using explicit executable paths and disposable state. Keep raw runtime captures in private scratch and record reproducible commands and sanitized results in the design directory.
+- Keep tests inside the [`cafleet-terminal` crate](../../crates/cafleet-terminal/Cargo.toml). Put each test in the inline `#[cfg(test)] mod tests` of the implementation file that owns its asserted behavior.
+- Keep fixture setup in the owning test module. Place a helper shared across implementation files in an inline `#[cfg(test)]` support module beside the type it builds. Use test-only implementations beside the associated type.
+- Exercise portable behavior with default features and Unix terminal operations with the `pty` feature. Keep real PTY fixture operations within the tests that exercise them.
 
 ## Database schema
 
-Describe tables, columns and constraints in [the schema reference](../../SPEC.md#database-schema). Extract the SQL from `src/db.rs` into `assets/schema.sql` byte for byte. Embed that shared SQL in both builds and verify schema initialization and the resulting SQLite catalog. Keep compatibility checks and initialization in the owning storage implementation. Follow [database selection](../../assets/skills/cafleet/cli.md#database-selection) and the [schema-version guard](../../SPEC.md#database-selection-and-compatibility) for file identity and compatibility.
+Describe tables, columns and constraints in [the schema reference](../../SPEC.md#database-schema). Maintain executable SQL in [`assets/schema.sql`](../../assets/schema.sql) and generate the Go embedding from those bytes. Verify schema initialization against the resulting SQLite catalog. Keep compatibility checks and initialization in the owning storage package. Follow [database selection](../../assets/skills/cafleet/cli.md#database-selection) and the [schema-version guard](../../SPEC.md#database-selection-and-compatibility) for file identity and compatibility.

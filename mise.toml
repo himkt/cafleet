@@ -1,17 +1,13 @@
 monorepo_root = true
 
 [monorepo]
-config_roots = [
-  "docs",
-]
+config_roots = ["docs"]
 
 [tools]
 "aqua:pnpm/pnpm" = "12.30.1"
 "core:go" = "1.27.5"
 "core:node" = "26.15.1"
-"core:rust" = { version = "1.101.0", components = ["clippy", "rustfmt", "llvm-tools-preview"] }
-"core:zig" = "0.17.1"
-"cargo:cargo-llvm-cov" = "0.9.4"
+"core:rust" = { version = "1.101.0", components = ["clippy", "rustfmt"] }
 "github:leanprover/lean4" = "4.37.1"
 
 [tasks.skill-install]
@@ -25,10 +21,6 @@ description = "Install skills"
 [tasks.all-install]
 run = [{ task = "//:install" }, { task = "//:skill-install" }]
 description = "Install the CLI and the working-tree skills"
-
-[tasks.test]
-run = "RUST_TEST_THREADS=${RUST_TEST_THREADS:-$(cpus=$(if [ \"$(uname)\" = Darwin ]; then sysctl -n hw.logicalcpu; else nproc; fi); echo $(( cpus < 32 ? cpus : 32 )))} cargo test --workspace"
-description = "Run inline unit tests (positional args forward to the cargo test harness)"
 
 [tasks.proof]
 description = "Check Lean contracts and proofs"
@@ -52,197 +44,152 @@ sh -eu -c '
 ' sh "$out/lean"
 '''
 
-[tasks.coverage]
-run = "cargo llvm-cov --bin cafleet --summary-only"
-description = "Report line coverage of the inline unit tests"
-
-[tasks.lint]
-run = [
-  { task = "//:terminal-boundary" },
-  { task = "//:lint-cafleet" },
-  "cargo clippy --workspace --exclude cafleet --features cafleet-terminal/pty --all-targets -- -D warnings",
-  "cargo fmt --all --check",
-]
-description = "Check terminal ownership, lint the workspace and verify formatting"
-
-[tasks.terminal-boundary]
-run = '''
-node --input-type=module -e '
-import { execFileSync } from "node:child_process";
-
-function cargo(args) {
-  return execFileSync("cargo", args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "inherit"],
-  });
-}
-
-const metadata = JSON.parse(cargo(["metadata", "--format-version", "1", "--no-deps", "--locked"]));
-const root = metadata.packages.find(({ name }) => name === "cafleet");
-const terminal = metadata.packages.find(({ name }) => name === "cafleet-terminal");
-const privatePackages = new Set(["vt100", "portable-pty", "filedescriptor"]);
-const terminalFeatures = new Map([["nix", "term"], ["rustix", "termios"]]);
-const errors = [];
-for (const dependency of root.dependencies) {
-  const { name, kind, features, rename, target } = dependency;
-  const alias = rename ?? name;
-  const location = [kind ?? "normal", target, alias].filter(Boolean).join(" ");
-  if (privatePackages.has(name)) {
-    errors.push(`CAFleet declares private terminal dependency ${name} (${location})`);
-  }
-  const terminalFeature = terminalFeatures.get(name);
-  if (kind === "dev" || terminalFeature === undefined) continue;
-  if (features.includes(terminalFeature)) {
-    errors.push(`CAFleet requests ${name}/${terminalFeature} (${location})`);
-  }
-  for (const [feature, forwarded] of Object.entries(root.features)) {
-    if (forwarded.includes(`${alias}/${terminalFeature}`) || forwarded.includes(`${alias}?/${terminalFeature}`)) {
-      errors.push(`CAFleet feature ${feature} forwards ${name}/${terminalFeature} (${location})`);
-    }
-  }
-}
-
-const ptyPackages = new Set(["portable-pty", "filedescriptor", ...terminalFeatures.keys()]);
-for (const dependency of terminal.dependencies) {
-  if (terminal.features.pty.includes(`dep:${dependency.rename ?? dependency.name}`)) {
-    ptyPackages.add(dependency.name);
-  }
-}
-const portableGraph = cargo([
-  "tree", "--locked", "-p", "cafleet-terminal", "--edges", "normal", "--prefix", "none", "--format", "{p}",
-]);
-for (const name of new Set(portableGraph.trim().split("\n").map((line) => line.split(/\s/)[0]))) {
-  if (ptyPackages.has(name)) {
-    errors.push(`The portable cafleet-terminal dependency graph contains ${name}`);
-  }
-}
-if (errors.length > 0) {
-  for (const error of errors) console.error(error);
-  process.exitCode = 1;
-}
-'
-'''
-description = "Verify root dependency declarations and the portable terminal dependency graph"
-
-[tasks.lint-cafleet]
-run = "CLIPPY_CONF_DIR=src cargo clippy -p cafleet --all-targets -- --no-deps -D warnings -D clippy::disallowed_methods -D clippy::disallowed_types"
-description = "Lint CAFleet production code and inline tests with the terminal API boundary"
-
-[tasks.format]
-run = "cargo fmt --all"
-description = "Format the Rust sources with rustfmt"
-
-[tasks.typecheck]
-run = ["cargo check --workspace --all-targets", "cargo check -p cafleet-terminal --lib"]
-description = "Type-check the workspace and the standalone portable terminal library"
-
-[tasks.install]
-run = "cargo install --path ."
-description = "Install the cafleet CLI from the working tree (re-run after source edits to refresh the installed binary)"
-
-[tasks.build]
-run = "cargo build --release"
-description = "Build the release binary into target/release/cafleet"
-
 [tasks.go-generate]
-description = "Generate the Go candidate's embedded assets"
+description = "Generate the Go CLI's embedded assets"
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
-run = "go run ./internal/cmd/genassets"
+run = '''
+set -eu
+host_os=$(go env GOHOSTOS)
+host_arch=$(go env GOHOSTARCH)
+GOOS="$host_os" GOARCH="$host_arch" go run ./internal/cmd/genassets
+'''
 
-[tasks.go-test]
-description = "Run the Go candidate tests"
+[tasks.test]
+description = "Run the Go test suite"
 depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = "go test ./..."
 
 [tasks.go-race]
-description = "Run the Go candidate tests with the native race detector"
+description = "Run the Go test suite with the native race detector"
 depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "1", GOTOOLCHAIN = "local" }
 run = "go test -race ./..."
 
-[tasks.go-build]
-description = "Build cgo-free candidates for the release targets and check the native version"
+[tasks.coverage]
+description = "Report Go statement coverage across CAFleet packages"
 depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = '''
 set -eu
-out=target/go-candidate
-host_os=$(go env GOHOSTOS)
-host_arch=$(go env GOHOSTARCH)
-native=
-
-build_candidate() {
-  GOOS="$1" GOARCH="$2" go build -o "$out/$3/cafleet" ./cmd/cafleet
-  if [ "$1/$2" = "$host_os/$host_arch" ]; then
-    native=$3
-  fi
-}
-
-build_candidate darwin arm64 aarch64-apple-darwin
-build_candidate linux amd64 x86_64-unknown-linux-musl
-build_candidate linux arm64 aarch64-unknown-linux-musl
-
-if [ -z "$native" ]; then
-  printf 'No candidate release target for Go host %s/%s\n' "$host_os" "$host_arch" >&2
-  exit 1
-fi
-version=$(cat VERSION)
-actual=$("$out/$native/cafleet" --version)
-if [ "$actual" != "cafleet $version" ]; then
-  printf 'Expected cafleet %s; got %s\n' "$version" "$actual" >&2
-  exit 1
-fi
-printf '%s\n' "$actual"
+scratch=$(mktemp -d)
+trap 'rm -rf "$scratch"' EXIT
+go test -covermode=atomic -coverpkg=./... -coverprofile="$scratch/coverage.out" ./...
+go tool cover -func="$scratch/coverage.out" > "$scratch/summary"
+tail -n 1 "$scratch/summary"
 '''
 
-[tasks.go-parity]
-description = "Compare Go and Rust release inputs, protocol clocks, terminal observations and storage"
+[tasks.lint]
+description = "Check Go terminal ownership, formatting and vet diagnostics"
+depends = ["//:go-generate", "//:terminal-boundary"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = [
+  '''
+  set -eu
+  unformatted=$(gofmt -l cafleet_generated.go cmd internal .github/release)
+  if [ -n "$unformatted" ]; then
+    printf '%s\n' "$unformatted" >&2
+    exit 1
+  fi
+  ''',
+  "go vet ./...",
+  "go vet .github/release/go-terminal-boundary.go",
+  "go vet ./.github/release/verify-package",
+]
+
+[tasks.terminal-boundary]
+description = "Verify Go terminal dependency and device API ownership"
+enable_tools = ["core:go"]
+env = { GOTOOLCHAIN = "local" }
+run = "go run .github/release/go-terminal-boundary.go"
+
+[tasks.format]
+description = "Format Go source"
+enable_tools = ["core:go"]
+run = "gofmt -w cmd internal .github/release"
+
+[tasks.typecheck]
+description = "Type-check the Go packages and command"
 depends = ["//:go-generate"]
-enable_tools = ["core:go", "core:node", "core:rust"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = "go build ./..."
+
+[tasks.install]
+description = "Install the Go CLI into GOBIN or the first GOPATH entry's bin"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = "sh .github/release/install-cli.sh"
+
+[tasks.build]
+description = "Build a cgo-free Go CLI into target/release/cafleet"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
+env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
+run = "sh .github/release/build-cli.sh"
+
+[tasks.go-parity]
+description = "Compare the internal Go dispatcher and protocol tests with the frozen Rust reference"
+depends = ["//:go-generate"]
+enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = '''
 set -eu
-root=$(pwd -P)
-export CARGO_TARGET_DIR="$root/target"
-unset CARGO_BUILD_TARGET
-mise //:build
-
+umask 077
+for peer in "${CAFLEET_RUST_REFERENCE:?Set the frozen Rust CLI path}" \
+            "${CAFLEET_RUST_CLOCK_TEST:?Set the frozen Rust CLI libtest path}" \
+            "${CAFLEET_RUST_SCREEN_TEST:?Set the frozen Rust terminal libtest path}"; do
+  case "$peer" in
+    /*) ;;
+    *) printf 'Expected an absolute Rust executable path: %s\n' "$peer" >&2; exit 1 ;;
+  esac
+  if [ ! -f "$peer" ] || [ ! -x "$peer" ]; then
+    printf 'Expected a frozen Rust executable: %s\n' "$peer" >&2
+    exit 1
+  fi
+done
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
-scratch_path=$(realpath "$scratch")
-export CAFLEET_RUST_OBSERVATION="$scratch_path/rust-observation.json"
-export CAFLEET_RUST_REFERENCE="$CARGO_TARGET_DIR/release/cafleet"
-
-artifacts=$(cargo test --workspace --no-run --message-format=json-render-diagnostics)
-test_executable() {
-  printf '%s\n' "$artifacts" | node --input-type=module -e '
-    import { readFileSync } from "node:fs";
-    import { isAbsolute } from "node:path";
-
-    const target = process.argv[1];
-    const matches = readFileSync(0, "utf8").trimEnd().split("\n")
-      .map((line) => JSON.parse(line))
-      .filter((record) => record.reason === "compiler-artifact" &&
-        record.target.name === target && record.profile.test && record.executable);
-    if (matches.length !== 1 || !isAbsolute(matches[0].executable)) {
-      throw new Error(`Expected one absolute Rust test executable for ${target}`);
-    }
-    console.log(matches[0].executable);
-  ' "$1"
-}
-
-CAFLEET_RUST_CLOCK_TEST=$(test_executable cafleet)
-CAFLEET_RUST_SCREEN_TEST=$(test_executable cafleet_terminal)
-export CAFLEET_RUST_CLOCK_TEST CAFLEET_RUST_SCREEN_TEST
+scratch=$(realpath "$scratch")
+export CAFLEET_RUST_OBSERVATION="$scratch/rust-observation.json"
 RUST_TEST_THREADS=1 "$CAFLEET_RUST_CLOCK_TEST" db::tests::go_port_observation --ignored --exact
 test -s "$CAFLEET_RUST_OBSERVATION"
-go test -count=1 ./cmd/cafleet ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
+go test -count=1 ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
 '''
+
+[tasks.rust-test]
+description = "Test the standalone Rust terminal library with default and pty features"
+enable_tools = ["core:rust"]
+run = [
+  "cargo test --locked -p cafleet-terminal",
+  "cargo test --locked -p cafleet-terminal --features pty",
+]
+
+[tasks.rust-lint]
+description = "Lint and check formatting of the standalone Rust terminal library"
+depends = ["//:rust-terminal-boundary"]
+enable_tools = ["core:rust"]
+run = [
+  "cargo clippy --locked -p cafleet-terminal --all-targets -- -D warnings",
+  "cargo clippy --locked -p cafleet-terminal --features pty --all-targets -- -D warnings",
+  "cargo fmt -p cafleet-terminal --check",
+]
+
+[tasks.rust-typecheck]
+description = "Type-check the standalone Rust terminal library with default and pty features"
+enable_tools = ["core:rust"]
+run = [
+  "cargo check --locked -p cafleet-terminal --all-targets",
+  "cargo check --locked -p cafleet-terminal --features pty --all-targets",
+]
+
+[tasks.rust-terminal-boundary]
+description = "Verify the standalone Rust terminal library's portable dependency graph"
+enable_tools = ["core:node", "core:rust"]
+run = "node .github/release/rust-terminal-boundary.mjs"

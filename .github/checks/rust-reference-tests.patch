@@ -1,0 +1,375 @@
+diff --git a/src/db.rs b/src/db.rs
+index 23d67fa6..156f4d69 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -1122,6 +1122,44 @@ mod tests {
+         conn.query_row(sql, [], |row| row.get(0)).unwrap()
+     }
+
++    #[test]
++    #[ignore = "explicit baseline export requires CAFLEET_RUST_OBSERVATION"]
++    fn go_port_observation() {
++        use crate::assets::{EXTENSIONS, PRESETS, SKILLS};
++        use std::collections::BTreeMap;
++        use std::fs::File;
++        use std::os::unix::fs::OpenOptionsExt;
++
++        fn asset_text(files: &'static [(&str, &[u8])]) -> BTreeMap<&'static str, &'static str> {
++            files
++                .iter()
++                .map(|&(path, bytes)| {
++                    let text = std::str::from_utf8(bytes).unwrap_or_else(|error| {
++                        panic!("embedded asset {path} is not UTF-8: {error}")
++                    });
++                    (path, text)
++                })
++                .collect()
++        }
++
++        let path = std::env::var_os("CAFLEET_RUST_OBSERVATION")
++            .expect("CAFLEET_RUST_OBSERVATION names a new output file in private scratch");
++        let observation = serde_json::json!({
++            "Version": crate::cli::VERSION,
++            "SchemaSQL": SCHEMA_SQL,
++            "Skills": asset_text(SKILLS),
++            "Presets": asset_text(PRESETS),
++            "Extensions": asset_text(EXTENSIONS),
++        });
++        let file = File::options()
++            .write(true)
++            .create_new(true)
++            .mode(0o600)
++            .open(&path)
++            .unwrap_or_else(|error| panic!("cannot create observation at {path:?}: {error}"));
++        serde_json::to_writer(file, &observation).expect("write the baseline observation");
++    }
++
+     #[test]
+     fn member_schema_has_only_registration_columns() {
+         let conn = test_support::initialized_memory_conn();
+diff --git a/crates/cafleet-terminal/src/input.rs b/crates/cafleet-terminal/src/input.rs
+index a2bb799d..be0f76fb 100644
+--- a/crates/cafleet-terminal/src/input.rs
++++ b/crates/cafleet-terminal/src/input.rs
+@@ -287,6 +287,74 @@ mod tests {
+     use super::InputKind::{Manual, Paste, Pointer, Reply};
+     use super::{InputClassifier, InputKind, PasteBoundary, PasteState};
+
++    #[test]
++    #[ignore = "explicit differential input replay entry"]
++    fn go_input_peer() {
++        use std::fmt::Write as _;
++        use std::io::Write as _;
++
++        let operations = std::env::var_os("CAFLEET_INPUT_TRACE_INPUT").expect("input trace path");
++        let output = std::env::var_os("CAFLEET_INPUT_TRACE_OUTPUT").expect("new trace output path");
++        let operations = std::fs::read(operations).expect("read input trace operations");
++        let mut operations = operations.into_iter();
++        let mut input = InputClassifier::default();
++        let mut trace = String::new();
++        while let Some(operation) = operations.next() {
++            match operation {
++                b'p' => {
++                    let byte = operations.next().expect("push operation byte");
++                    let update = input.push(byte);
++                    let boundary = match update.boundary {
++                        None => "none",
++                        Some(PasteBoundary::Start) => "start",
++                        Some(PasteBoundary::End) => "end",
++                    };
++                    write!(trace, "push {byte:02x} {boundary} ").unwrap();
++                    if let Some(resolved) = update.resolved {
++                        let (kind, motion_only) = match resolved.kind {
++                            Manual => ("manual", false),
++                            Paste => ("paste", false),
++                            Pointer { motion_only } => ("pointer", motion_only),
++                            Reply => ("reply", false),
++                        };
++                        write!(trace, "{kind} {motion_only} ").unwrap();
++                        trace_input_bytes(&mut trace, Some(resolved.bytes));
++                    } else {
++                        trace.push_str("unresolved");
++                    }
++                }
++                b'f' => {
++                    trace.push_str("flush ");
++                    trace_input_bytes(&mut trace, input.flush());
++                }
++                _ => panic!("unknown input trace operation {operation:02x}"),
++            }
++            let (phase, matched) = match input.paste_state() {
++                PasteState::Outside => ("outside", 0),
++                PasteState::Opening { matched } => ("opening", matched),
++                PasteState::Active => ("active", 0),
++            };
++            writeln!(trace, " {} {phase} {matched}", input.has_pending_prefix()).unwrap();
++        }
++        let mut output = std::fs::File::create_new(output).expect("create input trace output");
++        output
++            .write_all(trace.as_bytes())
++            .expect("write input trace");
++    }
++
++    fn trace_input_bytes(trace: &mut String, bytes: Option<&[u8]>) {
++        use std::fmt::Write as _;
++
++        match bytes {
++            Some(bytes) => {
++                for byte in bytes {
++                    write!(trace, "{byte:02x}").unwrap();
++                }
++            }
++            None => trace.push_str("none"),
++        }
++    }
++
+     fn pending(input: &mut InputClassifier, case: &str, bytes: &[u8]) {
+         for &byte in bytes {
+             let update = input.push(byte);
+diff --git a/crates/cafleet-terminal/src/screen.rs b/crates/cafleet-terminal/src/screen.rs
+index fbf3a152..75a68154 100644
+--- a/crates/cafleet-terminal/src/screen.rs
++++ b/crates/cafleet-terminal/src/screen.rs
+@@ -321,6 +321,139 @@ mod tests {
+     use super::ScreenModel;
+     use crate::Size;
+
++    #[test]
++    #[ignore = "explicit differential screen replay entry"]
++    fn go_screen_peer() {
++        use std::fmt::Write as _;
++        use std::io::Write as _;
++        use std::ops::ControlFlow;
++
++        let input = std::env::var_os("CAFLEET_SCREEN_TRACE_INPUT").expect("trace input path");
++        let output =
++            std::env::var_os("CAFLEET_SCREEN_TRACE_OUTPUT").expect("new trace output path");
++        let input = std::fs::read_to_string(input).expect("read trace operations");
++        let titles = Arc::new(Mutex::new(Vec::new()));
++        let captured_titles = Arc::clone(&titles);
++        let mut operations = input.lines();
++        let initial_size = trace_size(operations.next().expect("initial trace dimensions"));
++        let mut model = ScreenModel::with_title_handler(initial_size, move |title| {
++            captured_titles.lock().unwrap().push(title.to_vec());
++        })
++        .unwrap();
++        let mut offset = 0;
++        let mut trace = String::new();
++        let mut record = |view: super::ScreenView<'_>, end| {
++            for title in titles.lock().unwrap().drain(..) {
++                writeln!(trace, "title {}", trace_hex(&title)).unwrap();
++            }
++            trace_frame(&mut trace, view, end);
++        };
++        record(model.view(), offset);
++        for operation in operations {
++            let (command, payload) = operation
++                .split_once(' ')
++                .expect("trace command and payload");
++            match command {
++                "resize" => {
++                    model.resize(trace_size(payload)).unwrap();
++                    record(model.view(), offset);
++                }
++                "feed" | "stop" => {
++                    let bytes = trace_bytes(payload);
++                    let result = model.feed_observed(&bytes, |view, end| {
++                        record(view, offset + end);
++                        if command == "stop" {
++                            ControlFlow::Break(())
++                        } else {
++                            ControlFlow::Continue(())
++                        }
++                    });
++                    offset += match result {
++                        ControlFlow::Continue(()) => bytes.len(),
++                        ControlFlow::Break((end, ())) => end,
++                    };
++                }
++                _ => panic!("unknown trace command {command:?}"),
++            }
++        }
++        let mut file = std::fs::File::create_new(output).expect("create trace output");
++        file.write_all(trace.as_bytes())
++            .expect("write trace output");
++    }
++
++    fn trace_size(dimensions: &str) -> Size {
++        let (rows, cols) = dimensions.split_once(' ').expect("trace rows and columns");
++        Size {
++            rows: rows.parse().expect("trace rows"),
++            cols: cols.parse().expect("trace columns"),
++        }
++    }
++
++    fn trace_bytes(hex: &str) -> Vec<u8> {
++        assert!(hex.len().is_multiple_of(2), "complete hex bytes");
++        (0..hex.len())
++            .step_by(2)
++            .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).expect("hex trace byte"))
++            .collect()
++    }
++
++    fn trace_hex(bytes: &[u8]) -> String {
++        use std::fmt::Write as _;
++
++        let mut hex = String::with_capacity(2 * bytes.len());
++        for byte in bytes {
++            write!(hex, "{byte:02x}").unwrap();
++        }
++        hex
++    }
++
++    fn trace_color(color: super::Color) -> String {
++        match color {
++            super::Color::Default => "default".into(),
++            super::Color::Indexed(index) => format!("index:{index}"),
++            super::Color::Rgb(r, g, b) => format!("rgb:{r}:{g}:{b}"),
++        }
++    }
++
++    fn trace_frame(trace: &mut String, view: super::ScreenView<'_>, offset: usize) {
++        use std::fmt::Write as _;
++
++        let Size { rows, cols } = view.size();
++        let (row, col) = view.cursor_position();
++        writeln!(
++            trace,
++            "frame {offset} {rows} {cols} {row} {col} {} {} {} {} {}",
++            view.alternate_screen(),
++            view.bracketed_paste(),
++            view.hide_cursor(),
++            view.synchronized_output(),
++            trace_hex(view.contents().as_bytes()),
++        )
++        .unwrap();
++        for row in 0..rows {
++            write!(trace, "row {row} {}", view.row_wrapped(row)).unwrap();
++            for col in 0..cols {
++                let cell = view.cell(row, col).expect("in-bounds trace cell");
++                write!(
++                    trace,
++                    " {}:{}{}{}{}{}{}{}:{}:{}",
++                    trace_hex(cell.contents().as_bytes()),
++                    u8::from(cell.is_wide()),
++                    u8::from(cell.is_wide_continuation()),
++                    u8::from(cell.bold()),
++                    u8::from(cell.dim()),
++                    u8::from(cell.italic()),
++                    u8::from(cell.underline()),
++                    u8::from(cell.inverse()),
++                    trace_color(cell.fgcolor()),
++                    trace_color(cell.bgcolor()),
++                )
++                .unwrap();
++            }
++            trace.push('\n');
++        }
++    }
++
+     #[test]
+     fn fragmented_utf8_and_csi_resume_at_every_byte_boundary() {
+         let bytes = "\x1b[2;3H界e\u{301} ✓".as_bytes();
+diff --git a/src/coding_agent/geometry.rs b/src/coding_agent/geometry.rs
+index 597aae7e..dc9cc682 100644
+--- a/src/coding_agent/geometry.rs
++++ b/src/coding_agent/geometry.rs
+@@ -308,6 +308,32 @@ impl Rows {
+
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    #[ignore = "explicit differential scalar-width entry"]
++    fn go_width_peer() {
++        use std::io::Write as _;
++        use unicode_width::UnicodeWidthStr as _;
++
++        let path = std::env::var_os("CAFLEET_RUST_WIDTH_OUTPUT").expect("new scalar width output");
++        let mut widths = Vec::with_capacity(0x110000 - 0x800);
++        for scalar in (0..=0x10ffff).filter_map(char::from_u32) {
++            // vt100 stores at most two columns even for Unicode scalars with width three.
++            let columns = super::width(scalar).min(2);
++            let promotes = columns == 1 && {
++                let mut bytes = [0; 7];
++                let end = scalar.encode_utf8(&mut bytes).len();
++                let selector = '\u{fe0f}'.encode_utf8(&mut bytes[end..]).len();
++                std::str::from_utf8(&bytes[..end + selector])
++                    .expect("encoded scalar and variation selector are UTF-8")
++                    .width()
++                    == 2
++            };
++            widths.push((columns as u8) | (u8::from(promotes) << 2));
++        }
++        let mut output = std::fs::File::create_new(path).expect("create scalar width output");
++        output.write_all(&widths).expect("write scalar widths");
++    }
++
+     use super::{Headroom, LiteralFraming};
+     use crate::coding_agent::{claude, codex};
+
+diff --git a/src/runtime/input.rs b/src/runtime/input.rs
+index 433db8ea..d18b5d36 100644
+--- a/src/runtime/input.rs
++++ b/src/runtime/input.rs
+@@ -5977,6 +5977,61 @@ pub(super) fn receive_input_expiration(
+
+ #[cfg(test)]
+ mod tests {
++    #[test]
++    #[ignore = "launched by the Go clock parity test"]
++    fn go_clock_peer() {
++        use crate::error::CafleetError;
++        use crate::time::{Clock, SystemClock};
++        use std::fs;
++        use std::path::PathBuf;
++
++        let dir = PathBuf::from(std::env::var_os("CAFLEET_CLOCK_PEER_DIR").unwrap());
++        assert!(dir.is_absolute());
++        let clock = SystemClock;
++        let wire_path = dir.join("wire.txt");
++
++        match std::env::var("CAFLEET_CLOCK_PEER_MODE").unwrap().as_str() {
++            "capture" => {
++                let started = clock.now();
++                let ordinary = InputExpiration::capture(started + Duration::from_secs(4), &clock)
++                    .unwrap()
++                    .monotonic_ns();
++                let long = InputExpiration::capture(started + Duration::from_secs(30), &clock)
++                    .unwrap()
++                    .monotonic_ns();
++                let elapsed = clock.monotonic_sample().unwrap().monotonic_ns;
++                fs::write(wire_path, format!("{ordinary}\n{long}\n{elapsed}\n")).unwrap();
++            }
++            "receive" => {
++                let wire = fs::read_to_string(wire_path).unwrap();
++                let [ordinary, long, elapsed] = wire.lines().collect::<Vec<_>>()[..] else {
++                    panic!("wire requires exactly three expiration values");
++                };
++                let admitted = clock.now();
++                let receive = |wire: &str| {
++                    super::receive_input_expiration(wire.parse().unwrap(), admitted, &clock)
++                };
++                let budget = |wire| {
++                    receive(wire)
++                        .unwrap()
++                        .checked_duration_since(admitted)
++                        .unwrap()
++                        .as_nanos()
++                };
++                assert!(matches!(
++                    receive(elapsed),
++                    Err(CafleetError::DeadlineExceeded)
++                ));
++                fs::write(
++                    dir.join("received.txt"),
++                    format!("{}\n{}\nexpired\n", budget(ordinary), budget(long)),
++                )
++                .unwrap();
++            }
++            mode => panic!("unknown clock peer mode {mode:?}"),
++        }
++    }
++
+     #[test]
+     fn a_disarmed_partial_message_releases_queued_input_after_manual_submit() {
+         use crate::broker::MessageStatus::Uncertain;

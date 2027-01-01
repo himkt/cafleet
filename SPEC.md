@@ -108,11 +108,11 @@ Generated literals require fresh screen evidence and matching target ownership b
 
 The detector interprets the terminal frame for the selected backend. It uses pane rows and columns, cursor state, cell style and wrapping to locate the editor and interaction regions. Composer extraction preserves the visible text and reports incomplete evidence for clipped or unobservable input. Fit includes the selected backend's framing and plain-input limits. When content cannot fit, enlarge the pane and check the next fresh frame.
 
-A recognized interaction selects a rule from the backend's measured layouts. The detector extracts the visible request and exposes only the answers applicable to that rule and episode. Inspect the native surface for unsupported or ambiguous frames. The [detector registry](lean/Spec/Detector/Registry.lean), [editor model](lean/Spec/Detector/Editor.lean), [Rust detector](src/coding_agent/detector.rs) and backend adapters own these decisions and measurements.
+A recognized interaction selects a rule from the backend's measured layouts. The detector extracts the visible request and exposes only the answers applicable to that rule and episode. Inspect the native surface for unsupported or ambiguous frames. The [detector registry](lean/Spec/Detector/Registry.lean) specifies those rule decisions. The [editor model](lean/Spec/Detector/Editor.lean) specifies how measured layouts determine editor evidence.
 
 ## Conformance
 
-[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. See the [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) for validation and release evidence.
+[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. The [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) maps Go CLI tests and release checks to these contracts.
 
 ## Database schema
 

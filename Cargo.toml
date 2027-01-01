@@ -1,43 +1,6 @@
 [workspace]
 members = ["crates/cafleet-terminal"]
-default-members = ["."]
 resolver = "3"
-
-[package]
-name = "cafleet"
-version = "0.47.1"
-edition = "2024"
-
-[lints.rust]
-unsafe_code = "deny"
-
-[dependencies]
-cafleet-terminal = { path = "crates/cafleet-terminal", features = ["pty"] }
-clap = { version = "4", features = ["derive"] }
-nix = { version = "0.32", features = ["signal", "fs", "poll", "process", "user", "socket"] }
-jiff = { version = "1.1.1", default-features = false, features = ["std"] }
-rustix = { version = "1", features = ["time"] }
-signal-hook = "0.4"
-regex = "1"
-rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
-semver = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.11"
-tempfile = "3"
-unicode-linebreak = "0.1.5"
-unicode-width = "=0.2.3"
-
-[dev-dependencies]
-nix = { version = "0.32", features = ["pthread", "term"] }
-rusqlite = { version = "0.44", features = ["trace"] }
-rustix = { version = "1", features = ["termios"] }
 
 [profile.dev.package."*"]
 opt-level = 2
-
-[profile.dev.package.libsqlite3-sys]
-opt-level = 1
-
-[profile.dev.package.cafleet]
-debug = "line-tables-only"

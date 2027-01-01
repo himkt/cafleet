@@ -3,6 +3,7 @@
 !CLAUDE.md
 !.agents
 !.claude
+!/.claude/skills/cafleet-screen-refresh/.gitattributes
 !.github
 !.bumpversion.toml
 

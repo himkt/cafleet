@@ -6,35 +6,11 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   check:
-    name: ${{ matrix.task }} (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [lint, test, typecheck, go-test, go-build, go-parity]
-        runner: [ubuntu-latest, macos-15]
-        include:
-          - task: proof
-            runner: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          experimental: true
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.task == 'lint' || matrix.task == 'test' || matrix.task == 'typecheck' || matrix.task == 'go-parity'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.task }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ matrix.task }}-
-      - if: matrix.task != 'test'
-        run: mise //:${{ matrix.task }}
-      - if: matrix.task == 'test'
-        run: mise //:test
-        env:
-          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+    uses: ./.github/workflows/verify.yml
+    with:
+      revision: ${{ github.sha }}

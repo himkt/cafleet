@@ -1,0 +1,30 @@
+{
+  "synthetic_reference": "2.47.1",
+  "synthetic_first_go": "2.48.0",
+  "compiler_cases": [
+    {"name": "unbumped_fresh", "mirror": "2.47.1", "generated": "2.47.1", "refuse": true},
+    {"name": "unbumped_with_next_minor_output", "mirror": "2.47.1", "generated": "2.48.0", "refuse": true},
+    {"name": "approved_fresh", "mirror": "2.48.0", "generated": "2.48.0", "refuse": false},
+    {"name": "approved_with_previous_output", "mirror": "2.48.0", "generated": "2.47.1", "refuse": true},
+    {"name": "approved_with_future_output", "mirror": "2.48.0", "generated": "2.49.0", "refuse": true},
+    {"name": "matching_major_below_approved", "mirror": "1.48.0", "generated": "1.48.0", "refuse": true},
+    {"name": "matching_major_above_approved", "mirror": "3.48.0", "generated": "3.48.0", "refuse": true},
+    {"name": "matching_minor_below_approved", "mirror": "2.47.0", "generated": "2.47.0", "refuse": true},
+    {"name": "matching_minor_above_approved", "mirror": "2.49.0", "generated": "2.49.0", "refuse": true},
+    {"name": "matching_patch_above_approved", "mirror": "2.48.1", "generated": "2.48.1", "refuse": true},
+    {"name": "generated_major_below_approved", "mirror": "2.48.0", "generated": "1.48.0", "refuse": true},
+    {"name": "generated_major_above_approved", "mirror": "2.48.0", "generated": "3.48.0", "refuse": true},
+    {"name": "generated_patch_mismatch_only", "mirror": "2.48.0", "generated": "2.48.1", "refuse": true},
+    {"name": "nonzero_patch_probe_below", "approved": "2.48.2", "mirror": "2.48.1", "generated": "2.48.1", "refuse": true},
+    {"name": "nonzero_patch_generated_below", "approved": "2.48.2", "mirror": "2.48.2", "generated": "2.48.1", "refuse": true}
+  ],
+  "production_mutations": [
+    {"name": "canonical_version_only", "from": "unbumped", "replace": {"version": "approved"}, "generator": "refuse", "verifier": "refuse"},
+    {"name": "mirror_only", "from": "unbumped", "replace": {"mirror": "approved"}, "generator": "refuse", "verifier": "refuse"},
+    {"name": "bump_current_version_only", "from": "bumped", "replace": {"bump_current_version": "reference"}, "generator": "outside scope", "verifier": "refuse"},
+    {"name": "version_crlf", "from": "bumped", "version_bytes": "2.48.0\r\n", "generator": "refuse", "verifier": "refuse"},
+    {"name": "version_missing_lf", "from": "bumped", "version_bytes": "2.48.0", "generator": "refuse", "verifier": "refuse"},
+    {"name": "version_leading_zero", "from": "bumped", "version_bytes": "2.048.0\n", "generator": "refuse", "verifier": "refuse"},
+    {"name": "version_extra_line", "from": "bumped", "version_bytes": "2.48.0\n\n", "generator": "refuse", "verifier": "refuse"}
+  ]
+}

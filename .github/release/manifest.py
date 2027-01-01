@@ -41,7 +41,8 @@ MANIFEST_PATH = ".github/release/go-cutover-inputs.json"
 ACCEPTANCE_PATH = ".github/release/go-cutover-acceptance.json"
 VERSION_MIRROR = "cmd/cafleet/version.go"
 FIRST_RELEASE = "cmd/cafleet/first_release.go"
-WORKFLOWS = frozenset(f".github/workflows/{name}.yml" for name in ("ci", "release", "bump"))
+RUST_REFERENCE_TEST_PATCH = ".github/checks/rust-reference-tests.patch"
+WORKFLOWS = frozenset(f".github/workflows/{name}.yml" for name in ("ci", "verify", "release", "bump"))
 ROOT_INPUTS = frozenset({"go.mod", "go.sum", "VERSION", "mise.toml", ".bumpversion.toml"})
 ASSET_ROOTS = frozenset({"skills", "presets", "extensions"})
 
@@ -102,7 +103,7 @@ def parse_tree_listing(raw: bytes) -> tuple[TreeEntry, ...]:
 
 
 def shipping_path(path: str, parts: list[str], mode: str) -> bool:
-    if path in ROOT_INPUTS or path in WORKFLOWS or path == "assets/schema.sql":
+    if path in ROOT_INPUTS or path in WORKFLOWS or path in {"assets/schema.sql", RUST_REFERENCE_TEST_PATCH}:
         return True
     if parts[0] == "assets":
         return (
@@ -277,10 +278,7 @@ def verify_artifacts(value, policy: ReleasePolicy) -> None:
                     raise ManifestError(f"missing artifact {kind!r} for {mode!r}/{target!r}")
 
 
-def verify_release(
-    manifest: bytes, acceptance: bytes, entries: Iterable[TreeEntry],
-    read_blob: Callable[[str], bytes], *, policy: ReleasePolicy,
-) -> None:
+def verify_records(manifest: bytes, acceptance: bytes, *, policy: ReleasePolicy) -> dict:
     document = decode_document(manifest, "manifest")
     evidence = decode_document(acceptance, "acceptance")
     rust_version = document.get("rust_version")
@@ -289,7 +287,6 @@ def verify_release(
     for field in ("targets", "build_options", "toolchain_pins"):
         if document.get(field) != getattr(policy, field):
             raise ManifestError(f"manifest.{field} differs from release policy")
-    verify_inventory(document.get("files"), inventory(entries, read_blob, go_version))
     if evidence.get("manifest_sha256") != sha256(manifest):
         raise ManifestError("acceptance.manifest_sha256 differs from the manifest digest")
     for field in ("rust_version", "go_version"):
@@ -306,6 +303,15 @@ def verify_release(
         if gates.get(gate) != "passed":
             raise ManifestError(f"required gate {gate!r} must explicitly pass")
     verify_artifacts(evidence.get("artifacts"), policy)
+    return document
+
+
+def verify_release(
+    manifest: bytes, acceptance: bytes, entries: Iterable[TreeEntry],
+    read_blob: Callable[[str], bytes], *, policy: ReleasePolicy,
+) -> None:
+    document = verify_records(manifest, acceptance, policy=policy)
+    verify_inventory(document.get("files"), inventory(entries, read_blob, document["go_version"]))
 
 
 def write_input(root_fd: int, entry: TreeEntry, data: bytes) -> None:

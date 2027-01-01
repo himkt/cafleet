@@ -1,20 +1,26 @@
 # Commands
 
-Run project operations through their full mise monorepo task paths from any directory in the repository. Discover tasks with `mise tasks --all`. The root `mise.toml` pins tools and defines root tasks. Its `monorepo.config_roots` selects the documentation site's task file and working directory.
+Run project operations through their full mise monorepo task paths from any directory in the repository. Discover tasks with `mise tasks --all`. Use `mise //:<task>` for root tasks and `mise //<package>:<task>` for package tasks. The root [mise configuration](../../mise.toml) pins tools and defines root tasks. Its `monorepo.config_roots` selects the documentation site's task file and working directory.
 
-Use `mise //:<task>` for root tasks and `mise //<package>:<task>` for package tasks. Run `mise //:test` and `mise //:lint` for Rust validation and `mise //docs:build` for documentation and link checks. Forward positional arguments directly, as in `mise //:test test_name`. Place two standalone `--` separators before test-harness flags, as in `mise //:test test_name -- -- --exact`. Mise consumes the first separator and Cargo forwards the harness flags after the second.
+## Go CLI
 
-Use the pinned build and installation tasks to embed skills, presets and extensions. Reinstall the CLI when the installed binary should reflect Rust changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
+Use the Go version pinned in `mise.toml` for the root module declared in [`go.mod`](../../go.mod). The build and check tasks depend on `mise //:go-generate`, which embeds the CLI version from [`VERSION`](../../VERSION), the SQLite schema and the shipped assets. Run generation before an isolated Go command that compiles the root package. Build and install the shipping binary with `CGO_ENABLED=0`. Run `mise //:go-race` on native test hosts with a C toolchain for the instrumented test binaries.
 
-Run `mise //:typecheck` to check the workspace and the portable terminal library in separate Cargo invocations. Use `cafleet-terminal` for VT parsing, input classification, PTYs, and attached terminals. Keep independent terminal fixture operations inline with the CAFleet tests that exercise them and scope terminal lint exceptions to those operations. `mise //:lint` checks the dependency and source boundaries.
+Use `mise //:build` to produce `target/release/cafleet`, including for the native screen recorder. Use `mise //:install` to install the built CLI. Reinstall when the installed executable should reflect source changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
 
-Run `mise //:proof` after changing `SPEC.md` or Lean sources. The task builds the `Spec` library with warnings treated as errors and checks the module graph, required theorem types and axiom dependencies. Import every module through `lean/Spec.lean` and keep imports acyclic. Check guide links and affected inbound anchors when editing `SPEC.md`. Check the corresponding Rust behavior as described in [Proofs and runtime tests](../../docs/docs/contributing.md#proofs-and-runtime-tests).
+Run `mise //:test` for Go tests and select deterministic package tests for focused checks. Follow [Development](../../docs/docs/contributing.md#development) for the full Go validation workflow. Use disposable homes, configurations, databases, runtime directories and sessions for native acceptance. When validating the cutover against the frozen Rust release, pass absolute executable paths to `mise //:go-parity` as specified by the task.
 
-## Go candidate
+Keep screen modeling behind `internal/screen` and terminal input classification, PTYs and attached terminal operations behind `internal/terminal`. Keep process identity, child supervision and runner scheduling in their owning packages.
 
-Use Go 1.27.5 for the root module `github.com/himkt/cafleet`. During coexistence, keep the Rust CLI as the shipping implementation and use the dedicated candidate tasks from [the contributor guide](../../docs/docs/contributing.md#go-port-development). Generate assets before each candidate build or check. Stop on generation failure and build with `CGO_ENABLED=0`. Run parity with explicit executable paths and disposable homes, configurations, databases, runtime directories and sessions.
+## Independent Rust terminal library
 
-Keep Go screen modeling, input classification and PTY I/O behind the candidate's terminal boundary. Keep process identity, child supervision and runner scheduling in their owning packages. Run the Rust terminal boundary checks independently.
+Use the pinned Rust toolchain to check [`cafleet-terminal`](../../crates/cafleet-terminal/Cargo.toml). On Unix, `mise //:rust-test` tests both the portable default features and the `pty` feature. The separate Rust lint and type checks apply to the library, and `mise //:rust-terminal-boundary` checks the portable dependency graph. Use the root Cargo workspace and its lockfile to reproduce the library checks. Verify path and Git consumers from outside that workspace.
+
+## Proofs and documentation
+
+Run `mise //:proof` after changing `SPEC.md` or Lean sources. The task builds the `Spec` library with warnings treated as errors and checks the module graph, required theorem types and axiom dependencies. Import every module through `lean/Spec.lean` and keep imports acyclic. Check guide links and affected inbound anchors when editing `SPEC.md`. Check the corresponding Go behavior as described in [Proofs and runtime tests](../../docs/docs/contributing.md#proofs-and-runtime-tests).
+
+Run `mise //docs:build` for documentation and link checks.
 
 ## Bash tool
 

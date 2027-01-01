@@ -9,10 +9,12 @@ description: >-
 
 # CAFleet screen refresh
 
-Use real installed clients and the checkout's release binary. A loopback provider
-supplies deterministic tool calls. Each case has its own home, scratch files,
-database and multiplexer server. This checks native rendering and CAFleet's
-response to it. Provider behavior and model quality are outside the measurement.
+Use real installed clients and the ordinary Go release candidate. A loopback
+provider supplies deterministic tool calls. Each case has its own home, scratch
+files, database and multiplexer server. This checks native rendering and
+CAFleet's response to it. Provider behavior and model quality are outside the
+measurement. The retained `cafleet-terminal` Rust library has its own checks and
+version.
 
 ## Plan and run
 
@@ -22,7 +24,12 @@ response to it. Provider behavior and model quality are outside the measurement.
    Compare the backend files under `assets/conformance/screens/` and their
    citations with the registered behaviors. Identify the installed frontend
    versions and any Director version gates before interpreting failures.
-2. Build the release candidate with `mise //:build` in its isolated checkout.
+2. For the first Go release rehearsal, make a disposable copy of the proposed
+   cutover tree and run the pinned `bump-my-version bump minor` once there. For
+   the bump merge, use the verified bumped tree directly. Run `mise //:build`
+   in the bumped checkout to produce `target/release/cafleet`. Verify that its
+   `--version` matches `VERSION` and the approved release inputs. Use this
+   uninstrumented binary for native acceptance, including `permission-argv`.
    On macOS with Python 3.9+, the native CLIs, tmux
    and herdr on PATH, run the command below. Use a new results directory
    for each attempt. The runner uses a local HTTP provider, dummy credentials
@@ -31,7 +38,7 @@ response to it. Provider behavior and model quality are outside the measurement.
    permission answers. Keep any existing user fleets and installed assets intact.
 
    ```sh
-   python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/candidate/target/release/cafleet --results /absolute/path/to/private/results
+   python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/bumped-candidate/target/release/cafleet --results /absolute/path/to/private/results
    ```
 
 3. Run the full matrix by default. Use `--help` for focused retries.
@@ -53,6 +60,8 @@ response to it. Provider behavior and model quality are outside the measurement.
    reference in both trials. Compare Member input bytes with the literal's framing
    and Enter. Run the [Director write trace](#director-write-trace) for the same
    boundary trials. Fetch each original body by ID through the disposable database.
+   Verify automatic lookup separately by checking the native client receives the
+   attached context after enabling the reviewed hook in the disposable configuration.
    Use `--body-boundary-scalars` for a focused boundary trial at a different size.
    For each supported question and permission layout, compare the visible form
    with the durable opening. Fetch the associated inbox message and event through
@@ -64,25 +73,27 @@ response to it. Provider behavior and model quality are outside the measurement.
    and unsupported cases. Preserve gaps explicitly when a form cannot be induced.
 5. With a requested fix, update the owning Lean contracts and affected guide
    and documentation links first. Check the minimum Director version and live
-   editor independently. Preserve
-   earlier layouts. Add reviewed native screens with independent expected
-   observations, styles, geometry and masks under the owning backend, cite the
-   applicable subjects, and put adversarial variants in inline Rust tests.
+   editor independently. Preserve earlier layouts. Add reviewed native screens
+   with independent expected observations, styles, geometry and masks under the
+   owning backend. Cite the applicable subjects and put adversarial Go CLI
+   variants in `_test.go` files beside the owning code.
    Use the original capture as evidence. Never derive the expected answer from
    the detector under test. Rerun affected cases on the rebuilt binary.
 6. Run `mise //:proof`, `mise //:test`, `mise //:lint` and `mise //:typecheck`, plus
-   `mise //docs:build` for site changes. Report the date, versions, build,
-   per-multiplexer results, gaps and artifact locations. A passed replay
-   establishes coverage of the recorded layout only.
+   `mise //docs:build` for site changes. Run the retained library's checks
+   independently when changing that crate. See the [Rust terminal library
+   commands](../../rules/commands.md#independent-rust-terminal-library).
+   Report the date, versions, build, per-multiplexer results, gaps and artifact
+   locations. A passed replay establishes coverage of the recorded layout only.
 
 ## Live permission arguments
 
-Use the candidate release binary. The controlled Rust startup fixture checks
-the prepared permission segment with a synthetic child. Run the separate live
-comparison against the installed native clients on tmux and herdr.
+Use the ordinary bumped Go release candidate. The controlled Go startup fixture
+checks the prepared permission segment with a synthetic child. Run the separate
+live comparison against the installed native clients on tmux and herdr.
 
 ```sh
-python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/candidate/target/release/cafleet --results /absolute/path/to/new/report-directory --form permission-argv --jobs 1
+python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/bumped-candidate/target/release/cafleet --results /absolute/path/to/new/report-directory --form permission-argv --jobs 1
 ```
 
 Run the command from the candidate checkout root. Select a focused retry with
@@ -105,17 +116,20 @@ Report any observations unique to the synthetic driver as optional coverage.
 
 ## Director write trace
 
-Keep the normal release-candidate results. Make a second disposable checkout of
-the same candidate and apply [director-input-trace.patch](director-input-trace.patch)
-there. The patch logs the successful byte prefixes from Director notification
-writes, including framing and Enter. The real native executable still uses the
-ordinary launch and registration path. Build the trace executable and run the
-same notification cases with a separate private results directory.
+Run `--form notification` on the bumped Go candidate and keep the results.
+Make a second disposable copy of that same bumped tree and apply
+[director-input-trace.patch](director-input-trace.patch) there. The patch records
+only the raw bytes that the native PTY accepts from the Director's programmatic
+notification writes, including framing and Enter. The native executable uses
+the ordinary launch and registration path. Keep the
+patch alongside the recorder as a test input, outside the shipping inventory
+and embedded assets. Build the instrumented executable in the disposable copy
+and run the same notification cases with a separate private results directory.
 
 ```sh
-patch -p1 -i /absolute/path/to/director-input-trace.patch
+patch -p1 -i .claude/skills/cafleet-screen-refresh/director-input-trace.patch
 mise //:build
-python3 .claude/skills/cafleet-screen-refresh/record.py --binary target/release/cafleet --results /absolute/path/to/private/trace-results --form notification --trace-director-input
+python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/private/trace-copy/target/release/cafleet --results /absolute/path/to/private/trace-results --form notification --trace-director-input
 ```
 
 Use the same backend, mux, viewport and body boundary options as the uninstrumented

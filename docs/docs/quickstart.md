@@ -9,7 +9,7 @@ pane inside tmux or herdr.
 brew install himkt/tap/cafleet
 ```
 
-Alternatively, extract the binary for your platform from [GitHub Releases](https://github.com/himkt/cafleet/releases) onto `PATH`.
+Alternatively, extract the standalone Go executable for your platform from [GitHub Releases](https://github.com/himkt/cafleet/releases) onto `PATH`.
 
 Install the native coding agents you intend to use, configure their default
 provider/model and complete native authentication. Choose any relocated
