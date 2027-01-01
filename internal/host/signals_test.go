@@ -70,6 +70,47 @@ func TestDeferredTerminationIsolation(t *testing.T) {
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("signal isolation child: %v\n%s", err, output)
 	}
+	for _, target := range terminationSignals {
+		t.Run(target.name, func(t *testing.T) {
+			child := launchSignalTest(t, ctx, observer, "TestHostProcessSignalHelper", "CAFLEET_TEST_HOST_PROCESS_SIGNAL="+target.name)
+			assertSignalExit(t, child, target.number, "pending\n")
+		})
+	}
+}
+
+func TestHostProcessSignalHelper(t *testing.T) {
+	name := os.Getenv("CAFLEET_TEST_HOST_PROCESS_SIGNAL")
+	if name == "" {
+		return
+	}
+	var sig syscall.Signal
+	for _, target := range terminationSignals {
+		if target.name == name {
+			sig = target.number
+		}
+	}
+	if sig == 0 {
+		t.Fatalf("unexpected probe signal %q", name)
+	}
+	signal.Ignore(syscall.SIGUSR2)
+	err := WithDeferredTermination(func() error {
+		if err := WithDeferredTermination(func() error {
+			return syscall.Kill(os.Getpid(), sig)
+		}); err != nil {
+			return err
+		}
+		if err := checkSignalObservation(t.Context(), os.Getenv("CAFLEET_HOST_SIGNAL_OBSERVER"), "1111 1\n"); err != nil {
+			return err
+		}
+		_, err := os.Stdout.WriteString("pending\n")
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The kernel can deliver the replayed signal to another runtime thread.
+	time.Sleep(time.Second)
+	t.Fatal("process-directed termination signal did not take effect")
 }
 
 func TestHostSignalHelper(t *testing.T) {
@@ -132,6 +173,27 @@ func TestHostSignalHelper(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+
+	signal.Ignore(syscall.SIGHUP)
+	interrupt := make(chan os.Signal, 1)
+	signal.Notify(interrupt, syscall.SIGINT)
+	defer signal.Stop(interrupt)
+	if err := WithDeferredTermination(func() error {
+		return syscall.Kill(os.Getpid(), syscall.SIGHUP)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !signal.Ignored(syscall.SIGHUP) {
+		t.Fatal("lost ignored SIGHUP disposition")
+	}
+	if err := syscall.Kill(os.Getpid(), syscall.SIGINT); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-interrupt:
+	case <-time.After(time.Second):
+		t.Fatal("lost existing SIGINT subscription")
 	}
 }
 
