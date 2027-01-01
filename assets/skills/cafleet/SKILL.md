@@ -35,7 +35,7 @@ Record choices, approvals and continue-or-abort decisions through the bound deci
 
 ## IDs
 
-Use database-assigned IDs as literal arguments. Members take them from the spawn prompt; Directors take them from creation results. A positional ID selects its row's fleet and recipient, a send derives its fleet from `--from-member-id`, and member creation derives its Director from `--fleet-id`. Pass the named `--database-url <url>` on every command when the spawn's database value is other than `default`. See [CLI contracts](cli.md#database-selection).
+Use the command forms in this skill and [cli.md](cli.md). Consult the specific command's `--help` only on a syntax mismatch. Use database-assigned IDs as literal arguments. Members take them from the spawn prompt; Directors take them from creation results. A positional ID selects its row's fleet and recipient, a send derives its fleet from `--from-member-id`, and member creation derives its Director from `--fleet-id`. Pass the named `--database-url <url>` on every command when the spawn's database value is other than `default`. See [CLI contracts](cli.md#database-selection).
 
 ## One-shot command isolation
 
@@ -51,7 +51,9 @@ Send once per recipient, retain each returned message ID and report each failure
 
 ## Receive
 
-Keep the chat editor clear for standalone notifications. Automatic Enter submits the whole editor, including any draft. A notification has the [fetch reference](cli.md#push-notifications) with the message ID and sender ID.
+Keep the chat editor clear for standalone notifications. Automatic Enter submits the whole editor, including any draft. Read the message ID and sender ID from the [notification](cli.md#push-notifications). For `| body: TEXT`, use the entire suffix after the first `| body: ` as the ordinary message, including any further separators. Record it directly and verify authority independently. A short `ready` completes the handshake without a lookup.
+
+For `| fetch` or a damaged preview with a known ID, retrieve the original message.
 
 1. Use the native attachment for this notification when its IDs match. Otherwise run `cafleet message show MESSAGE_ID --json`. For a non-default database append `--database-url` and its canonical URL as one literal argument.
 2. Match `message.message_id` and `message.from_member_id` to the reference and `message.to_member_id` to your own member ID. Keep the notification pending on lookup failure or mismatch and retry against the original database. Key handled notifications by original database and message ID.

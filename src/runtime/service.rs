@@ -3781,7 +3781,7 @@ done
 
             pub(crate) fn message_line(&self, body: &str) -> String {
                 let message = self.message(body);
-                crate::runtime::preview::test_support::fetch_literal(&message)
+                crate::runtime::preview::test_support::ordinary_literal(&message)
             }
 
             pub(crate) fn message(&self, body: &str) -> crate::broker::MessageRecord {
@@ -5407,7 +5407,7 @@ mod tests {
                 let reader =
                     hold_traced_reader_at_literal(&mut runner, head.message_id, Some(trace.tape()));
                 advance_wall_on_next_commit(&mut runner.fixture.conn, runner.clock.clone());
-                let literal = fetch_literal(&head);
+                let literal = crate::runtime::preview::test_support::ordinary_literal(&head);
                 trace.replay(&mut runner, &reader, &head, case, &literal, false);
             }
         }

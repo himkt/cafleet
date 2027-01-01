@@ -36,7 +36,7 @@ def placement (row : Storage.Placement) : Value :=
   .obj [("backend", .str row.backend), ("mux_session", .str row.session),
     ("mux_window_id", nullable .str (row.pane.map Storage.Pane.windowId)),
     ("mux_window_name", nullable .str (row.pane.map Storage.Pane.windowName)),
-    ("window_ordinal", number row.ordinal),
+    ("window_ordinal", number row.ordinal), ("column_side", .str row.side),
     ("mux_pane_id", nullable .str (row.pane.map Storage.Pane.paneId)),
     ("coding_agent", .str row.agent), ("created_at", .str row.createdAt)]
 
@@ -52,18 +52,22 @@ private def paneLabel (row : Storage.Placement) := (row.pane.map Storage.Pane.pa
 private def pad (width : Nat) (value : String) :=
   value ++ String.ofList (List.replicate (width - value.length) ' ')
 
-def roster (rows : List Broker.MemberRecord) (json : Bool) : Formatting.Result :=
+def roster (rows : List Broker.MemberActivity) (json : Bool) : Formatting.Result :=
   if json then .json (.arr (rows.map fun row =>
-    .obj [("member_id", number row.member.id), ("name", .str row.member.name),
-      ("kind", .str (role row.kind)), ("placement", placement row.placement)]))
+    .obj [("member_id", number row.member.member.id), ("name", .str row.member.member.name),
+      ("kind", .str (role row.member.kind)), ("placement", placement row.member.placement),
+      ("last_sent", nullable .str row.lastSent), ("last_recv", nullable .str row.lastReceived),
+      ("idle", nullable number row.idleSeconds)]))
   else if rows.isEmpty then .text "0 members."
   else
     let title := s!"{rows.length} member" ++ (if rows.length == 1 then ":" else "s:")
-    let header := "  member_id  name           kind      backend   window         pane_id"
-    let lines := rows.map fun member =>
+    let header := "  member_id  name           kind      backend   window         pane_id  idle"
+    let lines := rows.map fun row =>
+      let member := row.member
       let pane := member.placement
       let columns := [pad 9 (toString member.member.id), pad 13 member.member.name, pad 8 (role member.kind),
-        pad 8 pane.agent, pad 13 (window pane), paneLabel pane]
+        pad 8 pane.agent, pad 13 (window pane), pad 7 (paneLabel pane),
+        Formatting.idle (row.idleSeconds.map Int.toNat)]
       "  " ++ String.intercalate "  " columns
     .text (String.intercalate "\n" (title :: header :: lines))
 
@@ -85,7 +89,7 @@ structure RuntimeView where
 
 private def runtimeFields (view : RuntimeView) : List (String × Value) :=
   [("run_id", number view.id), ("resolved_mode", .str view.mode), ("status", .str view.status),
-    ("owner_epoch", number view.epoch), ("last_health_at", nullable .str view.lastHealth),
+    ("owner_epoch", number view.epoch), ("last_health_at", nullable .str view.lastHealth), ("coverage", .str "tested"),
     ("current_interaction_id", nullable number view.interaction),
     ("unresolved_input_ids", .arr (view.unresolved.map number)), ("owner_kind", .str view.ownerKind),
     ("owner_pid", number view.ownerPid), ("owner_start_identity", .str view.ownerIdentity),
@@ -278,7 +282,7 @@ private def nowNs (host : CommonHost) : Execution Int := do
 
 private def list (host : CommonHost) (inv : Invocation) : Execution Nat := do
   let fleet ← inv.requiredInteger "<FLEET_ID>"
-  let rows ← brokerResult (Broker.listMembers (← currentRows) fleet)
+  let rows ← brokerResult (Broker.listMembers (← currentRows) fleet (← nowNs host))
   emit host (roster rows (inv.flag "--json"))
   return 0
 
@@ -506,7 +510,7 @@ private def showOutput (host : CommonHost) (member : Broker.MemberRecord) (run :
       details := details ++ s!"\nMessage delivery: state={value.state} message={value.message} source={source}. {recovery}"
   if json then
     emit host (.json (.obj [("member_id", number id), ("name", .str record.name),
-      ("registered_at", .str record.registeredAt), ("kind", .str (role member.kind)),
+      ("description", .str record.description), ("status", .str record.status), ("registered_at", .str record.registeredAt), ("kind", .str (role member.kind)),
       ("placement", placement pane), ("runtime", runtime), ("message_delivery", deliveryJson)]))
   else emit host (.text (s!"{id} {record.name} window={window pane}" ++ details))
 
@@ -552,7 +556,8 @@ private def creationTarget (fleet : Storage.Fleet) (director : Storage.Placement
     ⟨director.session, directorPane.windowId, directorPane.paneId⟩ directorPane.windowName latestOrdinal
     residents observed.readLayout observed.readContext database)
   let allocation := (choice.advanceFrom.map (fun ordinal => Broker.WindowAllocation.new ordinal)).getD .existing
-  return (⟨director.session, director.backend, agent.token, choice.ordinal⟩, allocation, server, choice)
+  return (⟨director.session, director.backend, agent.token, choice.ordinal,
+    if choice.side == .left then "left" else "right"⟩, allocation, server, choice)
 
 def survivingWindow (fleet removed : Int) (placement : Storage.Placement) (pane : Storage.Pane)
     (rows : Storage.Rows) : Except String Multiplexer.ManagedWindow := do
@@ -846,6 +851,7 @@ structure LaunchIntent where
       let nonce ← stepResult "read launch nonce" [] observed.nonce
       let creator ← stepResult "identify creator process" [] observed.creator
       let registration : Broker.MemberRegistration := {
+        description := (optionText inv "--description").getD ""
         name := ← inv.requiredText "--name"
         stamp := host.wallTime.stamp
         target
@@ -884,6 +890,7 @@ structure LaunchIntent where
   let pane := memberRecord.placement
   if inv.flag "--json" then
     emit host (.json (.obj [("member_id", number member.id), ("name", .str member.name),
+      ("description", .str member.description), ("status", .str member.status),
       ("registered_at", .str member.registeredAt), ("placement", placement pane),
       ("runtime", .obj (runtimeFields run))]))
   else emit host (.text (s!"{member.id} {member.name} backend={pane.agent} pane={paneLabel pane} window={window pane}\n" ++ runtimeLine run))

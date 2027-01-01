@@ -2208,7 +2208,7 @@ private def frame (text : String) (caret : Nat) : List UInt8 :=
   let border := String.ofList (List.replicate 80 '─')
   s!"\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[5;1H{border}\r\n\x1b[1m›\x1b[0m {text}\r\n{border}\r\n  GPT-6\x1b[6;{caret + 3}H".toUTF8.data.toList
 
-private def fetchLiteral : String := "[cafleet #1 from #3] resume your work if something was running | fetch"
+private def inlineLiteral : String := "[cafleet #1 from #3] resume your work if something was running | body: hi"
 
 private def emptyFrame : List UInt8 := frame "\x1b[2mAsk Codex\x1b[0m" 0
 
@@ -2224,7 +2224,7 @@ private def pending : Accounting := ⟨owner, reservation, reservation.reservedA
 private def target : MessageTarget := ⟨⟨owner.database, 2⟩, 1⟩
 
 private def literal : WriteRequest :=
-  ⟨.message target, .literal, 1, 0, ("\x1b[200~" ++ fetchLiteral ++ "\x1b[201~").toUTF8.data.toList⟩
+  ⟨.message target, .literal, 1, 0, ("\x1b[200~" ++ inlineLiteral ++ "\x1b[201~").toUTF8.data.toList⟩
 
 private def manual : WriteRequest := ⟨.human, .forward, 3, 0, [13]⟩
 
@@ -2236,7 +2236,7 @@ private def reply (occurrence : Nat) (request : Request) (response : Response) :
 def pendingAccounting (role : Role) : Example :=
   let start := (created role).val
   let proposedOutput := (Terminal.feed start.terminal ⟨emptyFrame.toArray⟩).1
-  let writtenOutput := frame fetchLiteral fetchLiteral.length
+  let writtenOutput := frame inlineLiteral inlineLiteral.length
   let submitFrame := (Terminal.feed proposedOutput ⟨writtenOutput.toArray⟩).1
   let submitSeq := (Terminal.snapshot submitFrame).screenSeq
   let accepted : WriteResult := .accepted literal.bytes.length

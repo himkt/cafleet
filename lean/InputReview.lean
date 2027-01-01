@@ -298,14 +298,14 @@ private def checkCliReconciliation : IO Unit := do
     updatedAt := updatedAt
     evidenceRef := some reference }
   let pane : Storage.Pane := ⟨"@2", "cafleet-1-0", "%2"⟩
-  let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, some pane⟩
-  let members : List Storage.MemberRow := [⟨1, 1, "director", stamp, "active"⟩,
-    ⟨2, 1, "member", stamp, "active"⟩]
+  let placement : Storage.Placement := ⟨2, "$1", "server", "tmux", "codex", stamp, 0, some pane, "left"⟩
+  let members : List Storage.MemberRow := [⟨1, 1, "director", stamp, "active", ""⟩,
+    ⟨2, 1, "member", stamp, "active", ""⟩]
   let storage : Storage.Rows := {
     fleets := [{ id := 1, name := "review", createdAt := stamp, director := some 1 }]
     members
     placements := [⟨2, "$1", "server", "tmux", "codex", 0,
-      some pane.windowId, some pane.windowName, some pane.paneId⟩] }
+      some pane.windowId, some pane.windowName, some pane.paneId, "left"⟩] }
   let lockIdentity : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
   let observed (time : Nat) (receipt : Events.InputRow) : Cli.Control.ReconciliationSnapshot :=
     ⟨time, owner.database, run, placement, receipt, 9, lockIdentity, lockIdentity, owner.lock⟩
@@ -473,7 +473,7 @@ private def queueSweep (state : State) (stamp : String) (active : Bool)
     (committed : Except Housekeeping.ReadFailure Unit := .ok ()) : Housekeeping.Evidence :=
   let placement : Storage.Placement :=
     ⟨state.scenario.recipient, "$1", "server", "tmux", "codex", stamp, 0,
-      some ⟨"@2", "cafleet-1-0", "%2"⟩⟩
+      some ⟨"@2", "cafleet-1-0", "%2"⟩, "left"⟩
   let target : Housekeeping.Target :=
     ⟨state.scenario.owner, true, "runner-fingerprint", some "0.177.3", some 1, true, some placement, .ok ()⟩
   let observed := if active then target else { target with memberFleet := none, placement := none }

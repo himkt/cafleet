@@ -122,7 +122,7 @@ private def checkMessageAssociation : IO Unit := do
         .text "queued", .text stamp.stamp, .text body]))] }
     let rows := { base.common.rows with
       fleets := [⟨1, "fleet", stamp.stamp, none, some 3, 0⟩]
-      members := [⟨2, 1, "worker", stamp.stamp, "active"⟩, ⟨3, 1, "director", stamp.stamp, "active"⟩]
+      members := [⟨2, 1, "worker", stamp.stamp, "active", ""⟩, ⟨3, 1, "director", stamp.stamp, "active", ""⟩]
       messages := [{ sampleMessage with text := body, previewReservedAt := none }] }
     invoke ["message", "show", "7", "--json"] { base with common := { base.common with runtime, rows } }
   let expected (eventId : String) :=
@@ -172,7 +172,7 @@ private def checkMessageStatementFailure : IO Unit := do
   let base := host currentDatabase
   let rows : Storage.Rows := { base.common.rows with
     fleets := [⟨1, "fleet", stamp.stamp, none, some 2, 0⟩]
-    members := [⟨2, 1, "sender", stamp.stamp, "active"⟩, ⟨3, 1, "recipient", stamp.stamp, "active"⟩]
+    members := [⟨2, 1, "sender", stamp.stamp, "active", ""⟩, ⟨3, 1, "recipient", stamp.stamp, "active", ""⟩]
     messageSequence := 7 }
   let args := ["message", "send", "--from-member-id", "2", "--to-member-id", "3", "new message"]
   let input := { base with common := { base.common with rows } }
@@ -211,14 +211,17 @@ private def checkMessageStatementFailure : IO Unit := do
     (String.fromUTF8? retry.stdout)
     (some s!"Message sent.\n[8 | from:2 | {stamp.stamp}]\n")
   let json := invoke (args ++ ["--json"]) ready
-  expectExact "JSON send includes only queued metadata"
+  expectExact "JSON send includes the queued body and metadata"
     (json.exitCode, String.fromUTF8? json.stdout)
     (0, some ("{\"message\":{\"message_id\":8,\"from_member_id\":2,\"to_member_id\":3,\"created_at\":\"" ++
-      stamp.stamp ++ "\",\"status_state\":\"queued\",\"status_timestamp\":\"" ++ stamp.stamp ++ "\"}}\n"))
+      stamp.stamp ++ "\",\"status_state\":\"queued\",\"status_timestamp\":\"" ++ stamp.stamp ++ "\",\"text\":\"new message\"}}\n"))
 
 #eval checkMessageStatementFailure
 
 private def checkDirectorRegistration : IO Unit := do
+  for argv in [["codex"], ["codex", "--model", "M", "--no-daemon"]] do
+    expectExact "the same verified Codex executable accepts local launch options"
+      (Backend.directorLaunchEligible .codex "local" "local" argv) true
   let launch : Broker.LaunchIdentity := ⟨"launch", dbPath, "native", "main", "/tmux",
     "tmux", "codex", "@1", "%5"⟩
   let session : Storage.DirectorSession := ⟨launch.generation, launch.database, launch.paneId,
@@ -246,8 +249,8 @@ private def checkDirectorRetirement : IO Unit := do
   let reserved := "2026-02-03T01:02:10+00:00"
   let attempted := "2026-02-03T01:02:15+00:00"
   let placement : Storage.PlacementRow :=
-    ⟨2, "main", "/tmux", "tmux", "codex", 0, some "@1", some "main", some "%5"⟩
-  let director : Storage.MemberRow := ⟨2, 1, "director", stamp.stamp, "active"⟩
+    ⟨2, "main", "/tmux", "tmux", "codex", 0, some "@1", some "main", some "%5", "left"⟩
+  let director : Storage.MemberRow := ⟨2, 1, "director", stamp.stamp, "active", ""⟩
   let livePlacement ← succeed "decode Director placement with its registered timestamp"
     ((Storage.decodePlacement director placement).mapError (fun cause => s!"{repr cause}"))
   let session : Storage.DirectorSession := ⟨"launch", dbPath, "%5", some "native", some 1, none⟩
@@ -257,7 +260,7 @@ private def checkDirectorRetirement : IO Unit := do
     id := 8, text := "successor", previewReservedAt := none }
   let rows : Storage.Rows := {
     fleets := [⟨1, "fleet", stamp.stamp, none, some 2, 0⟩]
-    members := [director, ⟨3, 1, "worker", stamp.stamp, "active"⟩]
+    members := [director, ⟨3, 1, "worker", stamp.stamp, "active", ""⟩]
     placements := [placement], sessions := [session], messages := [head, successor] }
   let base := host currentDatabase
   let input := { base with common := { base.common with
@@ -377,7 +380,7 @@ private def checkDirectorRetirement : IO Unit := do
       ].contains entry.1), cliCommits missing, missing.storage.placements, missing.storage.messages)
     ([("preflight fleet multiplexer", ["1", "tmux", "/tmux"])], [], workerRows.placements, rows.messages)
   let additionalRows := { workerRows with
-    members := workerRows.members ++ [⟨4, 1, "late", stamp.stamp, "active"⟩]
+    members := workerRows.members ++ [⟨4, 1, "late", stamp.stamp, "active", ""⟩]
     placements := workerRows.placements ++ [{ worker with member := 4, paneId := some "%7" }] }
   let beforeClose := invoke args { workerInput with fleet := { delete := some {
     deleteWithWorker with cleanup := [(3, { cleanup with

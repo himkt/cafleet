@@ -15,12 +15,12 @@ private def current : Storage.FileObservation :=
   .existing ⟨.readable, .ok 1128351299, .ok [⟨.table, "cafleet_database"⟩],
     .ok (some (.text version))⟩
 
-private def director : Storage.MemberRow := ⟨1, 1, "director", time.stamp, "active"⟩
-private def worker : Storage.MemberRow := ⟨2, 1, "worker", time.stamp, "active"⟩
+private def director : Storage.MemberRow := ⟨1, 1, "director", time.stamp, "active", ""⟩
+private def worker : Storage.MemberRow := ⟨2, 1, "worker", time.stamp, "active", ""⟩
 
 private def directorPlacement : Storage.PlacementRow :=
   ⟨1, "session", "/tmp/tmux.sock", "tmux", "codex", 0,
-    some "@1", some "window", some "%1"⟩
+    some "@1", some "window", some "%1", "left"⟩
 
 private def workerPlacement : Storage.PlacementRow :=
   { directorPlacement with member := 2, paneId := some "%2" }
@@ -114,18 +114,18 @@ private def checkRoster : IO Unit := do
       { workerPlacement with windowId := none, windowName := none, paneId := none }] }
   let text := run ["list", "1"] (host rows {})
   complete "roster text" text 0
-  expectExact "roster text aligns six columns for active and pending placements" (stdout text)
-    ("2 members:\n  member_id  name           kind      backend   window         pane_id\n" ++
-      "  1          director       director  codex     window         %1\n" ++
-      "  2          worker         member    codex     (pending)      (pending)\n")
+  expectExact "roster text aligns activity columns for active and pending placements" (stdout text)
+    ("2 members:\n  member_id  name           kind      backend   window         pane_id  idle\n" ++
+      "  1          director       director  codex     window         %1       -\n" ++
+      "  2          worker         member    codex     (pending)      (pending)  -\n")
   let json := run ["list", "1", "--json"] (host rows {})
   complete "roster JSON" json 0
   let payload ← succeed "roster JSON" (Lean.Json.parse (stdout json))
   let members ← succeed "roster rows" payload.getArr?
   let identities ← members.toList.mapM fun row => do
     let fields ← succeed "roster member fields" row.getObj?
-    expectExact "roster exposes only identity and placement"
-      (fields.toList.map Prod.fst) ["kind", "member_id", "name", "placement"]
+    expectExact "roster exposes identity, placement and activity"
+      (fields.toList.map Prod.fst) ["idle", "kind", "last_recv", "last_sent", "member_id", "name", "placement"]
     return (← succeed "roster member ID" (row.getObjVal? "member_id" >>= Lean.Json.getNat?),
       ← succeed "roster kind" (row.getObjVal? "kind" >>= Lean.Json.getStr?))
   expectExact "roster preserves member kind and ID order" identities [(1, "director"), (2, "member")]
@@ -609,7 +609,7 @@ private def checkLivePlacement : IO Unit := do
 
 private def checkTmuxCreatedContext : IO Unit := do
   let server : Multiplexer.Server := ⟨.tmux, "/tmp/tmux.sock"⟩
-  let slot : Multiplexer.SlotPlacement := ⟨1, "overflow", .newWindow "session" "overflow", some 0, none⟩
+  let slot : Multiplexer.SlotPlacement := ⟨1, "overflow", .newWindow "session" "overflow", some 0, none, .left⟩
   let launch := ["new-window", "-d", "-t", "session:", "-n", "overflow", "-c", "/",
     "-P", "-F", "#{window_id}|#{pane_id}", "/bin/cafleet"]
   let context := contextArgs "%2"

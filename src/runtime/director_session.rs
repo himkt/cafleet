@@ -289,7 +289,16 @@ fn require_complete(ancestry: &caller::Ancestry) -> Result<()> {
     match &ancestry.end {
         caller::WalkEnd::Complete => Ok(()),
         caller::WalkEnd::Unreadable { cause } => {
-            Err(error(format!("cannot identify Director launch: {cause}")))
+            let guidance = if cause.contains("Operation not permitted")
+                || cause.contains("Permission denied")
+            {
+                ". If sandboxed, retry the standalone command with host approval in the same Director session."
+            } else {
+                ""
+            };
+            Err(error(format!(
+                "cannot identify Director launch: {cause}{guidance}"
+            )))
         }
         caller::WalkEnd::Stopped { pid } => Err(error(format!(
             "cannot identify Director launch: ancestry stopped at pid {pid}"

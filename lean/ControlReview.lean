@@ -38,11 +38,11 @@ private def baseHost : CommonHost := {
   stdoutWrites := [.written]
   rows := {
     fleets := [{ id := 1, name := "review", createdAt := wallTime.stamp, director := some 1 }]
-    members := [⟨1, 1, "director", wallTime.stamp, "active"⟩,
-      ⟨2, 1, "worker", wallTime.stamp, "active"⟩]
+    members := [⟨1, 1, "director", wallTime.stamp, "active", ""⟩,
+      ⟨2, 1, "worker", wallTime.stamp, "active", ""⟩]
     placements := [⟨1, "review", "/a", "tmux", "codex", 0,
-      some "@0", some "director", some "%0"⟩, ⟨2, "review", "/a", "tmux", "codex", 1,
-      some "@1", some "review", some "%1"⟩]
+      some "@0", some "director", some "%0", "left"⟩, ⟨2, "review", "/a", "tmux", "codex", 1,
+      some "@1", some "review", some "%1", "left"⟩]
     runs := [⟨2, generation, "runner", [.text "registered", .text "/cafleet.db", .text "started"]⟩] }
   runtime := [⟨activeRun, [], [], [], []⟩] }
 
@@ -187,7 +187,7 @@ private def checkReconciliation : IO Unit := do
       (result.runtime.flatMap (·.inputs), result.effects.any fun | .commit _ => true | _ => false) ([input], false)
 
   let placement : Storage.Placement :=
-    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩⟩
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩, "left"⟩
   let lock : Multiplexer.Lock.FileIdentity := ⟨7, 8, true, false⟩
   let observed (time : Nat) (input : Events.InputRow) : Control.ReconciliationSnapshot :=
     ⟨time, owner.database, activeRun, placement, input, 9, lock, lock, owner.lock⟩
@@ -262,7 +262,7 @@ private def checkTerminalAcceptedDispatch : IO Unit := do
   let text ← utf8 result.stdout
   expectExact "a terminal run still presents the historical accepted delivery"
     (result.exitCode, result.missingEvidence, text)
-    (0, none, "{\"member_id\":2,\"pane_id\":\"%1\",\"input_id\":42,\"delivery\":{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}\n")
+    (0, none, "{\"member_id\":2,\"pane_id\":\"%1\",\"text\":\"echo fixture\",\"input_id\":42,\"delivery\":{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}\n")
   expectExact "historical success sends no runner request or receipt commit"
     (submittedToRunner result, committedReceipt result, result.runtime.flatMap (·.inputs))
     (false, false, [accepted])
@@ -381,7 +381,7 @@ private def checkCaptureServer : IO Unit := do
   expectExact "capture JSON keeps the ordered fields and clean bytes"
     (json.exitCode, String.fromUTF8? json.stdout)
     (0, some ("{\"member_id\":2,\"pane_id\":\"%1\",\"lines\":1,\"content\":\"last\",\"captured_at\":\"" ++
-      wallTime.stamp ++ "\"}\n"))
+      wallTime.stamp ++ "\",\"content_sha256\":\"3547cb112ac4489af2310c0626cdba6f3097a2ad5a3b42ddd3b59c76c7a079a3\"}\n"))
   let unavailable ← capture (.error "recorded server unavailable") "0"
   let diagnostic ← utf8 unavailable.stderr
   expectExact "server resolution failure precedes invalid line count"
@@ -402,7 +402,7 @@ private def checkExecDelivery : IO Unit := do
     ⟨.accepted, .submitted, none, some 42, some ⟨.submitted, some .profile, none⟩⟩
   let queuedReply : Control.Submission :=
     ⟨.queued, .zeroBytes, some "composer_busy", some 42, some ⟨.queued, none, some "composer_busy"⟩⟩
-  let receiptHeader := "{\"member_id\":2,\"pane_id\":\"%1\",\"coding_agent\":\"codex\",\"input_id\":42,\"delivery\":"
+  let receiptHeader := "{\"member_id\":2,\"pane_id\":\"%1\",\"coding_agent\":\"codex\",\"command\":\"echo fixture\",\"dispatched\":"
   for (receipt, reply, delivery) in [
       (accepted, submittedReply, "{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}"),
       (queued, queuedReply, "{\"status\":\"queued\",\"method\":null,\"reason\":\"composer_busy\"}")] do
@@ -413,7 +413,7 @@ private def checkExecDelivery : IO Unit := do
     let result := callDispatch baseHost literal evidence "exec"
     expectExact s!"exec {delivery} projects the durable receipt in order"
       (result.exitCode, result.missingEvidence, String.fromUTF8? result.stdout)
-      (0, none, some (receiptHeader ++ delivery ++ "}\n"))
+      (0, none, some (receiptHeader ++ toString (reply.status == .accepted) ++ ",\"input_id\":42,\"delivery\":" ++ delivery ++ "}\n"))
 
 private def checkHiddenRunnerHandshake : IO Unit := do
   let creator : Lifecycle.Ownership :=
@@ -559,7 +559,7 @@ private def permissionWrites (transition : Transition) : List (List String) :=
 private def permissionSnapshot (fixture : PermissionFixture) : Control.PermissionSnapshot :=
   let identity : Multiplexer.Lock.FileIdentity := ⟨1, 17, true, false⟩
   let placement : Storage.Placement :=
-    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩⟩
+    ⟨2, "review", "/a", "tmux", "codex", wallTime.stamp, 1, some ⟨"@1", "review", "%1"⟩, "left"⟩
   { atMs := 100
     event := fixture.event
     placement

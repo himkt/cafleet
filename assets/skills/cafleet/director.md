@@ -12,12 +12,26 @@ Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verifie
 
 ### Spawn Protocol
 
+Use the commands below directly. Substitute literal IDs and the selected backend and model. Read the relevant section of [cli.md](cli.md) for extra options. Run a single command's `--help` only when the installed CLI rejects the documented syntax.
+
+```sh
+cafleet doctor --json
+cafleet fleet create --name NAME --coding-agent AGENT --json
+cafleet member create --fleet-id FLEET_ID --name NAME --coding-agent AGENT --model MODEL --file PROMPT_PATH --json
+cafleet member list FLEET_ID --json
+cafleet message send --from-member-id DIRECTOR_ID --to-member-id MEMBER_ID "Assignment"
+```
+
+Use the first two commands once per new fleet. Create each planned member with the selected launch options. List members when you need to check placement and send the assignment after the ready handshake. For cleanup follow [Shutdown](#shutdown).
+
 1. Resolve BASE, each member's eligibility and model, and the host prerequisites before rendering its prompt. Run `cafleet doctor --json`; resolve actual issues and check the reported cause of an unverified `multiplexer.caller_pane`.
 2. Run `cafleet fleet create --name <name> --coding-agent <backend> --json`; keep the literal returned fleet and Director IDs and follow [Director launch recovery](#director-launch-recovery) on refusal. Pass the selected non-default database to this and every subsequent command.
 3. [Render and validate](#canonical-spawn-prompt-skeleton) each role target in the selected backend's installation. [Create the member](#member-create), then record its ready and dispatch each assignment once its prerequisites exist, independent of other members. If a member sends `role-unavailable`, verify the path and heading, send the corrected reference or replace the member, then dispatch.
 4. Handle each [wake](#director-wake) until [Shutdown](#shutdown).
 
 ### Director launch recovery
+
+For `Operation not permitted` or `Permission denied` while inspecting processes, the database or the multiplexer, request host approval for the same standalone command in this Director session. Verify the result with `cafleet fleet list --json` before repeating a possibly committed registration.
 
 Verify the executable, database, backend and placement against the launch. When CAFleet cannot verify the pane, ask the operator through {decision_surface} to start `cafleet launch` from the intended tmux or herdr pane. Register from inside the verified session. Check `cafleet fleet list` before retrying after a naming error.
 
@@ -123,7 +137,7 @@ Resolve each member's backend in this order:
 
 Pass exact `--model` tokens and supported `--effort` values. Use the selected backend's `{reviewer_model}` / `{reviewer_effort}` for reviewers and `{other_model}` / `{other_effort}` otherwise. A `—` default omits that flag. Apply [OpenCode token selection](#opencode-token-selection) for every OpenCode spawn, including inherited defaults.
 
-Honor explicit backend, model and effort pins. For `cost efficiency mode` in the originating request, load [cafleet-model-policy](../cafleet-model-policy/SKILL.md#initial-selection) after resolving the backend. For a capability failure, relay an operator choice unless the operator separately requested [ranked replacement](../cafleet-model-policy/SKILL.md#ranked-replacement).
+Honor explicit backend, model and effort pins. Apply [cost ranking](#cost-ranking) only when the originating request includes the exact phrase `cost efficiency mode`. For a capability failure, relay an operator choice unless the operator separately requested [ranked replacement](#ranked-replacement). Each option applies independently.
 
 ## Model-name-to-backend inference
 
@@ -192,6 +206,24 @@ Pass an explicit provider-prefixed token verbatim without a listing. Otherwise r
 Relay an operator choice via {decision_surface} before spawning for a mismatched pair, ambiguous or unmatched normalization, failed or empty provider listing, missing required token or no suitable candidate. A missing native binary (`Error: binary <name> not found on PATH`, exit 1) also requires a report and relay with the selected backend pinned.
 
 Keep running members when their model leaves the catalog. Resolve the next spawn against the current catalog.
+
+## Cost ranking
+
+After resolving the backend, rank only ordinary members without a model pin. A specific model, version or alias pins both model and backend. A family or backend alone pins only the backend. Keep reviewers on their role defaults.
+
+Use the selected backend's [catalog](coding-agents.md) reviewed within 30 days. Restrict candidates to models capable of the work at its expected context length. Follow [model routing failures](#model-routing-failures) for stale data, ties, missing workload evidence or no suitable candidate.
+
+- For native models, choose the lowest applicable input and output rates. When rates cross, compare totals using the expected token counts in each direction.
+- For OpenCode, use the [provider listing](#opencode-token-selection) for this spawn. Choose the cheapest reliable eligible Go entry at catalog rates. If none qualifies, choose the cheapest reliable eligible Console entry, including free rows. Pass the chosen token verbatim.
+
+## Ranked replacement
+
+Require an explicit operator request for ranked replacement and evidence of insufficient capability. Accept a self-report of inability, repeated failures after correction, a Reviewer `[INCORRECT]` naming the gap, or a materially incorrect or incomplete result confirmed by the Director. Keep the member through delays, pending user input and transient infrastructure failures.
+
+1. Pause the task and collect progress, paths, checks, blockers and next steps. Use `member capture` if the member cannot respond.
+2. Keep the backend fixed. Apply the [catalog, context and rate checks](#cost-ranking) to models ranked above the failed model that meet the demonstrated need. For OpenCode require a higher rank in every table listing the failed ID.
+3. Allow at most two replacements per task. Exclude every model already tried on the task, comparing bare OpenCode IDs across providers. Before deletion, ask the operator to override, rescope or stop for a pinned model or effort, a stale catalog, an unlisted model, an empty candidate set, ambiguous evidence or an exhausted limit.
+4. Record the trigger, evidence pointers, models and attempt number without secrets or prompt contents. [Delete the original member](#member-delete) before [spawning](#spawn-protocol) its successor. Preserve the assignment, handoff, paths, task pointer and review point.
 
 ## Member Delete
 

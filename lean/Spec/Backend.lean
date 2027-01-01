@@ -252,7 +252,7 @@ def GoalEvidence.eligible (e : GoalEvidence) : Bool :=
 def directorLaunchEligible (agent : Agent) (resolvedIdentity childIdentity : String)
     (nativeArgv : List String) : Bool :=
   resolvedIdentity == childIdentity && !resolvedIdentity.isEmpty &&
-    (nativeArgv.drop 1).take ((directorArgv agent).length - 1) == (directorArgv agent).drop 1 &&
+    (agent != .opencode || (nativeArgv.drop 1).take 2 == (directorArgv agent).drop 1) &&
     !nativeArgv.isEmpty
 
 def directorPTYEligible (agent : Agent) (resolvedIdentity childIdentity : String)

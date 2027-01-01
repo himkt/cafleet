@@ -285,7 +285,7 @@ fn verify_event(
         event.event_id,
         event.interaction_id,
         delivery.as_ref(),
-    );
+    )?;
     require(
         canonical_payload == event.payload_json,
         "payload_json",
@@ -956,13 +956,84 @@ fn stalled_delivery(
     })
 }
 
+fn director_action(
+    run: &RunRecord,
+    transition: &ObservedTransition,
+    event_id: i64,
+    interaction_id: Option<i64>,
+    delivery: Option<&DeliveryFields>,
+) -> Result<Value, CafleetError> {
+    let (kind, instruction, mut argv) = match transition.kind {
+        RuntimeEventKind::InteractionOpened => {
+            let action = match transition.classification {
+                Some(InteractionClass::PermissionRequest) => "review_permission_request",
+                Some(InteractionClass::Question) => "review_question",
+                _ => return Ok(Value::Null),
+            };
+            let interaction = interaction_id
+                .ok_or_else(|| invalid("interaction_id", "an opening requires an interaction"))?;
+            (
+                action,
+                "Verify the event and inspect the current request under the Director's approval policy.",
+                vec![
+                    "cafleet".to_string(),
+                    "permission".into(),
+                    "inspect".into(),
+                    interaction.to_string(),
+                    "--event-id".into(),
+                    event_id.to_string(),
+                    "--from-member-id".into(),
+                    run.director_member_id.to_string(),
+                ],
+            )
+        }
+        RuntimeEventKind::InputDeliveryStalled => {
+            let fields = delivery
+                .ok_or_else(|| invalid("payload_json", "a stall requires delivery fields"))?;
+            if let Some(blocker) = fields.blocked_by_input_id {
+                (
+                    "reconcile_uncertain_input",
+                    "Inspect the uncertain input and the member's pane before reconciliation.",
+                    vec![
+                        "cafleet".to_string(),
+                        "input".into(),
+                        "show".into(),
+                        blocker.to_string(),
+                    ],
+                )
+            } else {
+                (
+                    "review_stalled_delivery",
+                    "Verify the editor before resuming delivery.",
+                    vec![
+                        "cafleet".to_string(),
+                        "member".into(),
+                        "capture".into(),
+                        run.member_id.to_string(),
+                    ],
+                )
+            }
+        }
+        _ => return Ok(Value::Null),
+    };
+    let path = run.database_identity_json["canonical_path"]
+        .as_str()
+        .ok_or_else(|| invalid("database_identity_json", "canonical path required"))?;
+    argv.extend([
+        "--json".into(),
+        "--database-url".into(),
+        format!("sqlite:///{path}"),
+    ]);
+    Ok(json!({"kind":kind,"instruction":instruction,"inspect_argv":argv}))
+}
+
 fn payload(
     run: &RunRecord,
     transition: &ObservedTransition,
     event_id: i64,
     interaction_id: Option<i64>,
     delivery: Option<&DeliveryFields>,
-) -> Value {
+) -> Result<Value, CafleetError> {
     let mut payload = json!({
         "event_id":event_id,"run_id":run.run_id,"event_seq":transition.event_seq,
         "member_id":run.member_id,"fleet_id":run.fleet_id,"director_member_id":run.director_member_id,
@@ -1001,7 +1072,9 @@ fn payload(
             }
         }
     }
-    payload
+    payload["director_action"] =
+        director_action(run, transition, event_id, interaction_id, delivery)?;
+    Ok(payload)
 }
 
 pub(crate) fn persist_transition(
@@ -1187,7 +1260,7 @@ pub(crate) fn persist_transition_in_transaction(
         event_id,
         interaction_id,
         delivery_fields.as_ref(),
-    )
+    )?
     .to_string();
     require(
         payload.len() <= PAYLOAD_LIMIT,
@@ -1265,6 +1338,15 @@ mod tests {
             request.classification = Some(class);
             let event = insert(&mut fixture, &request);
             let interaction = event.interaction_id.unwrap();
+            let action = if class == InteractionClass::UnknownInteraction {
+                Value::Null
+            } else {
+                let path = fixture.run.database_identity_json["canonical_path"]
+                    .as_str()
+                    .unwrap();
+                json!({"kind":format!("review_{name}"),"instruction":"Verify the event and inspect the current request under the Director's approval policy.",
+                    "inspect_argv":["cafleet","permission","inspect",interaction.to_string(),"--event-id",event.event_id.to_string(),"--from-member-id",fixture.director.to_string(),"--json","--database-url",format!("sqlite:///{path}")]})
+            };
             let expected = json!({
                 "event_id":event.event_id, "run_id":owner.run_id, "event_seq":seq,
                 "member_id":fixture.member, "fleet_id":fixture.fleet, "director_member_id":fixture.director,
@@ -1273,7 +1355,7 @@ mod tests {
                 "evidence":{
                     "backend":"codex","native_version":"0.163.0","rule_id":"native-tool-permission",
                     "screen_seq":120,"evidence_digest":"caf206a6862b6350e3f5043024efc403d5b35246bfd688feacc4a59eadbead29"
-                }
+                }, "director_action":action
             });
             let msg =
                 crate::broker::get_message(&fixture.reopen(), event.message_id.unwrap()).unwrap();
@@ -1593,6 +1675,10 @@ mod tests {
             let payload = event.payload_json;
             assert_eq!(payload.get("input_id"), Some(&Value::Null), "{id}");
             assert_eq!(payload["blocked_by_input_id"], id, "{id}");
+            assert_eq!(
+                payload["director_action"]["inspect_argv"][3],
+                id.to_string()
+            );
             assert_eq!(payload["waiting_since"], NOW, "{id}");
         }
         assert_eq!(rows(&fixture.conn, "messages").len(), 2);
@@ -1737,7 +1823,8 @@ mod tests {
                 .map(String::as_str)
                 .collect();
             assert!(
-                keys.ends_with(&["cause", "input_id", "delivery", "stage"]),
+                keys.ends_with(&["cause", "input_id", "delivery", "stage", "director_action"])
+                    && payload["director_action"].is_null(),
                 "{timing}"
             );
             result.event_seq = 2;

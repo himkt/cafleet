@@ -3,28 +3,35 @@ use serde_json::Value;
 use serde_json::json;
 
 pub(crate) fn member_press(value: &crate::runtime::KeyAcknowledgment) -> Value {
-    json!({"member_id":value.member_id,"pane_id":value.pane_id})
+    json!({"member_id":value.member_id,"pane_id":value.pane_id,"keys":value.keys,"status":"acknowledged"})
 }
 
 pub(crate) fn placement(row: &Placement) -> Value {
     json!({"backend":row.backend,"mux_session":row.mux_session,
         "mux_window_id":row.mux_window_id,"mux_window_name":row.mux_window_name,
-        "window_ordinal":row.window_ordinal,
+        "window_ordinal":row.window_ordinal,"column_side":row.column_side.as_str(),
         "mux_pane_id":row.mux_pane_id,
         "coding_agent":row.coding_agent,"created_at":row.created_at})
 }
 
 pub(crate) fn member(row: &MemberRecord) -> Value {
-    json!({"member_id":row.member_id,"name":row.name,"registered_at":row.registered_at,
+    json!({"member_id":row.member_id,"name":row.name,"description":row.description,"status":MemberStatus::Active.as_str(),"registered_at":row.registered_at,
         "kind":row.kind.as_str(),
         "placement":placement(&row.placement),
         "runtime":row.runtime.as_ref().map(runtime_snapshot)})
 }
 
 pub(crate) fn runtime_snapshot(row: &crate::broker::runtime::RuntimeSnapshot) -> Value {
+    use crate::coding_agent::{CodingAgent, coding_agent};
     let run = &row.run;
+    let coverage = match coding_agent(&run.backend) {
+        Some(CodingAgent::Claude | CodingAgent::Codex | CodingAgent::Opencode) => {
+            runtime::Coverage::Tested
+        }
+        None => runtime::Coverage::Unknown,
+    };
     json!({"run_id":run.run_id,"resolved_mode":run.resolved_mode,"status":run.status.as_str(),
-        "owner_epoch":run.owner_epoch,"last_health_at":run.last_health_at,
+        "owner_epoch":run.owner_epoch,"last_health_at":run.last_health_at,"coverage":coverage,
         "current_interaction_id":row.current_interaction_id,
         "unresolved_input_ids":row.unresolved_input_ids,"owner_kind":run.owner_kind.as_str(),"owner_pid":run.owner_pid,
         "owner_start_identity":run.owner_start_identity,"runner_pid":run.runner_pid,"runner_start_identity":run.runner_start_identity,
@@ -53,15 +60,16 @@ pub(crate) fn input_operation(row: &crate::broker::runtime::InputOperation) -> V
         "stop_cause":row.stop_cause.map(|cause| cause.as_str())}})
 }
 
-pub(crate) fn member_list_entry(row: &MemberRecord) -> Value {
+pub(crate) fn member_list_entry(activity: &MemberActivity) -> Value {
+    let row = &activity.member;
     json!({"member_id":row.member_id,"name":row.name,
-        "kind":row.kind.as_str(),"placement":placement(&row.placement)})
+        "kind":row.kind.as_str(),"placement":placement(&row.placement),"last_sent":activity.last_sent,"last_recv":activity.last_recv,"idle":activity.idle})
 }
 
 fn message_metadata(row: &MessageRecord) -> Value {
     json!({"message_id":row.message_id,"from_member_id":row.from_member_id,
         "to_member_id":row.to_member_id,"created_at":row.created_at,"status_state":row.status.as_str(),
-        "status_timestamp":row.status_timestamp})
+        "status_timestamp":row.status_timestamp,"text":row.text})
 }
 
 pub(crate) fn message_receipt(row: &MessageRecord) -> Value {
@@ -70,7 +78,6 @@ pub(crate) fn message_receipt(row: &MessageRecord) -> Value {
 
 pub(crate) fn message_show(row: &MessageRecord, event_id: Option<i64>) -> Value {
     let mut message = message_metadata(row);
-    message["text"] = json!(row.text);
     message["event_id"] = json!(event_id);
     json!({"message":message})
 }
@@ -79,6 +86,10 @@ pub(crate) fn member_input(row: &super::MemberInputReceipt<'_>) -> Value {
     let mut result = json!({"member_id":row.member_id,"pane_id":row.pane_id});
     if let super::MemberInputTarget::Exec { coding_agent } = row.target {
         result["coding_agent"] = json!(coding_agent);
+        result["command"] = json!(row.literal);
+        result["dispatched"] = json!(row.delivery.status == runtime::DeliveryStatus::Submitted);
+    } else {
+        result["text"] = json!(row.literal);
     }
     result["input_id"] = json!(row.input_id);
     result["delivery"] = json!(row.delivery);
@@ -93,7 +104,12 @@ pub(crate) fn member_capture(
     captured_at: &str,
 ) -> Value {
     json!({"member_id":member_id,"pane_id":pane_id,"lines":lines,
-        "content":content,"captured_at":captured_at})
+        "content":content,"captured_at":captured_at,"content_sha256":crate::digest::sha256_hex(content.as_bytes())})
+}
+
+pub(crate) fn fleet(row: &FleetRecord) -> Value {
+    json!({"fleet_id":row.fleet_id, "name":row.name, "created_at":row.created_at,
+        "deleted_at":row.deleted_at, "director_member_id":row.director_member_id})
 }
 
 pub(crate) fn fleet_summary(row: &FleetSummary) -> Value {
@@ -159,12 +175,12 @@ mod tests {
         let output = member(&record);
         ordered(
             &output,
-            "member_id name registered_at kind placement runtime",
+            "member_id name description status registered_at kind placement runtime",
         );
         let run = &output["runtime"];
         ordered(
             run,
-            "run_id resolved_mode status owner_epoch last_health_at current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
+            "run_id resolved_mode status owner_epoch last_health_at coverage current_interaction_id unresolved_input_ids owner_kind owner_pid owner_start_identity runner_pid runner_start_identity child_pid child_start_identity",
         );
         assert_eq!(run["run_id"], owner.run_id);
         assert_eq!(run["status"], "running");

@@ -99,9 +99,16 @@ def message (row : Message) (eventId : Option Nat) (json : Bool) : Result :=
     .text (messageHeader row.messageId row.fromMemberId row.statusTimestamp ++ "\n" ++
       truncateScalars 200 row.text)
 
-def sentMessage (id sender recipient : Int) (stamp : String) (json : Bool) : Result :=
-  if json then .json (.obj [("message", .obj (messageFields id sender recipient stamp "queued" stamp))])
+def sentMessage (id sender recipient : Int) (stamp text : String) (json : Bool) : Result :=
+  if json then .json (.obj [("message", .obj (messageFields id sender recipient stamp "queued" stamp ++ [("text", .str text)]))])
   else .text ("Message sent.\n" ++ messageHeader id sender stamp)
+
+@[spec_entry] def idle : Option Nat → String
+  | none => "-"
+  | some seconds =>
+    if seconds < 60 then s!"{seconds}s"
+    else if seconds < 3600 then s!"{seconds / 60}m"
+    else s!"{seconds / 3600}h"
 
 def doctorDetail (detail : String) : String := Id.run do
   let mut out := ""

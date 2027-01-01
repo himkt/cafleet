@@ -689,9 +689,9 @@ run_cmd Elab.Command.liftTermElabM do
         (selected preReserve : Option Runner.HeadAssociation) (fits : String → Bool)
         (plan : Runner.NotificationPlan),
       Runner.planNotification database row selected preReserve fits = some plan ↔
-        (∃ association, Runner.verifiedAssociation database row selected = some association ∧
-          Runner.verifiedAssociation database row preReserve = some association) ∧
-        plan.literal = Runner.notificationEnvelope row.id row.sender ++ " | fetch" ∧
+        ∃ association, Runner.verifiedAssociation database row selected = some association ∧
+          Runner.verifiedAssociation database row preReserve = some association ∧
+        plan.literal = Runner.notificationLiteral row association fits ∧
         plan.literal.length ≤ 512 ∧ fits plan.literal = true))
 
 run_cmd Elab.Command.liftTermElabM do

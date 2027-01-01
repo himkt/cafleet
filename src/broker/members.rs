@@ -4,7 +4,8 @@ use crate::broker::MemberStatus;
 use crate::broker::Placement;
 use crate::broker::RegisteredMember;
 use crate::error::CafleetError;
-use crate::time::now_stamp;
+use crate::multiplexer::layout::ColumnSide;
+use crate::time::{now_stamp, parse_rfc3339};
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -23,6 +24,7 @@ pub(crate) struct PlacementPane {
 /// `pane: None` registers a pending placement whose window and pane are published later.
 #[derive(Debug, Clone)]
 pub(crate) struct NewPlacement {
+    pub(crate) column_side: ColumnSide,
     pub(crate) backend: String,
     pub(crate) mux_session: String,
     pub(crate) window_ordinal: i64,
@@ -41,6 +43,7 @@ impl NewPlacement {
     ) -> Self {
         Self {
             backend,
+            column_side: ColumnSide::Left,
             mux_session,
             window_ordinal: 0,
             coding_agent,
@@ -143,12 +146,13 @@ pub(crate) fn register_member_rows(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
+    description: &str,
     placement: &NewPlacement,
 ) -> Result<(RegisteredMember, i64), CafleetError> {
     let director_member_id =
         crate::broker::fleets::require_live_fleet(conn, fleet_id)?.director_member_id;
     let now = now_stamp();
-    let member_id = insert_member_row(conn, fleet_id, name, &now)?;
+    let member_id = insert_member_row(conn, fleet_id, name, description, &now)?;
     insert_placement_row(conn, member_id, placement)?;
     let member = RegisteredMember {
         member_id,
@@ -162,12 +166,13 @@ pub(super) fn insert_member_row(
     conn: &Connection,
     fleet_id: i64,
     name: &str,
+    description: &str,
     now: &str,
 ) -> Result<i64, CafleetError> {
     conn.query_row(
-        "INSERT INTO members (fleet_id, name, status, registered_at)
-         VALUES (?1, ?2, 'active', ?3) RETURNING member_id",
-        params![fleet_id, name, now],
+        "INSERT INTO members (fleet_id, name, status, registered_at, description)
+         VALUES (?1, ?2, 'active', ?3, ?4) RETURNING member_id",
+        params![fleet_id, name, now, description],
         |row| row.get(0),
     )
     .map_err(CafleetError::from)
@@ -182,8 +187,8 @@ pub(super) fn insert_placement_row(
     conn.execute(
         "INSERT INTO member_placements
          (member_id, mux_session, mux_window_id, mux_window_name, window_ordinal,
-          mux_pane_id, backend, mux_server, coding_agent)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+          mux_pane_id, backend, mux_server, coding_agent, column_side)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             member_id,
             placement.mux_session,
@@ -193,17 +198,18 @@ pub(super) fn insert_placement_row(
             pane.map(|pane| &pane.mux_pane_id),
             placement.backend,
             placement.mux_server,
-            placement.coding_agent
+            placement.coding_agent,
+            placement.column_side.as_str()
         ],
     )?;
     Ok(())
 }
 
-const MEMBER_FIELDS: usize = 4;
+const MEMBER_FIELDS: usize = 5;
 
 fn member_columns() -> String {
     format!(
-        "m.member_id, m.fleet_id, m.name, f.director_member_id=m.member_id, {}",
+        "m.member_id, m.fleet_id, m.name, f.director_member_id=m.member_id, m.description, {}",
         crate::broker::PLACEMENT_COLUMNS
     )
 }
@@ -218,6 +224,7 @@ fn member_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemberRecord> {
         fleet_id: row.get(1)?,
         name: row.get(2)?,
         registered_at: placement.created_at.clone(),
+        description: crate::db::column(row, 4, "members.description")?,
         kind: if row.get(3)? {
             MemberKind::Director
         } else {
@@ -318,6 +325,56 @@ pub(crate) fn list_members(
         .map_err(CafleetError::from)
 }
 
+pub(crate) struct MemberActivity {
+    pub(crate) member: MemberRecord,
+    pub(crate) last_sent: Option<String>,
+    pub(crate) last_recv: Option<String>,
+    pub(crate) idle: Option<i64>,
+}
+
+pub(crate) fn member_activity(
+    conn: &Connection,
+    fleet_id: i64,
+) -> Result<Vec<MemberActivity>, CafleetError> {
+    crate::broker::fleets::require_live_fleet(conn, fleet_id)?;
+    let now = jiff::Timestamp::now();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {},
+          (SELECT MAX(created_at) FROM messages WHERE from_member_id=m.member_id) AS last_sent,
+          (SELECT MAX(created_at) FROM messages WHERE to_member_id=m.member_id) AS last_recv
+          {MEMBER_FROM} WHERE m.fleet_id=?1 AND m.status='active' ORDER BY m.member_id",
+        member_columns()
+    ))?;
+    let rows = stmt.query_map([fleet_id], |row| {
+        Ok((
+            member_row(row)?,
+            row.get::<_, Option<String>>("last_sent")?,
+            row.get::<_, Option<String>>("last_recv")?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (member, last_sent, last_recv) = row?;
+        let mut latest = None;
+        for stamp in last_sent.iter().chain(&last_recv) {
+            let time = parse_rfc3339(stamp)
+                .map_err(|_| CafleetError::InvalidStoredValue {
+                    field: "messages.created_at".into(),
+                    value: stamp.clone(),
+                })?
+                .utc_since_epoch;
+            latest = Some(time.max(latest.unwrap_or(time)));
+        }
+        let idle = latest.map(|t| (now.as_duration() - t).as_secs().max(0));
+        Ok(MemberActivity {
+            member,
+            last_sent,
+            last_recv,
+            idle,
+        })
+    })
+    .collect()
+}
+
 pub(crate) fn active_member(
     conn: &Connection,
     member_id: i64,
@@ -339,7 +396,7 @@ pub(crate) mod test_support {
         placement: &NewPlacement,
     ) -> Result<RegisteredMember, CafleetError> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (member, _) = register_member_rows(&tx, fleet_id, name, placement)?;
+        let (member, _) = register_member_rows(&tx, fleet_id, name, "", placement)?;
         tx.commit()?;
         Ok(member)
     }
@@ -360,6 +417,7 @@ pub(crate) mod test_support {
     pub(crate) fn placement(pane: Option<&str>) -> NewPlacement {
         NewPlacement {
             backend: "tmux".into(),
+            column_side: ColumnSide::Left,
             mux_session: "main".into(),
             window_ordinal: 0,
             coding_agent: "claude".into(),

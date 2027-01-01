@@ -62,7 +62,7 @@ Include a Codex model only while the Codex models page lists it in the model pic
 ## Cadence and staleness
 
 Refresh the model list at least every 30 days and whenever the user asks for
-a refresh. A stale list suspends [cost ranking](../../../assets/skills/cafleet-model-policy/SKILL.md#initial-selection). The Director requests
+a refresh. A stale list suspends [cost ranking](../../../assets/skills/cafleet/director.md#cost-ranking). The Director requests
 an operator choice until a maintainer refreshes the model
 list, commits the repository source, and completes the release/deployment
 transaction.

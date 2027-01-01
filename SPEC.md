@@ -17,7 +17,7 @@ The [CLI reference](assets/skills/cafleet/cli.md#subcommand-summary) owns syntax
 | Task | Commands |
 |---|---|
 | [Prepare the host](#prepare-the-host) | `setup`, `doctor` |
-| [Start or end a fleet](#start-or-end-a-fleet) | `launch`, `fleet create`, `fleet list`, `fleet delete` |
+| [Start or end a fleet](#start-or-end-a-fleet) | `launch`, `fleet create`, `fleet list`, `fleet show`, `fleet delete` |
 | [Manage member panes](#manage-member-panes) | `member create`, `member list`, `member show`, `member capture`, `member delete` |
 | [Follow a message](#follow-a-message) | `message send`, `message show` |
 | [Answer an observed request](#answer-an-observed-request) | `event show`, `permission inspect`, `permission respond` |
@@ -38,7 +38,7 @@ The running release checks the application's identity and release marker before 
 
 The operator runs `cafleet launch -- COMMAND [ARG...]` from an interactive tmux or herdr pane with the chosen [supported Director frontend](#role-requirements). From inside that native session, the Director runs `cafleet fleet create --name NAME --coding-agent AGENT` against the database selected for setup and launch. CAFleet verifies the launch, current editor and pane identity and commits the fleet and its Director registration together. Keep the returned IDs. If registration fails, use `doctor` and the [Director launch procedure](assets/skills/cafleet/director.md#director-launch-recovery) before retrying.
 
-Use `fleet list` to find active fleets. Use `fleet delete` to end the ordinary members and retire the fleet registration. When cleanup stops partway, inspect the reported member and the list of members already removed, then retry after resolving the cause. The [fleet reference](assets/skills/cafleet/cli.md#fleet-commands) describes the command outcomes, and the [fleet contract](lean/Spec/Cli/Fleet.lean) defines registration and cleanup decisions.
+Use `fleet list` to find active fleets. Inspect a registration by ID with `fleet show`, including after retirement. Use `fleet delete` to end the ordinary members and retire the fleet registration. When cleanup stops partway, inspect the reported member and the list of members already removed, then retry after resolving the cause. The [fleet reference](assets/skills/cafleet/cli.md#fleet-commands) describes the command outcomes, and the [fleet contract](lean/Spec/Cli/Fleet.lean) defines registration and cleanup decisions.
 
 ### Role requirements
 
@@ -50,11 +50,11 @@ Use the [backend bindings and eligibility](assets/skills/cafleet/coding-agents.m
 
 ## Manage member panes
 
-The Director uses `member create` with a fleet ID, member name and one nonblank UTF-8 prompt. The member inherits the Director's backend unless explicitly selected. CAFleet resolves the executable, launch policy and native arguments before spawning. The startup prompt begins with generated identity, backend, database and ready-command lines, then a blank line and the literal prompt body. Use the generated IDs and database for broker commands.
+The Director uses `member create` with a fleet ID, member name, optional `--description` and one nonblank UTF-8 prompt. The member inherits the Director's backend unless explicitly selected. CAFleet resolves the executable, launch policy and native arguments before spawning. The startup prompt begins with generated identity, backend, database and ready-command lines, then a blank line and the literal prompt body. Use the generated IDs and database for broker commands.
 
 The layout lock serializes fleet placement. CAFleet checks managed anchors and live geometry, fills eligible stacks or creates an overflow window. The [member creation reference](assets/skills/cafleet/cli.md#member-create) describes layout, arguments and failure compensation. Inspect any pane or process named in a cleanup failure before retrying. The [layout contract](lean/Spec/Layout.lean) defines selection and placement.
 
-Use `member list` for the active roster and `member show` for one member's placement and runtime health. Use `member capture` to read the live pane tail when the pane is available. The Director uses `member delete` to end the member's runner, close its owned pane and retire the registration. Diagnose a failed or incomplete shutdown before retrying. For the Director's own registration, use `fleet delete`. See [member commands](assets/skills/cafleet/cli.md#member-commands) and the [lifecycle contract](lean/Spec/Lifecycle.lean).
+Use `member list` for the active roster and message activity and `member show` for one member's placement and runtime health. Use `member capture` to read the live pane tail. Pass `--ansi` to retain escape sequences. The Director uses `member delete` to end the member's runner, close its owned pane and retire the registration. Diagnose a failed or incomplete shutdown before retrying. For the Director's own registration, use `fleet delete`. See [member commands](assets/skills/cafleet/cli.md#member-commands) and the [lifecycle contract](lean/Spec/Lifecycle.lean).
 
 ### Runner ownership and recovery
 
@@ -64,11 +64,11 @@ PTY transport continues under SQLite contention. Events become durable at commit
 
 ## Follow a message
 
-A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. For an ordinary notification the native prompt hook can attach the original message before inference. Use the matching attachment or run `cafleet message show MESSAGE_ID --json` on the original database to read the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
+A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. Use the full suffix of `| body: ` directly for an inline ordinary message. For an ordinary `| fetch` notification the native prompt hook can attach the original message before inference. Use the matching attachment or run `cafleet message show MESSAGE_ID --json` on the original database to read the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
 
 ### Recipient PTY delivery
 
-The runner can stage a fetch reference when it fits a fresh, verified empty editor under [shared terminal guarantees](#shared-terminal-guarantees). A reserved message goes first, then the lowest eligible queued message ID per recipient. Delivery verifies the ordinary or event-bound association before writing. Self-sends follow the same delivery path. Any stored message can be looked up before notification.
+The runner stages a complete single-line ordinary body or a fetch reference according to the [notification rules](assets/skills/cafleet/cli.md#push-notifications). Each form must fit a fresh, verified empty editor under [shared terminal guarantees](#shared-terminal-guarantees). A reserved message goes first, then the lowest eligible queued message ID per recipient. Delivery verifies the ordinary or event-bound association before writing. Self-sends follow the same delivery path. Any stored message can be looked up before notification.
 
 `sent` records acceptance of the complete reference write by the terminal and the corresponding database update. A reply gives separate evidence that the recipient acted. If SQLite is busy after the write, the same owner retries accounting for that write. A known zero-byte literal attempt can leave the row queued. A possibly effective interrupted write that cannot safely resume yields uncertainty and disarms automatic retry. Automatic Enter requires a fresh match for the exact staged reference and remains disarmed after interference. Inspect the receipt and pane before arranging a resend. If the reference cannot fit, enlarge the pane and wait for fresh output.
 
@@ -76,7 +76,7 @@ See the [message reference](assets/skills/cafleet/cli.md#messages) and [delivery
 
 ## Answer an observed request
 
-The Director uses `event show EVENT_ID --json` to verify the durable event linked to a fetched message. Confirm the source, run, interaction and current state. For an actionable native permission or question event, run `permission inspect` to obtain the current bound token and available answers. Follow the launch mode and host permission policy to establish the authority for the selected decision. Use `permission respond` with the inspected binding and decision or choice, or answer on the original native surface when required.
+The Director uses `event show EVENT_ID --json` to verify the durable event linked to a fetched message. Confirm the source, run, interaction and current state. `director_action` supplies a suggested read-only inspection command for actionable events. Check the original database and authority before acting. For an actionable native permission or question event, run `permission inspect` to obtain the current bound token and available answers. Follow the launch mode and host permission policy to establish the authority for the selected decision. Use `permission respond` with the inspected binding and decision or choice, or answer on the original native surface when required.
 
 An answer is bound to the current run, interaction, evidence and native activity. While the terminal paints a synchronized update or moves the selection marker, the runner withholds the next key. It resumes only after verifying the expected focus or continuation for that request.
 
@@ -127,6 +127,7 @@ A member belongs to one fleet. Index the roster by fleet and status.
 | `member_id` | integer | Auto-incrementing primary key |
 | `fleet_id` | integer | References `fleets` |
 | `name` | text | — |
+| `description` | text | Defaults to the empty string |
 | `status` | text | — |
 | `registered_at` | text | — |
 
@@ -154,6 +155,7 @@ Each member has at most one placement and supplies its public `created_at` from 
 | `mux_window_id` | text? | — |
 | `mux_window_name` | text? | — |
 | `window_ordinal` | integer | — |
+| `column_side` | text | Initial `left` or `right` column |
 | `mux_pane_id` | text? | — |
 | `backend` | text | — |
 | `mux_server` | text | — |

@@ -20,6 +20,7 @@ structure MessageKey where
 
 inductive Preview where
   | fetch
+  | body (text : String)
   deriving BEq, Repr
 
 private def decimal (text : String) : Option Nat := do
@@ -42,6 +43,7 @@ def parseEnvelope (database : Database) (line : String) : Option (MessageKey × 
 def parsePreview (rest : String) : Option Preview := do
   let (lead, payload) ← cut rest " | "
   guard (lead == " resume your work if something was running")
+  if payload.startsWith "body: " then return .body (String.ofList (payload.toList.drop 6))
   guard (payload == "fetch")
   return .fetch
 
@@ -604,6 +606,7 @@ def receive (state : State) (input : Input) (host : HostEvidence) : Transition :
     | some (key, rest) =>
       if state.processed.contains (identity key) then unchanged state .ignored
       else match parsePreview rest with
+        | some (.body text) => received state director key receiver text none
         | some .fetch => recover state director receiver key host
         | none => unchanged state .ignored
   | .recover director receiver key =>

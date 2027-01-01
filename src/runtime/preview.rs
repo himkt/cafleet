@@ -21,7 +21,7 @@ use crate::time::{Clock, Deadline};
 use super::director_session::{Binding, Session};
 use super::marker::{
     AccountingResolution, SubmissionController, WriteEvidence, WrittenNotification,
-    notification_header,
+    notification_envelope,
 };
 use super::observation::{GateReason, InputEligibility, ObservationHealth, Visibility};
 use super::transport::{DrainedInput, InputDrain, PreviewReadiness, ScreenObserver};
@@ -564,18 +564,34 @@ impl DeliveryController {
             HeadSelection::Held(report) => return Ok(report),
         };
         let sender = message.from_member_id;
-        let header = notification_header(message.message_id, sender);
-        let literal = format!("{header} resume your work if something was running | fetch");
-        if literal.chars().take(SCALAR_LIMIT + 1).count() > SCALAR_LIMIT
-            || literal.len() > turn.plan.max_literal_bytes(turn.framing)
-            || preview
-                .inspection
-                .insertion(&literal, turn.framing)
-                .is_none()
-            || (turn.framing == LiteralFraming::Plain && !plain_allowed(&literal))
-        {
-            return Ok(DeliveryReport::held("composer_too_small"));
-        }
+        let envelope = notification_envelope(message.message_id, sender);
+        let fits = |literal: &str| {
+            literal.chars().count() <= SCALAR_LIMIT
+                && literal.len() <= turn.plan.max_literal_bytes(turn.framing)
+                && preview
+                    .inspection
+                    .insertion(literal, turn.framing)
+                    .is_some()
+                && (turn.framing != LiteralFraming::Plain || plain_allowed(literal))
+        };
+        let body = &message.text;
+        let inline = (event_id.is_none()
+            && body.len() <= SCALAR_LIMIT * 4
+            && !body.is_empty()
+            && body.trim_end() == body
+            && !body.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')))
+        .then(|| format!("{envelope}body: {body}"))
+        .filter(|candidate| fits(candidate));
+        let literal = match inline {
+            Some(literal) => literal,
+            None => {
+                let reference = format!("{envelope}fetch");
+                if !fits(&reference) {
+                    return Ok(DeliveryReport::held("composer_too_small"));
+                }
+                reference
+            }
+        };
         let frame = turn.plan.literal_stage(&literal, turn.framing)?;
         let mut attempt = LiteralAttempt::new(frame, literal, preview, io.transport, turn.framing);
         let reservation = PreviewReservation {
@@ -1251,6 +1267,21 @@ pub(crate) mod test_support {
         })
     }
 
+    pub(crate) fn ordinary_literal(message: &crate::broker::MessageRecord) -> String {
+        let body = format!(
+            "[cafleet #{} from #{}] resume your work if something was running | body: {}",
+            message.message_id, message.from_member_id, message.text
+        );
+        if body.chars().count() <= 512
+            && body.trim_end() == body
+            && !body.contains(char::is_control)
+        {
+            body
+        } else {
+            fetch_literal(message)
+        }
+    }
+
     pub(crate) fn fetch_literal(message: &crate::broker::MessageRecord) -> String {
         format!(
             "[cafleet #{} from #{}] resume your work if something was running | fetch",
@@ -1483,14 +1514,14 @@ mod tests {
     }
 
     #[test]
-    fn opencode_writes_only_the_fetch_reference() {
+    fn opencode_delivers_short_text_inline() {
         let size = TerminalSize { rows: 40, cols: 80 };
         let mut replay = Replay::new(CodingAgent::Opencode, size);
         let queued = replay.queue("short message");
         replay.step(0, &opencode_editor_frame(size.cols, &[""]));
         assert_eq!(
             replay.pty.written,
-            test_support::fetch_literal(&queued).as_bytes()
+            test_support::ordinary_literal(&queued).as_bytes()
         );
         assert_eq!(
             broker::get_message(&replay.conn, queued.message_id)
@@ -1519,7 +1550,7 @@ mod tests {
         let empty = codex_composer_frame(size, "");
         let (_, reason) = replay.check_fit(0, &empty, |_| true);
         assert_eq!(reason, "storage_unavailable");
-        let draft = test_support::fetch_literal(&head);
+        let draft = test_support::ordinary_literal(&head);
         assert_eq!(replay.pty.written, draft.as_bytes());
         replay
             .conn
@@ -1548,7 +1579,7 @@ mod tests {
             let mut replay = Replay::new(CodingAgent::Codex, size);
             replay.framing = LiteralFraming::BracketedPaste;
             let message = replay.queue("hello");
-            let literal = test_support::fetch_literal(&message);
+            let literal = test_support::ordinary_literal(&message);
             let prefix = &literal[..40];
             let redraw = if contradictory {
                 "conflicting draft"
@@ -1617,6 +1648,35 @@ mod tests {
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
             occupied.step(600_001, b"");
             assert_eq!(occupied.pty.written, occupied.plan.submit(), "{role}");
+        }
+    }
+
+    #[test]
+    fn ordinary_messages_preserve_exact_text_or_request_lookup() {
+        let size = TerminalSize {
+            rows: 20,
+            cols: 560,
+        };
+        let empty = codex_composer_frame(size, "");
+        for body in [
+            "one\ntwo",
+            "tab\tseparated",
+            "trailing ",
+            "line\u{2028}break",
+            "escape\x1b",
+            "too wide",
+        ] {
+            let mut replay = Replay::new(CodingAgent::Codex, size);
+            let message = replay.queue(body);
+            let fetch = test_support::fetch_literal(&message);
+            replay.check_fit(0, &empty, |literal| body != "too wide" || literal == fetch);
+            assert_eq!(replay.pty.written, fetch.as_bytes(), "{body:?}");
+            assert_eq!(
+                broker::get_message(&replay.conn, message.message_id)
+                    .unwrap()
+                    .text,
+                body
+            );
         }
     }
 

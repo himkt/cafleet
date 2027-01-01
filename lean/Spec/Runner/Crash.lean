@@ -22,7 +22,7 @@ def initialReservation : Queue.Reservation := ⟨2, 1, reservedAt⟩
 def lastAccount : Accounting := ⟨owner, initialReservation, completedAt⟩
 
 private def literal :=
-  "[cafleet #1 from #3] resume your work if something was running | fetch"
+  "[cafleet #1 from #3] resume your work if something was running | body: hi"
 
 private def frame (text : String) (caret : Nat) : List UInt8 :=
   let border := String.ofList (List.replicate 80 '─')

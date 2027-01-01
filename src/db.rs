@@ -49,6 +49,7 @@ CREATE TABLE members (
     member_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
     fleet_id INTEGER NOT NULL REFERENCES fleets (fleet_id) ON DELETE RESTRICT,
     name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL,
     registered_at TEXT NOT NULL
 );
@@ -69,6 +70,7 @@ CREATE TABLE member_placements (
     mux_window_id TEXT,
     mux_window_name TEXT,
     window_ordinal INTEGER NOT NULL CHECK(window_ordinal >= 0),
+    column_side TEXT NOT NULL CHECK(column_side IN ('left','right')),
     mux_pane_id TEXT,
     backend TEXT NOT NULL,
     mux_server TEXT NOT NULL,
@@ -1132,7 +1134,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             columns,
-            ["member_id", "fleet_id", "name", "status", "registered_at"]
+            [
+                "member_id",
+                "fleet_id",
+                "name",
+                "description",
+                "status",
+                "registered_at"
+            ]
         );
     }
 

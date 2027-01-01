@@ -84,6 +84,7 @@ structure MemberRow where
   name : String
   registeredAt : String
   status : String := "active"
+  description : String := ""
   deriving DecidableEq, Repr
 
 structure Pane where
@@ -101,6 +102,7 @@ structure Placement where
   createdAt : String
   ordinal : Int
   pane : Option Pane
+  side : String
   deriving DecidableEq, Repr
 
 structure PlacementRow where
@@ -113,6 +115,7 @@ structure PlacementRow where
   windowId : Option String := none
   windowName : Option String := none
   paneId : Option String := none
+  side : String := "left"
   deriving DecidableEq, Repr
 
 structure DirectorSession where
@@ -280,6 +283,8 @@ def decodeFleet (row : FleetRow) : Except Error Fleet := do
   return ⟨row.id, row.name, row.createdAt, row.deletedAt, director⟩
 
 def decodePlacement (member : MemberRow) (row : PlacementRow) : Except Error Placement := do
+  unless ["left", "right"].contains row.side do
+    throw (.invalidValue "member_placements.column_side" row.side)
   if row.member != member.id then
     throw (.invalidValue "member_placements.member_id" (toString row.member))
   let pane ← match row.windowId, row.windowName, row.paneId with
@@ -290,7 +295,7 @@ def decodePlacement (member : MemberRow) (row : PlacementRow) : Except Error Pla
     throw (.invalidValue "member_placements.backend" row.backend)
   if row.agent != "claude" && row.agent != "codex" && row.agent != "opencode" then
     throw (.invalidValue "member_placements.coding_agent" row.agent)
-  return ⟨row.member, row.session, row.server, row.backend, row.agent, member.registeredAt, row.ordinal, pane⟩
+  return ⟨row.member, row.session, row.server, row.backend, row.agent, member.registeredAt, row.ordinal, pane, row.side⟩
 
 structure WallTime where
   year : Nat

@@ -1,6 +1,5 @@
 use crate::broker::CreatedFleet;
 use crate::broker::DeletedFleet;
-use crate::broker::FleetSummary;
 use crate::broker::MemberRecord;
 use crate::broker::MessageRecord;
 use crate::broker::Placement;
@@ -10,6 +9,7 @@ use crate::broker::runtime::DeliveryStatus;
 use crate::broker::runtime::InputOperation;
 use crate::broker::runtime::RuntimeEventView;
 use crate::broker::runtime::RuntimeSnapshot;
+use crate::broker::{FleetRecord, FleetSummary, MemberActivity};
 use crate::output::truncate_text;
 use std::borrow::Cow;
 
@@ -50,6 +50,17 @@ pub(crate) fn format_fleet_list(fleets: &[FleetSummary]) -> String {
         ));
     }
     lines.join("\n")
+}
+
+pub(crate) fn format_fleet_show(fleet: &FleetRecord) -> String {
+    let mut text = format!(
+        "fleet_id: {}\nname: {}\ncreated_at: {}",
+        fleet.fleet_id, fleet.name, fleet.created_at
+    );
+    if let Some(deleted) = &fleet.deleted_at {
+        text.push_str(&format!("\ndeleted_at: {deleted}"));
+    }
+    text
 }
 
 pub(crate) fn format_member_delete(member_id: i64, pane_status: &str) -> String {
@@ -168,24 +179,39 @@ pub(crate) fn format_member(member: &RegisteredMember, placement: &Placement) ->
     )
 }
 
-pub(crate) fn format_member_list(members: &[MemberRecord]) -> String {
+fn format_idle(idle: Option<i64>) -> String {
+    assert!(
+        idle.is_none_or(|seconds| seconds >= 0),
+        "member idle is nonnegative"
+    );
+    match idle {
+        None => "-".into(),
+        Some(seconds) if seconds < 60 => format!("{seconds}s"),
+        Some(seconds) if seconds < 3600 => format!("{}m", seconds / 60),
+        Some(seconds) => format!("{}h", seconds / 3600),
+    }
+}
+
+pub(crate) fn format_member_list(members: &[MemberActivity]) -> String {
     if members.is_empty() {
         return "0 members.".into();
     }
     let plural = if members.len() > 1 { "s" } else { "" };
     let mut lines = vec![
         format!("{} member{plural}:", members.len()),
-        "  member_id  name           kind      backend   window         pane_id".into(),
+        "  member_id  name           kind      backend   window         pane_id  idle".into(),
     ];
-    for member in members {
+    for row in members {
+        let member = &row.member;
         let backend = member.placement.coding_agent.as_str();
         let window = window_label(&member.placement);
         let pane = member.placement.mux_pane_id.as_deref().unwrap_or(PENDING);
         lines.push(format!(
-            "  {:<9}  {:<13}  {:<8}  {backend:<8}  {window:<13}  {pane}",
+            "  {:<9}  {:<13}  {:<8}  {backend:<8}  {window:<13}  {pane:<7}  {}",
             member.member_id,
             member.name,
             member.kind.as_str(),
+            format_idle(row.idle)
         ));
     }
     lines.join("\n")

@@ -57,7 +57,13 @@ pub(crate) fn register_fleet(
             director.pane.is_some() && director.window_ordinal == 0,
             "the Director placement records its pane in the Director window"
         );
-        let director_id = insert_member_row(&tx, fleet_id, DIRECTOR_NAME, &now)?;
+        let director_id = insert_member_row(
+            &tx,
+            fleet_id,
+            DIRECTOR_NAME,
+            "Root Director for this fleet",
+            &now,
+        )?;
         insert_placement_row(&tx, director_id, &director)?;
         tx.execute(
             "UPDATE fleets SET director_member_id=?1 WHERE fleet_id=?2",

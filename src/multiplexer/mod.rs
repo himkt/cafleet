@@ -839,6 +839,19 @@ impl PressKeys {
         Ok(Self(parsed))
     }
 
+    pub(crate) fn canonical(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|key| match key {
+                PressKey::Literal(byte) => char::from(*byte).to_string(),
+                PressKey::Named(named) => named.0.into(),
+                PressKey::Function(n) => format!("F{n}"),
+                PressKey::Control(byte) => format!("Ctrl+{}", char::from(*byte)),
+                PressKey::ShiftTab => "Shift+Tab".into(),
+            })
+            .collect()
+    }
+
     pub(super) fn tmux_arguments(&self) -> Vec<String> {
         self.0
             .iter()
@@ -1042,6 +1055,7 @@ mod tests {
             let runner = FakeRunner::with_binary(backend);
             let mux = multiplexer_for_server(backend, "srv", runner.clone()).unwrap();
             let placement = Placement {
+                column_side: layout::ColumnSide::Left,
                 backend: backend.into(),
                 mux_session: "main".into(),
                 mux_window_id: Some("@1".into()),

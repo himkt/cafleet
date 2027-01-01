@@ -27,6 +27,7 @@ impl MemberInputTarget<'_> {
 }
 
 pub(crate) struct MemberInputReceipt<'a> {
+    pub(crate) literal: &'a str,
     pub(crate) member_id: i64,
     pub(crate) pane_id: &'a str,
     pub(crate) target: MemberInputTarget<'a>,

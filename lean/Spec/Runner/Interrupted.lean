@@ -156,7 +156,7 @@ private def reservation : Queue.Reservation := ⟨2, 1, stamp⟩
 
 private def notificationTarget : MessageTarget := ⟨⟨owner.database, 2⟩, 1⟩
 
-private def fetchLiteral : String := "[cafleet #1 from #3] resume your work if something was running | fetch"
+private def inlineLiteral : String := "[cafleet #1 from #3] resume your work if something was running | body: 界a"
 
 private def directorIdentity : DirectorStatus.Identity := Witness.directorTestIdentity owner 2
 
@@ -204,7 +204,7 @@ private def relaySuffix (branch : Branch) : RelaySuffix :=
 private def notificationCase (branch : Branch) : Example :=
   let start := created .notification
   let seq := paintedSeq start
-  let frame := framed "" fetchLiteral
+  let frame := framed "" inlineLiteral
   let target := WriteTarget.message notificationTarget
   let interruptedOffset := frame.length - 4
   let reserve := Request.reserve owner reservation

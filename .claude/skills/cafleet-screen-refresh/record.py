@@ -668,13 +668,14 @@ class Case:
     def notification_prefix(message, sender):
         return f"[cafleet #{message} from #{sender}] "
 
-    def wait_for_notification(self, message, sender):
+    def wait_for_notification(self, message, sender, *, inline_body=None):
         prefix = self.notification_prefix(message, sender)
-        literal = prefix + "resume your work if something was running | fetch"
-        items = wait_for(lambda: self.inputs_seen(prefix), f"native fetch notification for {message}")
+        payload = "fetch" if inline_body is None else f"body: {inline_body}"
+        literal = prefix + "resume your work if something was running | " + payload
+        items = wait_for(lambda: self.inputs_seen(prefix), f"native notification for {message}")
         wait_for(lambda: self.message_state(message) == "sent", f"settled delivery of message {message}")
         if items != [literal] or self.inputs_seen(prefix) != [literal]:
-            raise RuntimeError(f"Expected one exact fetch notification for {message}: {items!r}")
+            raise RuntimeError(f"Expected one exact notification for {message}: {items!r}")
         return literal
 
     def fetch_message(self, message, sender, recipient, *, event_id=None, body):
@@ -975,7 +976,7 @@ class Case:
                      events=self.observe_chain(0))
         if not expected_target or effect != allowed or refused == allowed:
             raise RuntimeError("Native result and operation-specific effect did not establish the decision")
-        self.wait_for_notification(follow_id, self.director)
+        self.wait_for_notification(follow_id, self.director, inline_body=follow)
         self.fetch_message(follow_id, self.director, self.member, body=follow)
         self.snapshot("member", "resumed")
 

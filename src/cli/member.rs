@@ -70,6 +70,8 @@ pub(crate) struct CreateArgs {
     /// Display name.
     #[arg(long)]
     pub(super) name: String,
+    #[arg(long, default_value = "", help = "Describe the member’s purpose")]
+    pub(super) description: String,
     /// Backend binary to spawn / record [default: inherits the Director's backend].
     #[arg(long = "coding-agent", value_enum)]
     pub(super) coding_agent: Option<CodingAgent>,
@@ -174,6 +176,8 @@ pub(crate) enum MemberCommand {
         /// Number of trailing lines to capture.
         #[arg(long, default_value_t = 20)]
         lines: i64,
+        #[arg(long, help = "Preserve terminal escape sequences")]
+        ansi: bool,
         /// Output in JSON format.
         #[arg(long)]
         json: bool,
@@ -253,8 +257,9 @@ pub(crate) fn run(
         MemberCommand::Capture {
             member_id,
             lines,
+            ansi,
             json,
-        } => capture(conn, member_id, lines, json),
+        } => capture(conn, member_id, lines, ansi, json),
     }
 }
 
@@ -429,6 +434,8 @@ pub(crate) fn create_with_layout_wait(
             json!({
                 "member_id": member_id,
                 "name": name,
+                "description": args.description,
+                "status": broker::MemberStatus::Active.as_str(),
                 "registered_at": registered.registered_at,
                 "placement": crate::output::json::placement(&placement_view),
                 "runtime": crate::output::json::runtime_snapshot(&runtime),
@@ -550,7 +557,12 @@ fn create_guarded(
     let pending = runner::PendingMemberSpec {
         fleet_id,
         name: name.into(),
+        description: args.description.clone(),
         placement: NewPlacement {
+            column_side: match slot {
+                SlotChoice::Existing { side, .. } => side,
+                SlotChoice::NewWindow { .. } => crate::multiplexer::layout::ColumnSide::Left,
+            },
             backend: mux.name().into(),
             mux_session: director.mux_session.clone(),
             window_ordinal: target.window_ordinal,
@@ -905,7 +917,7 @@ pub(crate) fn observation_suffix(probe: &ObservationProbe) -> String {
 }
 
 fn list(conn: &mut Connection, fleet_id: i64, json: bool) -> Result<(), CafleetError> {
-    let members = broker::list_members(conn, fleet_id)?;
+    let members = broker::member_activity(conn, fleet_id)?;
     emit(
         json,
         || {
@@ -1084,6 +1096,7 @@ fn dispatch_member_input(
         deadline,
     )?;
     let receipt = MemberInputReceipt {
+        literal,
         member_id,
         pane_id: &pane,
         target,
@@ -1101,6 +1114,7 @@ fn capture(
     conn: &mut Connection,
     member_id: i64,
     lines: i64,
+    ansi: bool,
     json: bool,
 ) -> Result<(), CafleetError> {
     let member = crate::broker::members::active_member(conn, member_id)?;
@@ -1110,6 +1124,7 @@ fn capture(
         .capture_pane(&pane_id, lines)
         .map_err(|e| CafleetError::App(format!("capture failed: {e}")))?;
     let capture = MemberCapture {
+        ansi,
         member_id,
         pane_id,
         lines,
@@ -1151,6 +1166,7 @@ fn spawn_prompt(run: &broker::runtime::RunRecord, database_url: &str, body: &str
 }
 
 struct MemberCapture {
+    ansi: bool,
     member_id: i64,
     pane_id: String,
     lines: i64,
@@ -1164,7 +1180,11 @@ fn write_member_capture(
     now: impl FnOnce() -> Timestamp,
 ) -> Result<(), CafleetError> {
     let captured_at = json.then(now);
-    let content = output::strip_ansi(&capture.raw);
+    let content = if capture.ansi {
+        capture.raw
+    } else {
+        output::strip_ansi(&capture.raw)
+    };
     let result = if let Some(timestamp) = captured_at {
         let value = output::json::member_capture(
             capture.member_id,
@@ -1844,7 +1864,7 @@ exec /bin/sleep 8"#,
     }
 
     #[test]
-    fn member_list_reads_active_and_pending_placements_without_message_activity() {
+    fn member_list_reads_active_and_pending_placements_with_message_activity() {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = initialized_file_conn(&dir);
         let (fleet, director) = create_fleet_fixture(&mut conn, "roster");
@@ -1852,7 +1872,6 @@ exec /bin/sleep 8"#,
         let pending = register(&mut conn, fleet, "pending", None);
         let inactive = register(&mut conn, fleet, "inactive", None);
         assert!(broker::members::test_support::deregister_member(&mut conn, inactive).unwrap());
-        conn.execute_batch("DROP TABLE messages").unwrap();
 
         let id = fleet.to_string();
         let args = ["member", "list", &id];
@@ -1860,11 +1879,12 @@ exec /bin/sleep 8"#,
         assert_eq!(
             stdout,
             format!(
-                "3 members:\n  member_id  name           kind      backend   window         pane_id\n  {director:<9}  {director_name:<13}  director  claude    main           %0\n  {worker:<9}  worker         member    claude    main           %2\n  {pending:<9}  pending        member    claude    (pending)      (pending)\n",
+                "3 members:\n  member_id  name           kind      backend   window         pane_id  idle\n  {director:<9}  {director_name:<13}  director  claude    main           %0       -\n  {worker:<9}  worker         member    claude    main           %2       -\n  {pending:<9}  pending        member    claude    (pending)      (pending)  -\n",
                 director_name = broker::active_member(&conn, director).unwrap().name,
             ),
         );
 
+        let sent = broker::send_message(&mut conn, worker, pending, "ready").unwrap();
         let stdout = cli(&conn, &[&args[..], &["--json"]].concat(), 0).0;
         let rows: Vec<Value> = serde_json::from_str(&stdout).unwrap();
         assert_eq!(rows.len(), 3);
@@ -1875,7 +1895,15 @@ exec /bin/sleep 8"#,
         ]) {
             storage::test_support::assert_key_order(
                 row,
-                &["member_id", "name", "kind", "placement"],
+                &[
+                    "member_id",
+                    "name",
+                    "kind",
+                    "placement",
+                    "last_sent",
+                    "last_recv",
+                    "idle",
+                ],
             );
             assert_eq!(row["member_id"], member_id);
             assert_eq!(row["kind"], kind);
@@ -1887,12 +1915,17 @@ exec /bin/sleep 8"#,
                     "mux_window_id",
                     "mux_window_name",
                     "window_ordinal",
+                    "column_side",
                     "mux_pane_id",
                     "coding_agent",
                     "created_at",
                 ],
             );
         }
+        assert_eq!(rows[0]["idle"], Value::Null);
+        assert_eq!(rows[1]["last_sent"], sent.created_at);
+        assert_eq!(rows[2]["last_recv"], sent.created_at);
+        assert!(rows[2]["idle"].is_u64());
         assert_eq!(rows[1]["name"], "worker");
         assert_eq!(rows[1]["placement"]["mux_pane_id"], "%2");
         assert_eq!(rows[2]["name"], "pending");
@@ -2099,10 +2132,10 @@ exec /bin/sleep 8"#,
                 );
                 let expected = match (kind, json) {
                     (storage::InputKind::Prompt, true) => format!(
-                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n"
+                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"text\":\"{literal}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n"
                     ),
                     (storage::InputKind::Exec, true) => format!(
-                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{}\",\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n",
+                        "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{}\",\"command\":\"{literal}\",\"dispatched\":true,\"input_id\":{id},\"delivery\":{{\"status\":\"submitted\",\"method\":\"profile\",\"reason\":null}}}}\n",
                         placement.coding_agent
                     ),
                     (storage::InputKind::Prompt, false) => format!(
@@ -2206,7 +2239,7 @@ exec /bin/sleep 8"#,
             assert_eq!(
                 out,
                 format!(
-                    "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{agent}\",\"input_id\":{id},\"delivery\":{{\"status\":\"queued\",\"method\":null,\"reason\":\"interaction_open\"}}}}\n"
+                    "{{\"member_id\":{member},\"pane_id\":\"{pane}\",\"coding_agent\":\"{agent}\",\"command\":\"pwd\",\"dispatched\":false,\"input_id\":{id},\"delivery\":{{\"status\":\"queued\",\"method\":null,\"reason\":\"interaction_open\"}}}}\n"
                 )
             );
         });
@@ -2319,7 +2352,9 @@ esac"#;
             ),
             (
                 &["--json", "--", "tAb"][..],
-                format!("{{\"member_id\":{worker},\"pane_id\":\"%2\"}}\n"),
+                format!(
+                    "{{\"member_id\":{worker},\"pane_id\":\"%2\",\"keys\":[\"Tab\"],\"status\":\"acknowledged\"}}\n"
+                ),
             ),
         ] {
             let (out, _) = isolated_cli_with(
@@ -2759,6 +2794,7 @@ esac"#;
 
     fn capture() -> MemberCapture {
         MemberCapture {
+            ansi: false,
             member_id: 7,
             pane_id: "%9".into(),
             lines: 12,
@@ -2812,14 +2848,19 @@ esac"#;
 
         let plain = "雪\n緑";
         let json = |content: &str| {
+            let digest = crate::digest::sha256_hex(content.as_bytes());
             let content = serde_json::to_string(content).unwrap();
             format!(
                 "{{\"member_id\":7,\"pane_id\":\"%9\",\"lines\":12,\"content\":{content},\
-                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\"}}\n"
+                 \"captured_at\":\"2026-09-06T01:02:03.000007+00:00\",\"content_sha256\":\"{digest}\"}}\n"
             )
         };
-        let cases = [(false, plain.to_owned()), (true, json(plain))];
-        for (json, expected) in cases {
+        let cases = [
+            (false, false, plain.to_owned()),
+            (true, false, json(plain)),
+            (true, true, json(RAW)),
+        ];
+        for (json, ansi, expected) in cases {
             for fault in [
                 None,
                 Some(Flush(BrokenPipe)),
@@ -2836,10 +2877,15 @@ esac"#;
                     fault,
                     ..Default::default()
                 };
-                let result = write_member_capture(&mut out, capture(), json, || {
-                    assert!(json, "text capture sampled the clock");
-                    now()
-                });
+                let result = write_member_capture(
+                    &mut out,
+                    MemberCapture { ansi, ..capture() },
+                    json,
+                    || {
+                        assert!(json, "text capture sampled the clock");
+                        now()
+                    },
+                );
                 let expected = expected.as_bytes();
                 assert_eq!(out.flushed, !partial, "{case:?}");
                 if partial {
@@ -3021,6 +3067,8 @@ esac"#;
                     [
                         "member_id",
                         "name",
+                        "description",
+                        "status",
                         "registered_at",
                         "kind",
                         "placement",

@@ -808,7 +808,7 @@ mod tests {
     fn create_help_lists_the_registered_modes_and_defaults() {
         use crate::coding_agent::CodingAgent;
         let help = usage_error(&["member", "create", "--help"]).to_string();
-        assert!(!help.contains("--description"), "{help}");
+        assert!(help.contains("--description"), "{help}");
         let text = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for agent in CodingAgent::all() {
             let default = agent.resolve_policy(None).unwrap().resolved_mode();
@@ -829,7 +829,7 @@ mod tests {
             .map(|line| line.split_whitespace().next().unwrap())
             .collect::<Vec<_>>();
         assert!(commands.contains(&"list"), "{help}");
-        assert!(!commands.contains(&"show"), "{help}");
+        assert!(commands.contains(&"show"), "{help}");
     }
 
     #[test]

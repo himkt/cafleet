@@ -77,16 +77,17 @@ def linuxEntry (pid : Int) (stat cmdline : KernelRead ByteArray) :
   | some stat, some cmdline => return some (← linuxProcess pid stat cmdline)
   | _, _ => return none
 
-def macParent (pid : Int) (ps : Except String ByteArray) : Except String (Option Int) := do
-  let stdout ← ps.mapError ("cannot run ps: " ++ ·)
-  let some line := ((String.fromUTF8Lossy stdout).splitOn "\n").find?
-      (fun line => !(Backend.trim line).isEmpty) |
-    return none
-  let fields := Backend.words line
-  let parent ← Backend.orError (fields.head?.bind String.toInt?)
-    s!"ps printed no parent for {pid}: {line}"
-  if fields.length < 2 then throw s!"ps printed no command for {pid}: {line}"
-  return some parent
+structure MacParent where
+  pid : Int
+  parent : Int
+  confirmedParent : Int
+  confirmedStart : String
+
+def macParent (pid : Int) (start : String) (info : MacParent) : Except String Int := do
+  unless info.pid == pid do throw "unexpected process identity"
+  unless info.parent == info.confirmedParent && start == info.confirmedStart do
+    throw "process ancestry changed during verification"
+  return info.parent
 
 private def argumentCount (bytes : List UInt8) : Except String Nat :=
   match bytes with
@@ -129,16 +130,16 @@ inductive MacArguments where
 inductive ProcessObservation where
   | linux (stat cmdline : KernelRead ByteArray) (executable : Except String ExecutableIdentity)
       (generation : Except String (Option String))
-  | mac (generation : Except String (Option String)) (ps : Except String ByteArray)
+  | mac (generation : Except String (Option String)) (info : Except String MacParent)
       (arguments : MacArguments) (executable : Except String ExecutableIdentity) (callerUid : Nat)
 
 def observedProcess (pid : Int) : ProcessObservation → Except String (Option Process)
   | .linux stat cmdline executable generation => do
     let some (parent, argv) ← linuxEntry pid stat cmdline | return none
     return some ⟨pid, parent, argv, executable, generation⟩
-  | .mac generation ps arguments executable callerUid => do
+  | .mac generation info arguments executable callerUid => do
     let some start ← generation | return none
-    let some parent ← macParent pid ps | return none
+    let parent ← macParent pid start (← info)
     let argv ← match arguments with
       | .encoded bytes => macArgv bytes
       | .failed errno cause login => macLogin pid parent start callerUid errno cause login
@@ -210,7 +211,11 @@ private def basename (path : String) : String := (path.splitOn "/").getLast?.get
 
 def discover (own : ExecutableIdentity) (walk : Walk) : Except String (Process × Process) := do
   match walk.ending with
-  | .unreadable cause => throw s!"cannot identify Director launch: {cause}"
+  | .unreadable cause =>
+    let guidance := if cause.contains "Operation not permitted" || cause.contains "Permission denied" then
+        ". If sandboxed, retry the standalone command with host approval in the same Director session."
+      else ""
+    throw s!"cannot identify Director launch: {cause}{guidance}"
   | .stopped pid => throw s!"cannot identify Director launch: ancestry stopped at pid {pid}"
   | .complete => pure ()
   let mut selected : Option (Process × Process) := none
@@ -296,7 +301,7 @@ def attachRelay (host : CommonHost) (wrapper : String) (childPid : Int) (now : N
   unless Backend.directorLaunchEligible agent (identityText observed.executable)
       (identityText observed.nativeExecutable) observed.nativeArgv do
     throw (Failure.app (if observed.executable.matches observed.nativeExecutable then
-      "cafleet launch does not have a supported Director editor"
+      "OpenCode Director registration requires 'cafleet launch -- opencode mini --standalone'"
       else "the launch child does not match the requested coding agent"))
   Cli.request "probe Director native version" (Backend.probeArgv observed.executable.path)
   let (version, _) ← appResult (Multiplexer.probeProcess agent now 2000 observed.versionProbe)
@@ -528,13 +533,14 @@ private def createdOutput (created : Broker.CreatedFleet) (json : Bool) : Format
       ("mux_session", .str placement.session),
       ("mux_window_id", textOrNull (placement.pane.map (·.windowId))),
       ("mux_window_name", textOrNull (placement.pane.map (·.windowName))),
-      ("window_ordinal", .num (Lean.JsonNumber.fromInt placement.ordinal)),
+      ("window_ordinal", .num (Lean.JsonNumber.fromInt placement.ordinal)), ("column_side", .str placement.side),
       ("mux_pane_id", textOrNull (placement.pane.map (·.paneId))),
       ("coding_agent", .str placement.agent), ("created_at", .str placement.createdAt)]
     .json (.obj [("fleet_id", .num (Lean.JsonNumber.fromInt fleet.id)),
       ("name", .str fleet.name), ("created_at", .str fleet.createdAt),
       ("director", .obj [("member_id", .num (Lean.JsonNumber.fromInt director.id)),
-        ("name", .str director.name), ("registered_at", .str director.registeredAt),
+        ("name", .str director.name), ("description", .str director.description),
+        ("status", .str director.status), ("registered_at", .str director.registeredAt),
         ("kind", .str "director"), ("placement", placed), ("runtime", .null)])])
 
 def create (host : CommonHost) (evidence : CreateEvidence) (inv : Invocation) : Execution Nat := do
@@ -1017,6 +1023,18 @@ def execute (host : CommonHost) (evidence : Evidence) (inv : Invocation) : Execu
   | .fleetCreate =>
     let some input := evidence.create | throw (Failure.missingEvidence "fleet create")
     create host input inv
+  | .fleetShow =>
+    let id ← inv.requiredInteger "<FLEET_ID>"
+    let row ← brokerResult (Broker.requireFleet (← get).storage id)
+    if inv.flag "--json" then
+      Cli.emit host (.json (.obj [("fleet_id", .num (Lean.JsonNumber.fromInt id)),
+        ("name", .str row.name), ("created_at", .str row.createdAt),
+        ("deleted_at", row.deletedAt.elim .null Wire.Value.str),
+        ("director_member_id", .num (Lean.JsonNumber.fromInt row.director))]))
+    else
+      Cli.emit host (.text (s!"fleet_id: {id}\nname: {row.name}\ncreated_at: {row.createdAt}" ++
+        row.deletedAt.elim "" (fun stamp => "\ndeleted_at: " ++ stamp)))
+    return 0
   | .fleetDelete => delete host evidence.delete inv
   | .fleetList =>
     let rows ← brokerResult (Broker.listFleets (← get).storage)

@@ -229,7 +229,7 @@ mod tests {
                 "to_member_id": to,
                 "created_at": created,
                 "status_state": "queued",
-                "status_timestamp": created,
+                "status_timestamp": created,"text":body,
             }
         });
         assert_eq!(output, format!("{receipt}\n"));
@@ -244,7 +244,6 @@ mod tests {
         let show = ["message", "show", &id.to_string()];
         receipt["message"]["status_state"] = serde_json::json!("sent");
         receipt["message"]["status_timestamp"] = serde_json::json!(stamp);
-        receipt["message"]["text"] = serde_json::json!(body);
         receipt["message"]["event_id"] = serde_json::Value::Null;
         assert_eq!(
             run(&[&show[..], &["--json"]].concat()),
