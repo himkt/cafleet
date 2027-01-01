@@ -108,7 +108,7 @@ func decodeLifecycleObject(body []byte, names ...string) (map[string]json.RawMes
 }
 
 func decodeLifecycleValue(body []byte, target any) bool {
-	// Rust's JSON decoder represents negative zero as floating point.
+	// The wire format excludes negative zero from integer fields.
 	return len(body) > 0 && jsontext.Value(body).Kind() != 'n' && string(body) != "-0" &&
 		jsonv2.Unmarshal(body, target) == nil
 }

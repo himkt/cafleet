@@ -92,7 +92,7 @@ func LaunchWrapperCandidate(sameExecutable bool, executable string, argv []strin
 }
 
 func hasCafleetBasename(path string) bool {
-	// Rust file_name skips trailing dot components and preserves parent components.
+	// Ignore trailing dot components while preserving parent components.
 	path = strings.TrimRight(path, "/")
 	for strings.HasSuffix(path, "/.") {
 		path = strings.TrimRight(strings.TrimSuffix(path, "/."), "/")

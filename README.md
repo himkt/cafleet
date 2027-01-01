@@ -53,7 +53,7 @@ CAFleet waits for an empty chat editor before inserting a short message or a fet
 
 Follow the [Quickstart](https://www.himkt.dev/cafleet/quickstart) to configure your backend and run your first fleet. Read the [specification](SPEC.md) for the runtime, broker and CLI contracts and [backend terminal behavior](SPEC.md#backend-terminal-behavior) for native editor, delivery and answer handling.
 
-The [contributor guide](https://www.himkt.dev/cafleet/contributing#development) covers building the CLI from source and using the independent Rust terminal library.
+The [contributor guide](https://www.himkt.dev/cafleet/contributing#development) covers building the CLI from source.
 
 ## License
 

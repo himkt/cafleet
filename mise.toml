@@ -7,7 +7,6 @@ config_roots = ["docs"]
 "aqua:pnpm/pnpm" = "12.30.1"
 "core:go" = "1.27.5"
 "core:node" = "26.15.1"
-"core:rust" = { version = "1.101.0", components = ["clippy", "rustfmt"] }
 "github:leanprover/lean4" = "4.37.1"
 
 [tasks.skill-install]
@@ -125,28 +124,3 @@ depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = "go build -trimpath -buildvcs=false -o target/release/cafleet ./cmd/cafleet"
-
-[tasks.rust-test]
-description = "Test the standalone Rust terminal library with default and pty features"
-enable_tools = ["core:rust"]
-run = [
-  "cargo test --locked -p cafleet-terminal",
-  "cargo test --locked -p cafleet-terminal --features pty",
-]
-
-[tasks.rust-lint]
-description = "Lint and check formatting of the standalone Rust terminal library"
-enable_tools = ["core:rust"]
-run = [
-  "cargo clippy --locked -p cafleet-terminal --all-targets -- -D warnings",
-  "cargo clippy --locked -p cafleet-terminal --features pty --all-targets -- -D warnings",
-  "cargo fmt -p cafleet-terminal --check",
-]
-
-[tasks.rust-typecheck]
-description = "Type-check the standalone Rust terminal library with default and pty features"
-enable_tools = ["core:rust"]
-run = [
-  "cargo check --locked -p cafleet-terminal --all-targets",
-  "cargo check --locked -p cafleet-terminal --features pty --all-targets",
-]

@@ -13,8 +13,7 @@ Use real installed clients and the ordinary Go release candidate. A loopback
 provider supplies deterministic tool calls. Each case has its own home, scratch
 files, database and multiplexer server. This checks native rendering and
 CAFleet's response to it. Provider behavior and model quality are outside the
-measurement. The retained `cafleet-terminal` Rust library has its own checks and
-version.
+measurement.
 
 ## Plan and run
 
@@ -74,17 +73,14 @@ version.
    Use the original capture as evidence. Never derive the expected answer from
    the detector under test. Rerun affected cases on the rebuilt binary.
 6. Run `mise //:proof`, `mise //:test`, `mise //:lint` and `mise //:typecheck`, plus
-   `mise //docs:build` for site changes. Run the retained library's checks
-   independently when changing that crate. See the [Rust terminal library
-   commands](../../rules/commands.md#independent-rust-terminal-library).
+   `mise //docs:build` for site changes.
    Report the date, versions, build, per-multiplexer results, gaps and artifact
    locations. A passed replay establishes coverage of the recorded layout only.
 
 ## Live permission arguments
 
-Use the ordinary Go release candidate. The controlled Go startup fixture
-checks the prepared permission segment with a synthetic child. Run the separate
-live comparison against the installed native clients on tmux and herdr.
+Run the ordinary Go release candidate against the installed native clients on
+tmux and herdr.
 
 ```sh
 python3 .claude/skills/cafleet-screen-refresh/record.py --binary /absolute/path/to/checkout/target/release/cafleet --results /absolute/path/to/new/report-directory --form permission-argv --jobs 1

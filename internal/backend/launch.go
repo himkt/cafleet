@@ -241,7 +241,7 @@ func backendLossyUTF8(data []byte) string {
 	for len(data) != 0 {
 		r, size := utf8.DecodeRune(data)
 		if r == utf8.RuneError && size == 1 {
-			// Rust replaces the valid prefix of a malformed sequence as a unit.
+			// Emit one replacement character for the valid prefix of a malformed sequence.
 			for size < len(data) && !utf8.FullRune(data[:size]) {
 				size++
 			}

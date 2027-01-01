@@ -251,7 +251,7 @@ func removeAssetTarget(path string) error {
 	return os.Remove(path)
 }
 
-// Creating the leaf first preserves the filesystem error reported by Rust.
+// Try the leaf first to preserve its filesystem error.
 func makeAssetDirs(path string) error {
 	if path == "" {
 		return nil

@@ -610,7 +610,7 @@ private def checkAgentReceive : IO Unit := do
   let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
     [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
-    ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
+    ⟨"go test", ["go", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let capture : Agent.OperationObservation := ⟨binding, 8, .authorizedCapture "capture-1" 55, facts⟩
   let live : Agent.HostEvidence := { host with
     inspection := some r#"{"request":{"output_seq":55}}"#
@@ -621,7 +621,7 @@ private def checkAgentReceive : IO Unit := do
   expectDecision "Agent.observedOperation: a capture at an older sequence supplies no evidence"
     (Agent.observedOperation stale event binding facts) none
   expectDecision "Agent.observedOperation: matching binding cannot substitute different argv evidence"
-    (Agent.observedOperation live event binding { facts with arguments := ["cargo", "build"] }) none
+    (Agent.observedOperation live event binding { facts with arguments := ["go", "build"] }) none
   let stalledRef := r#"{"event_id":27,"run_id":9,"kind":"input_delivery_stalled","member_id":8,"fleet_id":3,"director_member_id":11"#
   for (label, input, blocker, inspection) in [
       ("held composer", "5", "null", ["cafleet", "member", "capture", "8", "--json"]),

@@ -128,7 +128,7 @@ func (identity Identity) CanonicalPath() string {
 	return identity.path
 }
 
-// CanonicalJSON uses the field order and literal encoding of Rust's database identity.
+// CanonicalJSON preserves the database identity field order and literal encoding.
 func (identity Identity) CanonicalJSON() ([]byte, error) {
 	if err := validateIdentityFields(identity.path, identity.InstanceID); err != nil {
 		return nil, err

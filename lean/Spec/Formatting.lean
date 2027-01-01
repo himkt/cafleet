@@ -180,7 +180,7 @@ def stripAnsi (text : String) : String := Id.run do
       carriageReturn := false
   return out ++ line
 
--- Inclusive ranges from Rust's Unicode debug classification, Unicode 18.0.0.
+-- Inclusive ranges for debug formatting, Unicode 18.0.0.
 private def quotedRanges : Array (Nat × Nat) := #[
   (0x1, 0x8), (0xb, 0xc), (0xe, 0x1f), (0x7f, 0xa0),
   (0xad, 0xad), (0x300, 0x36f), (0x378, 0x379), (0x380, 0x383),

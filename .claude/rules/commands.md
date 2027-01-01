@@ -12,10 +12,6 @@ Run `mise //:test` for Go tests and select deterministic package tests for focus
 
 Keep screen modeling behind `internal/screen` and terminal input classification, PTYs and attached terminal operations behind `internal/terminal`. Keep process identity, child supervision and runner scheduling in their owning packages.
 
-## Independent Rust terminal library
-
-Use the pinned Rust toolchain to check [`cafleet-terminal`](../../crates/cafleet-terminal/Cargo.toml). On Unix, `mise //:rust-test` tests both the portable default features and the `pty` feature. Run `mise //:rust-lint` and `mise //:rust-typecheck` from the root Cargo workspace with its lockfile.
-
 ## Proofs and documentation
 
 Run `mise //:proof` after changing `SPEC.md` or Lean sources. The task builds the `Spec` library with warnings treated as errors and checks the module graph, required theorem types and axiom dependencies. Import every module through `lean/Spec.lean` and keep imports acyclic. Check guide links and affected inbound anchors when editing `SPEC.md`. Check the corresponding Go behavior as described in [Proofs and runtime tests](../../docs/docs/contributing.md#proofs-and-runtime-tests).

@@ -100,7 +100,7 @@ summaries within 80 codepoints and leave file lists to the Director's Git checks
    for denied writes.
 6. Scanners verify their slice's diff against approved rows and report results.
    The Director requests the [second review](#review-gates) and ensures the
-   [Rust validation tasks](../../rules/commands.md) pass.
+   [project validation tasks](../../rules/commands.md) pass.
 7. After approval and verification, the Director reports the applied diff
    and Observations, keeps the merged artifact as the audit record,
    commits only on user request and follows

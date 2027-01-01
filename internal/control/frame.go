@@ -16,7 +16,6 @@ import (
 
 const maxFrameBody = 65_536
 
-// Match the nesting limit of the Rust serde_json decoder.
 const maxJSONDepth = 127
 
 var (

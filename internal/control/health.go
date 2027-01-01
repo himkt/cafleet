@@ -155,7 +155,7 @@ func decodeOrderedHealth(raw []byte, destination any, names string) bool {
 			return false
 		}
 		value, err := decoder.ReadValue()
-		// serde_json represents -0 as floating point, which the integer health fields reject.
+		// The wire format excludes negative zero from integer fields.
 		if err != nil || !nullable && value.Kind() == 'n' || bytes.Equal(value, []byte("-0")) {
 			return false
 		}

@@ -8,7 +8,7 @@ Load relevant skills through the executing backend's supported loader. Assigned 
 
 ## Project: CAFleet
 
-CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The Go CLI embeds its SQLite schema from `assets/schema.sql` and its shipped data from `assets/`. The root Cargo workspace maintains [`cafleet-terminal`](crates/cafleet-terminal/Cargo.toml) as an independent Rust library for path and Git consumers. Start at [the specification guide](SPEC.md) for operations, observable guarantees and their Lean contracts. The documentation site has its own build process.
+CAFleet multiplexes coding-agent sessions and coordinates them through durable point-to-point messages. The Go CLI embeds its SQLite schema from `assets/schema.sql` and its shipped data from `assets/`. Start at [the specification guide](SPEC.md) for operations, observable guarantees and their Lean contracts. The documentation site has its own build process.
 
 ## Commands
 

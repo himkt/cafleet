@@ -43,7 +43,7 @@ func lossyArgument(arg []byte) string {
 }
 
 func malformedUTF8Width(data []byte) int {
-	// Rust replaces a malformed sequence's valid prefix with one U+FFFD.
+	// Emit one replacement character for the valid prefix of a malformed sequence.
 	for length := 1; length <= min(len(data), utf8.UTFMax); length++ {
 		if utf8.FullRune(data[:length]) {
 			return max(1, length-1)

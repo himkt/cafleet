@@ -162,7 +162,7 @@ func (m *Model) combine(r rune) {
 		cell.Wide = true
 		if g.cursor.col == g.cols {
 			g.wrap(1, false)
-			// Resolve the original coordinates after scrolling, as vt100 does.
+			// Resolve the original coordinates after scrolling.
 			// A promoted cell can remain at the edge of the row that scrolled up.
 			original := &g.lines[position.row].cells[position.col]
 			contents := original.Contents

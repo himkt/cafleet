@@ -7,7 +7,6 @@ Check the presence of required values at the point where the program reads them.
 | Language | Required value |
 |---|---|
 | Go | Check `value, ok := m[key]` when absence matters. Check the error from reads and decoders before using their result. |
-| Rust | Index a map when the key is an invariant. Use `?` for a recoverable error or `.expect(...)` with the reason the value must exist. |
 | TypeScript | Use the declared value for required typed fields. Validate input from outside the type boundary before using it. |
 
 ## Comments
@@ -23,12 +22,6 @@ Keep each test group that detects a distinct material failure or checks behavior
 - Write unit tests with Go's `testing` package in `_test.go` files beside the code that owns the behavior. Keep shared fixtures in the owning package.
 - Use controlled inputs, clocks and in-memory streams to isolate the behavior under test. Assert observable results such as output bytes, returned errors or a change in state.
 - Replay every recording in `assets/conformance/screens/` as described in [Native screen conformance](../../docs/docs/contributing.md#native-screen-conformance). Keep synthetic inputs in the test files.
-
-### Rust terminal library tests
-
-- Keep tests inside the [`cafleet-terminal` crate](../../crates/cafleet-terminal/Cargo.toml). Put each test in the inline `#[cfg(test)] mod tests` of the implementation file that owns its asserted behavior.
-- Keep fixture setup in the owning test module. Place a helper shared across implementation files in an inline `#[cfg(test)]` support module beside the type it builds. Use test-only implementations beside the associated type.
-- Exercise portable behavior with default features and Unix terminal operations with the `pty` feature. Keep real PTY fixture operations within the tests that exercise them.
 
 ## Database schema
 

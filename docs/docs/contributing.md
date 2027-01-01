@@ -8,7 +8,6 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 |---|---|
 | `cmd/cafleet/` | Go CLI entry point |
 | `internal/` | SQLite broker, native runtime, terminal handling, multiplexer adapters and asset generator |
-| `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | Executable SQLite schema, embedded skills, presets and extensions, and native recordings for conformance tests |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
 | `SPEC.md` | Reader guide and database schema |
@@ -46,12 +45,6 @@ Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` for Go CLI changes. 
 The generator in `internal/cmd/genassets` reads `VERSION`, the executable schema in `assets/schema.sql` and the shipped asset roots. It writes deterministic Go source to the ignored `cafleet_generated.go`. Use the build task to regenerate that file before compiling.
 
 Keep Go unit tests in `_test.go` files beside the owning code. Share versioned native screen inputs and keep synthetic fixtures in the owning tests. Use controlled dependencies to check return values, state transitions and output bytes.
-
-### Rust terminal library
-
-Other Rust projects can depend on `cafleet-terminal` by path or from the CAFleet Git repository. The default features provide portable screen observation and input classification. Enable `pty` for terminal I/O on Linux and macOS. The crate's API documentation includes examples for screen observation, low-level PTY I/O and synchronous sessions. Its Cargo package version is maintained independently of the CLI's `VERSION`.
-
-Run `mise //:rust-test` to exercise default features and `pty` with the checked-in Cargo lockfile. Run the library lint and type checks listed in the [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md#independent-rust-terminal-library). Check a standalone consumer outside the workspace for both path and Git dependencies.
 
 ### Proofs and runtime tests
 

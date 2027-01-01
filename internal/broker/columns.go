@@ -44,7 +44,7 @@ func invalidColumnType(stmt *sqlite3.Stmt, column int, kind sqlite3.Datatype) er
 }
 
 func invalidUTF8Column(sequence string, offset, column int) error {
-	// Rust reports the bytes before the first invalid continuation, or one byte
+	// Report the bytes before the first invalid continuation, or one byte
 	// for an invalid lead. A sequence missing its final bytes has no error length.
 	for length := 1; length <= len(sequence); length++ {
 		if utf8.FullRuneInString(sequence[:length]) {
