@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -36,6 +37,7 @@ type measuredText struct {
 	mode                                                                string
 	trailingBlankRows, cursorSuffix                                     int
 	paintedSuffix, uncertainSuffix, unprovenWrap, unreadablePlaceholder bool
+	notification                                                        bool
 }
 
 var pastePlaceholder = regexp.MustCompile(`\[Pasted Content ([0-9]+) chars\]`)
@@ -180,9 +182,10 @@ type payloadRow struct {
 	text                                                            string
 	remaining, paintedRemaining, firstCell, firstWord, cursorSuffix int
 	wrapped, paintedSuffix, uncertainSuffix                         bool
+	fillsWidth, caretAtStart                                        bool
 }
 
-func (r *directorRows) formattedText(backend string, spec editorSpec, edit editorCandidate, scrolled bool) *ComposerText {
+func (r *directorRows) formattedText(backend string, spec editorSpec, edit editorCandidate, scrolled, notification bool) *ComposerText {
 	width := int(r.view.PaintedCols) - 4
 	if backend == "codex" {
 		width++
@@ -196,28 +199,42 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 	if width <= 0 || paintedWidth <= 0 || backend == "opencode" && edit.editable.top == 0 {
 		return nil
 	}
-	var result strings.Builder
-	breaks := make(map[int]TextItem)
-	var previous payloadRow
-	trailing := 0
-	uncertain := false
+	rows := make([]payloadRow, 0, edit.editable.bottom-edit.editable.top)
 	for row := edit.editable.top; row < edit.editable.bottom; row++ {
-		first := row == edit.editable.top
-		payload, ok := r.readPayload(backend, spec, row, width, paintedWidth, first, scrolled, inset)
+		payload, ok := r.readPayload(backend, spec, row, width, paintedWidth, row == edit.editable.top, scrolled, inset)
 		if !ok {
 			return nil
 		}
-		if !first {
+		rows = append(rows, payload)
+	}
+	if notification && backend == "codex" && paintedWidth == width && len(rows) >= 2 {
+		previous, last := rows[len(rows)-2], rows[len(rows)-1]
+		if previous.fillsWidth && last.text == "" && last.caretAtStart && !last.uncertainSuffix {
+			rows = rows[:len(rows)-1]
+		}
+	}
+	var result strings.Builder
+	breaks := make(map[int]TextItem)
+	trailing := 0
+	uncertain := false
+	for i, payload := range rows {
+		if i > 0 {
+			previous := rows[i-1]
 			if previous.text == "" || payload.text == "" {
 				result.WriteByte('\n')
 			} else {
-				wrap := previous.wrapped || backend == "codex" && payload.firstWord > previous.remaining &&
-					(strings.HasSuffix(previous.text, "-") || strings.HasSuffix(previous.text, ":") && strings.HasPrefix(payload.text, "{"))
-				breaks[result.Len()] = TextItem{Break: true, join: &rowJoin{previous.remaining, previous.paintedRemaining, payload.firstCell, payload.firstWord, wrap}}
+				wrap, wordWidth := previous.wrapped, payload.firstWord
+				if backend == "codex" {
+					boundary, measuredWidth := codexWordBoundary(previous.text, payload.text, wordWidth, notification)
+					wordWidth = measuredWidth
+					wrap = wrap || boundary && wordWidth > previous.remaining
+				} else if backend == "claude" && notification && paintedWidth == width {
+					wrap = wrap || payload.firstCell > max(0, previous.remaining-1)
+				}
+				breaks[result.Len()] = TextItem{Break: true, join: &rowJoin{previous.remaining, previous.paintedRemaining, payload.firstCell, wordWidth, wrap}}
 			}
 		}
 		result.WriteString(payload.text)
-		previous = payload
 		uncertain = uncertain || payload.uncertainSuffix
 		if payload.text == "" {
 			trailing++
@@ -226,14 +243,45 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 		}
 	}
 	joined := result.String()
+	unprovenWrap := paintedWidth < width && len(rows) > 1
+	if notification && !notificationDraftVisible(backend, rows, edit.clipped || scrolled, unprovenWrap) {
+		return nil
+	}
 	visible := []Segment{{Kind: "text", Items: appendTextItems(nil, joined, 0, breaks)}}
 	collapsed, ok := composerSegments(joined, breaks, backend == "codex")
 	mode := "!"
+	last := rows[len(rows)-1]
 	return &ComposerText{ModePrefix: &mode, clipped: edit.clipped, scrolled: scrolled, measured: &measuredText{
-		mode: edit.mode, visible: visible, collapsed: collapsed, trailingBlankRows: min(trailing, int(edit.editable.bottom-edit.editable.top)-1),
-		cursorSuffix: previous.cursorSuffix, paintedSuffix: previous.paintedSuffix, uncertainSuffix: uncertain,
-		unprovenWrap: paintedWidth < width && edit.editable.bottom-edit.editable.top > 1, unreadablePlaceholder: !ok,
+		mode: edit.mode, visible: visible, collapsed: collapsed, trailingBlankRows: min(trailing, len(rows)-1),
+		cursorSuffix: last.cursorSuffix, paintedSuffix: last.paintedSuffix, uncertainSuffix: uncertain,
+		unprovenWrap: unprovenWrap, unreadablePlaceholder: !ok, notification: notification,
 	}}
+}
+
+func notificationDraftVisible(backend string, rows []payloadRow, clipped, unprovenWrap bool) bool {
+	var hasText bool
+	for i, row := range rows {
+		if i > 0 {
+			previous := rows[i-1]
+			if unprovenWrap || previous.text != "" && row.text != "" && !previous.wrapped {
+				return false
+			}
+			hasText = hasText || previous.text == "" || row.text == ""
+		}
+		visible, opaque := row.text, false
+		if backend == "codex" {
+			visible, _, opaque = strings.Cut(visible, "[Pasted ")
+		}
+		if text := strings.TrimLeftFunc(visible, unicode.IsSpace); text != "" {
+			return text[0] != '/' && text[0] != '!'
+		}
+		if opaque || row.uncertainSuffix {
+			return false
+		}
+		hasText = hasText || visible != ""
+	}
+	last := rows[len(rows)-1]
+	return hasText && !clipped && !unprovenWrap && last.paintedRemaining > 0 && !last.wrapped
 }
 
 func (r *directorRows) insetPadding(edit regionBounds) *cellStyle {
@@ -353,6 +401,8 @@ func (r *directorRows) readPayload(backend string, spec editorSpec, row uint16, 
 		paintedRemaining: max(0, payloadStart+paintedWidth-provenEnd), firstCell: firstCell,
 		firstWord: column(wordStart+len(word)) - column(wordStart), cursorSuffix: max(0, cursorEnd-styledEnd),
 		wrapped: r.view.Screen.Wrapped[row], paintedSuffix: styledEnd > renderedEnd, uncertainSuffix: uncertain,
+		fillsWidth:   renderedEnd == payloadStart+width,
+		caretAtStart: r.view.CursorKnown && r.view.Screen.CursorRow == row && cursorCol == payloadStart,
 	}, true
 }
 
@@ -398,10 +448,13 @@ func (text *ComposerText) compareMeasured(chunks []string, literal []rune, start
 		if partial(m.visible, false) || partial(m.collapsed, false) {
 			return "partial"
 		}
-		if m.unreadablePlaceholder || m.unprovenWrap && (partial(m.visible, true) || partial(m.collapsed, true)) {
+		if m.notification || m.unreadablePlaceholder || m.unprovenWrap && (partial(m.visible, true) || partial(m.collapsed, true)) {
 			return "unreadable"
 		}
 		return "contradicts"
+	}
+	if m.notification && (m.uncertainSuffix || m.unprovenWrap) {
+		return "unreadable"
 	}
 	for _, segments := range [][]Segment{m.visible, m.collapsed} {
 		if complete(segments, literal, 0, false) {
@@ -417,11 +470,14 @@ func (text *ComposerText) compareMeasured(chunks []string, literal []rune, start
 			return "unreadable"
 		}
 	}
+	if m.notification && (partial(m.visible, false) || partial(m.collapsed, false)) {
+		return "partial"
+	}
 	plain := len(literal)
 	for plain > 0 && literal[plain-1] == ' ' {
 		plain--
 	}
-	if m.unreadablePlaceholder || !m.paintedSuffix && plain < len(literal) && complete(m.visible, literal[:plain], m.cursorSuffix, false) {
+	if m.unreadablePlaceholder || m.notification && m.trailingBlankRows > 0 || !m.paintedSuffix && plain < len(literal) && complete(m.visible, literal[:plain], m.cursorSuffix, false) {
 		return "unreadable"
 	}
 	return "contradicts"

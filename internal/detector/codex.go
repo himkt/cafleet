@@ -6,9 +6,26 @@ import (
 	"unicode"
 
 	"github.com/himkt/cafleet/internal/screen"
+	"github.com/rivo/uniseg"
 )
 
 const codexModalTailRows = 24
+
+func codexWordBoundary(previous, next string, wordWidth int, notification bool) (bool, int) {
+	boundary := strings.HasSuffix(previous, "-") || strings.HasSuffix(previous, ":") && strings.HasPrefix(next, "{")
+	if !notification {
+		return boundary, wordWidth
+	}
+	boundary = boundary || strings.HasSuffix(previous, "/") || strings.HasSuffix(previous, ":") && strings.HasPrefix(next, "[")
+	joined := previous + next
+	for rest, state := joined, -1; !boundary && len(rest) > len(next); {
+		_, remaining, _, nextState := uniseg.FirstLineSegmentInString(rest, state)
+		boundary = len(remaining) == len(next)
+		rest, state = remaining, nextState
+	}
+	first, _, _, _ := uniseg.FirstLineSegmentInString(next, -1)
+	return boundary, max(wordWidth, textWidth(strings.Trim(first, " ")))
+}
 
 func codexVisibleRowsCap(rows uint16) int { return max(0, min(int(rows), max(8, int(rows)*2/3))-2) }
 

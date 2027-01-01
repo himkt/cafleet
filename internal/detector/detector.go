@@ -83,6 +83,7 @@ func newNativeMatch(id string, priority int, kind string, r formRegion) *nativeM
 
 type editorSpec struct {
 	maxRows                                       uint16
+	minRows, minCols                              uint16
 	prompt, idle, firstPrefix, continuationPrefix *regexp.Regexp
 	scrollMarker, footer                          *regexp.Regexp
 	footerRows                                    uint16
@@ -102,6 +103,7 @@ func openCodeSuggestion(cell screen.Cell) bool {
 
 var editorSpecs = map[string]editorSpec{
 	"claude": {
+		minRows: 9, minCols: 80,
 		maxRows: 60, prompt: regexp.MustCompile(`^❯\x{a0}`), idle: regexp.MustCompile(`^❯\x{a0} *$`),
 		firstPrefix: regexp.MustCompile(`^[❯!]\x{a0}`), continuationPrefix: regexp.MustCompile(`^  `),
 		scrollMarker: regexp.MustCompile(`^─+ ↑ [0-9]+ more ─.*$`),
@@ -109,6 +111,7 @@ var editorSpecs = map[string]editorSpec{
 		draftMatch: claudeDraftMatch, answerRules: claudeAnswerRules,
 	},
 	"codex": {
+		minRows: 5, minCols: 40,
 		maxRows: 40, prompt: regexp.MustCompile(`^› `), idle: regexp.MustCompile(`^›  *$`),
 		firstPrefix: regexp.MustCompile(`^[›!] `), continuationPrefix: regexp.MustCompile(`^  `),
 		scrollMarker: regexp.MustCompile(` *[↑↓]$`), screen: alternateScreen,
@@ -116,6 +119,7 @@ var editorSpecs = map[string]editorSpec{
 		draftMatch: codexDraftMatch, answerRules: codexAnswerRules,
 	},
 	"opencode": {
+		minRows: 4, minCols: 40,
 		maxRows: 40, prompt: regexp.MustCompile(`^┃ `), idle: regexp.MustCompile(`^┃  *$`),
 		firstPrefix: regexp.MustCompile(`^┃ `), continuationPrefix: regexp.MustCompile(`^┃ `),
 		footer: opencodeChatFooter, footerRows: 3,
@@ -315,6 +319,16 @@ func (spec editorSpec) emptyMatches(view View, backend string) []nativeMatch {
 }
 
 func InspectComposer(backend string, view View, ctx ComposerContext) (ComposerInspection, error) {
+	return inspectComposer(backend, view, ctx, nil)
+}
+
+func CompareNotification(backend string, view View, source, literal string) (string, error) {
+	ctx := ComposerContext{Source: source, Phase: "pre_submit", Operation: "prompt", FitCols: view.Screen.Cols}
+	inspection, err := inspectComposer(backend, view, ctx, &literal)
+	return inspection.Comparison, err
+}
+
+func inspectComposer(backend string, view View, ctx ComposerContext, notification *string) (ComposerInspection, error) {
 	spec, err := checkedEditor(backend, view)
 	if err != nil {
 		return ComposerInspection{}, err
@@ -347,7 +361,7 @@ func InspectComposer(backend string, view View, ctx ComposerContext) (ComposerIn
 	if backend == "claude" && r.claudeCompetingPrompt(edit.editable, edit.clipped) {
 		return result, nil
 	}
-	return r.inspectEditor(backend, spec, ctx, result, edit, interaction, menu), nil
+	return r.inspectEditor(backend, spec, ctx, result, edit, interaction, menu, notification), nil
 }
 
 func (r *directorRows) backendEditors(backend string, spec editorSpec, checkPartial bool) (bool, []editorCandidate) {
@@ -363,7 +377,7 @@ func (r *directorRows) backendEditors(backend string, spec editorSpec, checkPart
 	}
 }
 
-func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx ComposerContext, result ComposerInspection, edit editorCandidate, interaction regionBounds, menu bool) ComposerInspection {
+func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx ComposerContext, result ComposerInspection, edit editorCandidate, interaction regionBounds, menu bool, notification *string) ComposerInspection {
 	top, bottom := edit.editable.top, edit.editable.bottom
 	result.Clipped = edit.clipped
 	result.Scrolled = edit.clipped && backend == "claude"
@@ -412,9 +426,14 @@ func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx Compos
 	if ctx.ExpectedChunks != nil {
 		result.Fits = r.literalFits(backend, ctx, edit)
 		if draft && (edit.mode == chatMode || comparingShell) {
-			if text := r.formattedText(backend, spec, edit, result.Scrolled); text != nil {
+			if text := r.formattedText(backend, spec, edit, result.Scrolled, false); text != nil {
 				result.Comparison = text.Compare(ctx.ExpectedChunks)
 			}
+		}
+	}
+	if notification != nil && draft && r.notificationEditor(backend, spec, edit, result.Guard) {
+		if text := r.formattedText(backend, spec, edit, result.Scrolled, true); text != nil {
+			result.Comparison = text.Compare([]string{*notification})
 		}
 	}
 	if result.Guard == "clear" {
@@ -437,6 +456,32 @@ func (r *directorRows) inspectEditor(backend string, spec editorSpec, ctx Compos
 		}
 	}
 	return result
+}
+
+func (r *directorRows) notificationEditor(backend string, spec editorSpec, edit editorCandidate, guard string) bool {
+	screen := r.view.Screen
+	if (guard != "clear" && guard != "queue") || edit.mode != chatMode || !r.view.CursorKnown ||
+		!r.cursorInside(edit.editable) || screen.Rows < spec.minRows || screen.Cols < spec.minCols {
+		return false
+	}
+	switch backend {
+	case "codex":
+		if !r.codexPrompt(edit.editable.top) {
+			return false
+		}
+		for row := edit.editable.top; row < edit.editable.bottom; row++ {
+			if r.scrollArrow(row) == "↑" {
+				return false
+			}
+		}
+		return true
+	case "claude":
+		return !edit.clipped
+	case "opencode":
+		return edit.editable.bottom-edit.editable.top <= 5
+	default:
+		panic("unregistered detector backend")
+	}
 }
 
 func (r *directorRows) literalFits(backend string, ctx ComposerContext, edit editorCandidate) bool {
