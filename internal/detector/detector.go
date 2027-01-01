@@ -219,27 +219,40 @@ func Observe(backend string, view View) (Observation, error) {
 }
 
 func MatchAnswers(backend string, view View, observed Observation) (map[string]AnswerMatch, error) {
+	answers, _, err := matchAnswers(backend, view, observed)
+	return answers, err
+}
+
+func MatchAnswersWithRegion(backend string, view View, observed Observation) (map[string]AnswerMatch, *PermissionRegion, error) {
+	answers, bounds, err := matchAnswers(backend, view, observed)
+	if err != nil || len(answers) == 0 {
+		return answers, nil, err
+	}
+	return answers, capturePermissionRegion(view, bounds, observed.RuleID), nil
+}
+
+func matchAnswers(backend string, view View, observed Observation) (map[string]AnswerMatch, regionBounds, error) {
 	spec, err := checkedEditor(backend, view)
 	if err != nil {
-		return nil, err
+		return nil, regionBounds{}, err
 	}
 	result := make(map[string]AnswerMatch)
 	rules := spec.answerRules(observed.RuleID)
 	if observed.MatchEvidence != "complete" || len(rules) == 0 {
-		return result, nil
+		return result, regionBounds{}, nil
 	}
 	matches := spec.interactions(view)
-	live, _ := reduceMatches(view, matches)
+	live, region := reduceMatches(view, matches)
 	if live.MatchEvidence != observed.MatchEvidence || live.RuleID != observed.RuleID || live.Kind != observed.Kind ||
 		!equalOperation(live.Operation, observed.Operation) || !slices.Equal(live.Choices, observed.Choices) {
-		return result, nil
+		return result, regionBounds{}, nil
 	}
 	for _, match := range matches {
-		if match.id != observed.RuleID {
+		if match.id != observed.RuleID || match.region != region {
 			continue
 		}
 		if match.focus == nil {
-			return nil, fmt.Errorf("answerable form %s has no focus anchor", match.id)
+			return nil, regionBounds{}, fmt.Errorf("answerable form %s has no focus anchor", match.id)
 		}
 		answer := AnswerMatch{
 			FocusedChoiceID: focusedChoice(view, match),
@@ -253,7 +266,7 @@ func MatchAnswers(backend string, view View, observed Observation) (map[string]A
 		}
 		break
 	}
-	return result, nil
+	return result, region, nil
 }
 
 func focusedChoice(view View, match nativeMatch) *string {
