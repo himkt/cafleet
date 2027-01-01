@@ -136,6 +136,7 @@ func TestDeliveryStallPublishesBlockerAndRetriesInOrder(t *testing.T) {
 	trackDeliveryStall(t, f, quiet)
 	f.until(t, func() bool { return f.native.output.bytes == "abcnext" })
 	f.paintComposer("next")
+	f.now = f.now.Add(time.Second)
 	f.until(t, func() bool { return f.native.output.bytes == "abcnext\r" })
 	f.paintComposer("")
 	f.until(t, func() bool { return f.input(t, following.OperationKey).State == "accepted" })

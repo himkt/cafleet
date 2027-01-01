@@ -50,6 +50,7 @@ func TestSubmissionEvidenceTransientClearDoesNotConfirmRetainedDraft(t *testing.
 func TestSubmissionEvidenceManualEditBeforeEnterIsPartialLiteralMismatch(t *testing.T) {
 	f := startEvidenceSubmission(t)
 	f.paintComposer(evidenceLiteral)
+	f.now = f.now.Add(time.Second)
 	turn := f.turn(t)
 	f.outer.queue("x")
 	reply, err := f.coordinator.Advance(turn, f.deadline())
@@ -85,6 +86,7 @@ func TestSubmissionEvidenceNewPermissionRequiresDisjointVerifiedEditor(t *testin
 			f := startEvidenceSubmission(t)
 			observer := newEvidenceObserver(t, f)
 			f.paintComposer(evidenceLiteral)
+			f.now = f.now.Add(time.Second)
 			for range 8 {
 				if f.native.output.bytes == evidenceLiteral+"\r" {
 					break
@@ -139,6 +141,7 @@ func startEvidenceSubmission(t *testing.T) *coordinatorFixture {
 func pressEvidenceEnter(t *testing.T, f *coordinatorFixture) {
 	t.Helper()
 	f.paintComposer(evidenceLiteral)
+	f.now = f.now.Add(time.Second)
 	f.until(t, func() bool { return f.native.output.bytes == evidenceLiteral+"\r" })
 	assertEvidencePending(t, f, nil, evidenceLiteral+"\r")
 }
