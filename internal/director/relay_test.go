@@ -1,0 +1,305 @@
+//go:build darwin || linux
+
+package director
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/himkt/cafleet/internal/broker"
+	"github.com/himkt/cafleet/internal/detector"
+	"github.com/himkt/cafleet/internal/lifecycle"
+	"github.com/himkt/cafleet/internal/screen"
+	"github.com/himkt/cafleet/internal/storage"
+	"github.com/ncruces/go-sqlite3"
+)
+
+func TestDirectorRelayAttachesAfterFreshObservationAndCommitsBeforeEnter(t *testing.T) {
+	conn, attachment := newRelayTestRegistry(t)
+	first := relayTestSend(t, conn, "first")
+	second := relayTestSend(t, conn, "second")
+	literal := relayTestLiteral(first)
+	stage := "\x1b[200~" + literal + "\x1b[201~"
+	start := time.Now()
+	stale := relayTestObservation(t, 1, "")
+	stale.Current = false
+	empty := relayTestObservation(t, 2, "")
+	matching := relayTestObservation(t, 3, literal)
+	fixture := &relayTestHost{}
+	fixture.ticks = []func() RelayTick{
+		func() RelayTick { return RelayTick{Now: start, Observation: stale, Attachment: attachment} },
+		func() RelayTick {
+			relayTestSessionCount(t, conn, "0")
+			relayTestMessageState(t, conn, first.MessageID, "queued")
+			return RelayTick{Now: start.Add(20 * time.Millisecond), Observation: empty, Attachment: attachment}
+		},
+		func() RelayTick {
+			relayTestSessionCount(t, conn, "1")
+			relayTestBind(t, conn, attachment.Native.PID)
+			return RelayTick{Now: start.Add(250 * time.Millisecond), Observation: empty}
+		},
+		func() RelayTick {
+			relayTestMessageState(t, conn, first.MessageID, "sent")
+			relayTestMessageState(t, conn, second.MessageID, "queued")
+			if got := sessionTestScalar(t, conn, "SELECT coalesce(rows || 'x' || columns,'') FROM director_sessions"); got != "26x180" {
+				t.Fatalf("persisted Director geometry = %q, want fresh 26x180 screen", got)
+			}
+			return RelayTick{Now: start.Add(350 * time.Millisecond), Observation: matching, ResizePending: true}
+		},
+		func() RelayTick {
+			if got := strings.Join(fixture.writes, ""); got != stage {
+				t.Fatalf("child bytes while resize is pending = %q, want only %q", got, stage)
+			}
+			return RelayTick{Now: start.Add(450 * time.Millisecond), Observation: relayTestObservation(t, 4, literal)}
+		},
+		func() RelayTick {
+			return RelayTick{Now: start.Add(550 * time.Millisecond), Observation: relayTestObservation(t, 5, ""),
+				NativeExit: &lifecycle.ChildExit{Kind: lifecycle.ChildExitCode, Value: 23}, OuterEOF: true}
+		},
+	}
+	fixture.onWrite = func(data []byte) {
+		if strings.ContainsRune(string(data), '\r') {
+			relayTestMessageState(t, conn, first.MessageID, "sent")
+		}
+	}
+	if status, err := RunRelay(fixture); err != nil || status != 23 {
+		t.Fatalf("relay exit = %d, %v; want child status 23 despite simultaneous EOF", status, err)
+	}
+	if got := strings.Join(fixture.writes, ""); got != stage+"\r" {
+		t.Fatalf("child writes = %q; want one framed notification and one separate Enter", fixture.writes)
+	}
+	if len(fixture.diagnostics) != 1 || !strings.Contains(fixture.diagnostics[0], "fleet create requires an interactive chat editor") {
+		t.Fatalf("stale attachment diagnostic = %q", fixture.diagnostics)
+	}
+	if !slices.Equal(fixture.cleanup, []string{"drain", "shutdown", "restore"}) || !fixture.drainUntil.Equal(start.Add(800*time.Millisecond)) {
+		t.Fatalf("exit cleanup = %q; drain budget ends at %v", fixture.cleanup, fixture.drainUntil)
+	}
+	relayTestSessionCount(t, conn, "0")
+	relayTestMessageState(t, conn, first.MessageID, "sent")
+	relayTestMessageState(t, conn, second.MessageID, "queued")
+}
+
+func TestDirectorRelayDoesNotSubmitAfterManualEditorInput(t *testing.T) {
+	conn, attachment := newRelayTestRegistry(t)
+	msg := relayTestSend(t, conn, "manual input wins")
+	literal := relayTestLiteral(msg)
+	start := time.Now()
+	empty := relayTestObservation(t, 1, "")
+	fixture := &relayTestHost{ticks: []func() RelayTick{
+		func() RelayTick { return RelayTick{Now: start, Observation: empty, Attachment: attachment} },
+		func() RelayTick {
+			relayTestBind(t, conn, attachment.Native.PID)
+			return RelayTick{Now: start.Add(250 * time.Millisecond), Observation: empty}
+		},
+		func() RelayTick {
+			return RelayTick{Now: start.Add(350 * time.Millisecond), Observation: relayTestObservation(t, 2, literal), EditorInput: true}
+		},
+		func() RelayTick {
+			return RelayTick{Now: start.Add(450 * time.Millisecond), Observation: relayTestObservation(t, 3, literal)}
+		},
+		func() RelayTick { return RelayTick{Now: start.Add(time.Second), Terminating: true} },
+	}}
+	if status, err := RunRelay(fixture); err != nil || status != 1 {
+		t.Fatalf("stopped relay = %d, %v; want status 1 without native exit", status, err)
+	}
+	if got := strings.Join(fixture.writes, ""); got != "\x1b[200~"+literal+"\x1b[201~" {
+		t.Fatalf("manual input must disarm Enter without replaying the literal: %q", fixture.writes)
+	}
+	relayTestSessionCount(t, conn, "0")
+	relayTestMessageState(t, conn, msg.MessageID, "sent")
+}
+
+func TestDirectorRelayOuterEOFRetiresOnlyReservedHeadAndRemovesSession(t *testing.T) {
+	conn, attachment := newRelayTestRegistry(t)
+	reserved := relayTestSend(t, conn, "outstanding reservation")
+	following := relayTestSend(t, conn, "leave this queued")
+	start := time.Now()
+	const reservation = "2026-12-19T12:00:00.000000+00:00"
+	fixture := &relayTestHost{ticks: []func() RelayTick{
+		func() RelayTick {
+			return RelayTick{Now: start, Observation: relayTestObservation(t, 1, ""), Attachment: attachment}
+		},
+		func() RelayTick {
+			relayTestBind(t, conn, attachment.Native.PID)
+			sessionTestExec(t, conn, fmt.Sprintf("UPDATE messages SET preview_reserved_at=%s WHERE message_id=%d", sqlite3.Quote(reservation), reserved.MessageID))
+			return RelayTick{Now: start.Add(time.Second), OuterEOF: true, Observation: relayTestObservation(t, 2, "")}
+		},
+	}}
+	if status, err := RunRelay(fixture); err != nil || status != 1 {
+		t.Fatalf("outer EOF = %d, %v; want status 1 without native exit", status, err)
+	}
+	if len(fixture.writes) != 0 || !slices.Equal(fixture.cleanup, []string{"shutdown", "restore"}) {
+		t.Fatalf("outer EOF wrote child bytes %q or skipped cleanup %q", fixture.writes, fixture.cleanup)
+	}
+	relayTestSessionCount(t, conn, "0")
+	msg, err := broker.GetMessage(conn, reserved.MessageID)
+	if err != nil || msg.StatusState != "uncertain" || msg.StatusTimestamp != reservation {
+		t.Fatalf("reserved head = %+v, %v; want uncertain at %s", msg, err, reservation)
+	}
+	relayTestMessageState(t, conn, following.MessageID, "queued")
+	if got := sessionTestScalar(t, conn, "SELECT count(*) FROM messages WHERE preview_reserved_at IS NOT NULL"); got != "0" {
+		t.Fatalf("session teardown retained %s reservations", got)
+	}
+	if got := sessionTestScalar(t, conn, "SELECT count(*) FROM fleets WHERE deleted_at IS NULL"); got != "1" {
+		t.Fatalf("session teardown changed fleet history: %s live fleet rows", got)
+	}
+}
+
+func TestDirectorRelayWithoutRegistrationDrainsNativeExitAndRestoresOnFailure(t *testing.T) {
+	for _, cleanupErr := range []error{nil, errors.New("injected shutdown failure")} {
+		start := time.Now()
+		fixture := &relayTestHost{shutdownErr: cleanupErr, ticks: []func() RelayTick{
+			func() RelayTick { return RelayTick{Now: start, Observation: relayTestObservation(t, 1, "")} },
+			func() RelayTick {
+				return RelayTick{Now: start.Add(time.Second), ChildEOF: true,
+					NativeExit: &lifecycle.ChildExit{Kind: lifecycle.ChildExitSignal, Value: int32(syscall.SIGTERM)}}
+			},
+		}}
+		status, err := RunRelay(fixture)
+		if cleanupErr == nil {
+			if err != nil || status != 128+int(syscall.SIGTERM) {
+				t.Fatalf("native signal exit = %d, %v", status, err)
+			}
+		} else if !errors.Is(err, cleanupErr) {
+			t.Fatalf("cleanup failure = %v, want %v", err, cleanupErr)
+		}
+		if len(fixture.writes) != 0 || !slices.Equal(fixture.cleanup, []string{"drain", "shutdown", "restore"}) || fixture.next != 2 {
+			t.Fatalf("relay-only writes %q, cleanup %q, tick count %d", fixture.writes, fixture.cleanup, fixture.next)
+		}
+	}
+}
+
+type relayTestHost struct {
+	ticks               []func() RelayTick
+	next                int
+	writes, diagnostics []string
+	cleanup             []string
+	drainUntil          time.Time
+	shutdownErr         error
+	onWrite             func([]byte)
+}
+
+func (host *relayTestHost) Next() (RelayTick, error) {
+	if host.next >= len(host.ticks) {
+		return RelayTick{}, io.ErrUnexpectedEOF
+	}
+	step := host.ticks[host.next]
+	host.next++
+	return step(), nil
+}
+
+func (host *relayTestHost) WriteChild(data []byte) (int, error) {
+	host.writes = append(host.writes, string(data))
+	if host.onWrite != nil {
+		host.onWrite(data)
+	}
+	return len(data), nil
+}
+
+func (host *relayTestHost) DrainAfterExit(deadline time.Time) error {
+	host.cleanup = append(host.cleanup, "drain")
+	host.drainUntil = deadline
+	return nil
+}
+
+func (host *relayTestHost) Shutdown() error {
+	host.cleanup = append(host.cleanup, "shutdown")
+	return host.shutdownErr
+}
+
+func (host *relayTestHost) RestoreTerminal() error {
+	host.cleanup = append(host.cleanup, "restore")
+	return nil
+}
+
+func (host *relayTestHost) Diagnostic(text string) { host.diagnostics = append(host.diagnostics, text) }
+
+func newRelayTestRegistry(t *testing.T) (*sqlite3.Conn, *RelayAttachment) {
+	t.Helper()
+	conn, _ := sessionTestDB(t)
+	sessionTestInsertFleet(t, conn)
+	sessionTestExec(t, conn, `INSERT INTO members (member_id,fleet_id,name,status,registered_at)
+		VALUES (11,1,'sender','active','2026-12-19T12:00:00.000000+00:00')`)
+	identity, err := storage.ReadIdentity(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn, &RelayAttachment{
+		Conn: conn, Database: identity, Agent: "codex", Version: "0.177.4", Native: sessionTestChild(t).identity,
+		Server: sessionTestServer(), Context: sessionTestContext(),
+	}
+}
+
+func relayTestBind(t *testing.T, conn *sqlite3.Conn, nativePID int) {
+	t.Helper()
+	session, fleet, err := ReadSession(conn, sessionTestIdentity(t, os.Getpid()))
+	if err != nil || session == nil || session.Native == nil || session.Native.PID != nativePID || fleet != nil {
+		t.Fatalf("expected published unbound relay session: %+v, %v, %v", session, fleet, err)
+	}
+	tx, err := conn.BeginImmediate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := (Registration{Session: session}).Bind(conn, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func relayTestSend(t *testing.T, conn *sqlite3.Conn, text string) broker.Message {
+	t.Helper()
+	message, err := broker.SendMessage(conn, 11, 10, text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return message
+}
+
+func relayTestLiteral(message broker.Message) string {
+	return fmt.Sprintf("[cafleet #%d from #%d] resume your work if something was running | body: %s", message.MessageID, message.FromMemberID, message.Text)
+}
+
+func relayTestSessionCount(t *testing.T, conn *sqlite3.Conn, want string) {
+	t.Helper()
+	if got := sessionTestScalar(t, conn, "SELECT count(*) FROM director_sessions"); got != want {
+		t.Fatalf("Director session rows = %s, want %s", got, want)
+	}
+}
+
+func relayTestMessageState(t *testing.T, conn *sqlite3.Conn, id int64, want string) {
+	t.Helper()
+	message, err := broker.GetMessage(conn, id)
+	if err != nil || message.StatusState != want {
+		t.Fatalf("message %d status = %q, %v; want %q", id, message.StatusState, err, want)
+	}
+}
+
+func relayTestObservation(t *testing.T, sequence uint64, draft string) *RelayObservation {
+	t.Helper()
+	const rows, cols = 26, 180
+	model, err := screen.New(rows, cols, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := draft
+	if draft == "" {
+		text = "\x1b[2mAsk Codex\x1b[0m"
+	}
+	border := strings.Repeat("─", cols)
+	frame := fmt.Sprintf("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[23;1H%s\r\n\x1b[1m›\x1b[0m %s\r\n%s\r\n  GPT-6\x1b[24;%dH", border, text, border, 3+len(draft))
+	model.FeedObserved([]byte(frame), nil)
+	return &RelayObservation{
+		View:     detector.View{Screen: model.Snapshot(), PaintedCols: cols, CursorKnown: true, AlternateScreenKnown: true},
+		Sequence: sequence, Current: true, BracketedPaste: true,
+	}
+}
