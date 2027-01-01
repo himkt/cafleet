@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   go:
-    name: Go (${{ matrix.runner }})
+    name: Go ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'rehearsal' || 'verification' }} (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -30,11 +30,14 @@ jobs:
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           experimental: true
+      - name: Check the shipping selector
+        run: python3 -B .github/release/manifest_test.py
       - name: Verify inventory and run the selected Go checks
         run: python3 .github/release/verify-ci.py
         env:
           CAFLEET_CI_REVISION: ${{ inputs.revision }}
           CAFLEET_CI_REQUIRE_BUMPED: ${{ inputs.require_bumped }}
+          CAFLEET_CI_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           PYTHONDONTWRITEBYTECODE: "1"
 
   independent:

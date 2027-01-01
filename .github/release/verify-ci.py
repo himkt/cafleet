@@ -59,7 +59,7 @@ def require_bump_diff(repo: Path, before: str, after: str) -> None:
         raise manifest.ManifestError(f"minor bump changed {sorted(changed)!r}; expected {sorted(BUMP_FILES)!r}")
 
 
-def check_first_bump(repo: Path, revision: str, rust_version: str, go_version: str) -> None:
+def check_first_bump(repo: Path, revision: str, rust_version: str, go_version: str, *, required: bool) -> None:
     parent = git(repo, "rev-parse", "--verify", f"{revision}^1").decode("ascii").strip()
     parent_tree = manifest.GitTree(repo, parent)
     previous = manifest.tracked_version(parent_tree)
@@ -67,6 +67,8 @@ def check_first_bump(repo: Path, revision: str, rust_version: str, go_version: s
         manifest.verify_version_inputs(parent_tree, rust_version)
         manifest.verify_approved_version(parent_tree, go_version)
         require_bump_diff(repo, parent, revision)
+    elif required:
+        raise manifest.ManifestError("a release requires the first minor bump from the Rust version")
     elif previous != go_version:
         raise manifest.ManifestError(f"first parent VERSION {previous!r} is outside the accepted version pair")
 
@@ -213,29 +215,42 @@ def refusal_gate(
         )
 
 
-def verify(repo: Path, revision: str, require_bumped: bool, scratch: Path) -> None:
+def verify(repo: Path, revision: str, require_bumped: bool, scratch: Path, *, draft: bool) -> None:
     verify_checkout(repo, revision)
     tree = manifest.GitTree(repo, revision)
-    manifest_bytes = tree.read_path(manifest.MANIFEST_PATH)
-    acceptance = tree.read_path(manifest.ACCEPTANCE_PATH)
     policy = manifest.release_policy(tree)
-    document = manifest.verify_records(manifest_bytes, acceptance, policy=policy)
-    rust_version, go_version = document["rust_version"], document["go_version"]
     current = manifest.tracked_version(tree)
     manifest.verify_version_inputs(tree, current)
-    manifest.verify_approved_version(tree, go_version)
     env = go_environment(scratch / "modules")
-    if current == go_version:
-        manifest.verify_release(manifest_bytes, acceptance, tree.entries, tree.read_blob, policy=policy)
-        check_first_bump(repo, revision, rust_version, go_version)
-        full_go_checks(repo, env)
-        return
+    records = {manifest.MANIFEST_PATH, manifest.ACCEPTANCE_PATH}
+    rehearsal = draft and not require_bumped and records.isdisjoint(tree.by_path)
+    if rehearsal:
+        rust_version = current
+    else:
+        manifest_bytes = tree.read_path(manifest.MANIFEST_PATH)
+        acceptance = tree.read_path(manifest.ACCEPTANCE_PATH)
+        document = manifest.verify_records(manifest_bytes, acceptance, policy=policy)
+        rust_version, go_version = document["rust_version"], document["go_version"]
+        manifest.verify_approved_version(tree, go_version)
+        if current == go_version:
+            manifest.verify_release(manifest_bytes, acceptance, tree.entries, tree.read_blob, policy=policy)
+            check_first_bump(repo, revision, rust_version, go_version, required=require_bumped)
+            full_go_checks(repo, env)
+            return
     if current != rust_version or require_bumped:
         raise manifest.ManifestError(f"checkout VERSION {current!r} is ineligible for this CI route")
     copy, bumped_revision = prime_bumped_copy(repo, revision, scratch, policy)
     bumped = manifest.GitTree(copy, bumped_revision)
+    if rehearsal:
+        go_version = manifest.tracked_version(bumped)
+        manifest.verify_approved_version(tree, go_version)
+        manifest_bytes = manifest.create_manifest(
+            bumped.entries, bumped.read_blob, rust_version=rust_version, go_version=go_version, policy=policy,
+        )
+        print(f"Draft rehearsal only. Unreviewed inventory SHA-256 {manifest.sha256(manifest_bytes)}", flush=True)
+    else:
+        manifest.verify_release(manifest_bytes, acceptance, bumped.entries, bumped.read_blob, policy=policy)
     manifest.verify_version_inputs(bumped, go_version)
-    manifest.verify_release(manifest_bytes, acceptance, bumped.entries, bumped.read_blob, policy=policy)
     run_go(copy, "mod", "download", env=env)
     verify_checkout(copy, bumped_revision)
     parity = build_rust_reference(repo, scratch, rust_version)
@@ -251,7 +266,8 @@ def main() -> int:
         if require_bumped not in ("true", "false"):
             raise manifest.ManifestError("require_bumped must be true or false")
         with tempfile.TemporaryDirectory(prefix="cafleet-cutover-ci-", dir="/tmp") as temp:
-            verify(Path.cwd(), revision, require_bumped == "true", Path(temp).resolve())
+            verify(Path.cwd(), revision, require_bumped == "true", Path(temp).resolve(),
+                   draft=os.environ.get("CAFLEET_CI_DRAFT") == "true")
     except (OSError, ValueError, subprocess.CalledProcessError, sqlite3.Error) as exc:
         print(f"verify-ci: {exc}", file=sys.stderr)
         return 1
