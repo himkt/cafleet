@@ -26,6 +26,12 @@ macro_rules! stored_enum {
         impl TryFrom<&str> for $name {
             type Error = $crate::error::CafleetError;
             fn try_from(value: &str) -> ::std::result::Result<Self, Self::Error> {
+                value.parse()
+            }
+        }
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::error::CafleetError;
+            fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
                 match value {
                     $($wire => Ok(Self::$variant),)+
                     _ => Err($crate::error::CafleetError::InvalidStoredValue {
