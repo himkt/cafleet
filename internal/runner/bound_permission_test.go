@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -180,6 +181,59 @@ func TestBoundPermissionRejectsOriginalTokenAfterFocusReturns(t *testing.T) {
 	f.assertNoOrdinaryInput(t)
 }
 
+func TestBoundPermissionInspectLabelsClaudeDecline(t *testing.T) {
+	const captureID = "claude-2.1.312-auto-default-decline-pre-stage-1"
+	const rule = "claude-auto-default-nudge"
+	data, err := os.ReadFile(filepath.Join("..", "..", "assets", "conformance", "screens", "claude.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		Screens map[string]struct {
+			Rows, Cols      uint16
+			NativeVersion   string  `json:"native_version"`
+			CursorRow       *uint16 `json:"cursor_row"`
+			CursorCol       *uint16 `json:"cursor_col"`
+			AlternateScreen bool    `json:"alternate_screen"`
+			Lines           []string
+		}
+	}
+	if err := json.Unmarshal(data, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	capture, ok := corpus.Screens[captureID]
+	if !ok || capture.CursorRow == nil || capture.CursorCol == nil || !capture.AlternateScreen || len(capture.Lines) != int(capture.Rows) {
+		t.Fatalf("missing geometry for Claude screen %q", captureID)
+	}
+	f := newBoundPermissionFixtureFor(t, "claude", "auto", capture.NativeVersion, capture.Rows, capture.Cols)
+	f.native.input.queue(fmt.Sprintf("\x1b[?1049h%s\x1b[%d;%dH", strings.Join(capture.Lines, "\r\n"), *capture.CursorRow+1, *capture.CursorCol+1))
+	observed := f.assertDetected(t, "question", rule)
+	event := f.persistOpening(t, observed, f.transport.Snapshot().OutputSequence)
+	request := control.InputRequest{Identity: artifact.ControlIdentityFromRun(f.run), Kind: "permission_inspect",
+		InteractionID: *event.InteractionID, EventID: event.EventID, ExpiresAtMonoNS: 9_000_000_000}
+	reply := f.reply(t, request)
+	if reply == nil {
+		t.Fatal("missing permission_inspect reply")
+	}
+	frame, err := control.EncodeInputReply(*reply, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := control.DecodeInputReply(frame[4:], request)
+	if err != nil || decoded.Inspection == nil {
+		t.Fatalf("permission_inspect reply = %+v, %v", decoded, err)
+	}
+	inspection := decoded.Inspection
+	want := []control.InputSupportedChoice{{ChoiceID: "decline", Label: "No, keep manual mode", Scope: "persistent"}}
+	if inspection.AnswerCapability != "tested" || inspection.RequestToken == nil || len(inspection.SupportedDecisions) != 0 ||
+		!slices.Equal(inspection.SupportedChoices, want) {
+		t.Fatalf("decline-only permission_inspect = %+v, want single choice %+v", inspection, want)
+	}
+	if f.native.output.bytes != "" {
+		t.Fatalf("permission_inspect wrote child bytes %q", f.native.output.bytes)
+	}
+}
+
 type boundPermissionObserver struct{ transportTestObserver }
 
 func (*boundPermissionObserver) InputHealth() control.ObservationHealth {
@@ -201,6 +255,11 @@ type boundPermissionFixture struct {
 }
 
 func newBoundPermissionFixture(t *testing.T) *boundPermissionFixture {
+	t.Helper()
+	return newBoundPermissionFixtureFor(t, "opencode", "cafleet-ask", "2.4.5", 43, 114)
+}
+
+func newBoundPermissionFixtureFor(t *testing.T, agent, mode, version string, rows, cols uint16) *boundPermissionFixture {
 	t.Helper()
 	root, err := os.MkdirTemp("/tmp", "cfbound-")
 	if err != nil {
@@ -227,11 +286,11 @@ INSERT INTO members(member_id,fleet_id,name,status,registered_at) VALUES
 UPDATE fleets SET director_member_id=11 WHERE fleet_id=1;
 INSERT INTO member_placements(member_id,backend,mux_session,mux_window_id,mux_window_name,window_ordinal,column_side,mux_pane_id,coding_agent,mux_server) VALUES
  (11,'tmux','fixture','@1','root',0,'left','%%1','opencode','/fixture/tmux.sock'),
- (12,'tmux','fixture','@2','worker',1,'left','%%2','opencode','/fixture/tmux.sock');
+ (12,'tmux','fixture','@2','worker',1,'left','%%2',%[3]s,'/fixture/tmux.sock');
 INSERT INTO member_runs(run_id,member_id,fleet_id,director_member_id,backend,database_identity_json,launch_nonce,runtime_path,resolved_mode,
  status,native_version,owner_epoch,owner_kind,owner_pid,owner_start_identity,cleanup_state)
-VALUES(31,12,1,11,'opencode',%[2]s,lower(hex(zeroblob(32))),'/pending-runtime','cafleet-ask','starting','2.4.5',1,'creator',1,'fixture-creator','incomplete');`,
-		sqlite3.Quote(observationWriteStart), sqlite3.Quote(string(raw))))
+VALUES(31,12,1,11,%[3]s,%[2]s,lower(hex(zeroblob(32))),'/pending-runtime',%[4]s,'starting',%[5]s,1,'creator',1,'fixture-creator','incomplete');`,
+		sqlite3.Quote(observationWriteStart), sqlite3.Quote(string(raw)), sqlite3.Quote(agent), sqlite3.Quote(mode), sqlite3.Quote(version)))
 	artifacts, err := artifact.CreateRunArtifacts(conn, 31, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
@@ -246,7 +305,7 @@ VALUES(31,12,1,11,'opencode',%[2]s,lower(hex(zeroblob(32))),'/pending-runtime','
 	}
 	now := time.Now()
 	f := &boundPermissionFixture{conn: conn, reader: openObservationWriteDB(t, path), run: member.Runtime.Run, now: now, deadline: now.Add(4 * time.Second)}
-	model, err := screen.New(43, 114, nil)
+	model, err := screen.New(rows, cols, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,18 +330,23 @@ func (f *boundPermissionFixture) openAndInspect(t *testing.T) control.InputReque
 	if err != nil || observed.Kind != "permission_request" || observed.RuleID != boundPermissionRule {
 		t.Fatalf("opening screen = %+v, %v", observed, err)
 	}
-	evidence, err := broker.RunEvidence(f.run, observed.RuleID, turn.Proof.OutputSequence)
+	return f.inspect(t, f.persistOpening(t, observed, turn.Proof.OutputSequence))
+}
+
+func (f *boundPermissionFixture) persistOpening(t *testing.T, observed detector.Observation, outputSeq uint64) broker.RuntimeEventRecord {
+	t.Helper()
+	evidence, err := broker.RunEvidence(f.run, observed.RuleID, outputSeq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	event, _, err := broker.PersistTransition(f.reader, f.run.Owner(), broker.ObservedTransition{
 		RunID: f.run.RunID, EventSeq: 1, EpisodeSeq: new(int64(1)), Kind: "interaction_opened",
-		Classification: new(broker.InteractionClass("permission_request")), ObservedAt: observationWriteStart, EvidenceJSON: evidence,
+		Classification: new(broker.InteractionClass(observed.Kind)), ObservedAt: observationWriteStart, EvidenceJSON: evidence,
 	}, broker.PersistenceLive)
 	if err != nil || event.InteractionID == nil || event.MessageID == nil {
 		t.Fatalf("bound opening event = %+v, %v", event, err)
 	}
-	return f.inspect(t, event)
+	return event
 }
 
 func (f *boundPermissionFixture) inspect(t *testing.T, event broker.RuntimeEventRecord) control.InputRequest {
@@ -340,7 +404,7 @@ func (f *boundPermissionFixture) continuation(text string) {
 func (f *boundPermissionFixture) assertDetected(t *testing.T, kind, rule string) detector.Observation {
 	t.Helper()
 	view := f.turn(t).Observation.View
-	got, err := detector.Observe("opencode", view)
+	got, err := detector.Observe(f.run.Backend, view)
 	if err != nil || got.Kind != kind || got.RuleID != rule {
 		t.Fatalf("detected = %+v, %v, want %s/%s", got, err, kind, rule)
 	}
