@@ -307,7 +307,9 @@ func TestRunningControlDropsOverLimitPeersAndContinuesServing(t *testing.T) {
 		runningControlWrite(t, flood, bytes.Repeat(request, 3))
 		fixture.serve(t, inherited)
 		fixture.assertHealthy(t, fixture.dial(t))
-		waitRunningControlHangup(t, flood)
+		if err := waitRunningControlUnreadClose(flood, time.Now().Add(time.Second)); err != nil {
+			t.Fatalf("over-limit peer did not close while its replies were unread: %v", err)
+		}
 		if err := flood.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -319,23 +321,6 @@ func TestRunningControlDropsOverLimitPeersAndContinuesServing(t *testing.T) {
 			t.Fatalf("over-limit peer reached input handler %d times, want the first two requests only", calls)
 		}
 	})
-}
-
-func waitRunningControlHangup(t *testing.T, peer *net.UnixConn) {
-	t.Helper()
-	raw, err := peer.SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var events int16
-	var pollErr error
-	if err := raw.Control(func(fd uintptr) {
-		poll := []unix.PollFd{{Fd: int32(fd)}}
-		_, pollErr = unix.Poll(poll, 1000)
-		events = poll[0].Revents
-	}); err != nil || pollErr != nil || events&(unix.POLLHUP|unix.POLLERR) == 0 {
-		t.Fatalf("over-limit peer did not close while its replies were unread: events %#x, errors %v, %v", events, err, pollErr)
-	}
 }
 
 type runningControlInput struct {
