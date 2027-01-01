@@ -64,6 +64,8 @@ def check_first_bump(repo: Path, revision: str, rust_version: str, go_version: s
     parent_tree = manifest.GitTree(repo, parent)
     previous = manifest.tracked_version(parent_tree)
     if previous == rust_version:
+        if os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and not required:
+            raise manifest.ManifestError("only a same-repository bump PR can advance the first Go version")
         manifest.verify_version_inputs(parent_tree, rust_version)
         manifest.verify_approved_version(parent_tree, go_version)
         require_bump_diff(repo, parent, revision)

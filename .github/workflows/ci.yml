@@ -15,4 +15,4 @@ jobs:
     uses: ./.github/workflows/verify.yml
     with:
       revision: ${{ github.sha }}
-      require_bumped: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'bump-') }}
+      require_bumped: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'bump-') }}
