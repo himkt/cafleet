@@ -53,14 +53,7 @@ func newNativeProcessHost(observations nativeProcessObservations) *NativeProcess
 type systemNativeObservations struct{ process *NativeProcessHost }
 
 func (systemNativeObservations) Inspect(pid int) (*host.ProcessInfo, error) {
-	info, err := host.InspectProcess(pid)
-	if err != nil {
-		current, probeErr := host.InspectProcess(pid)
-		if probeErr == nil && (current == nil || current.Zombie) {
-			return current, nil
-		}
-	}
-	return info, err
+	return host.InspectProcessState(pid)
 }
 
 func (systemNativeObservations) Members(group int) ([]host.ProcessIdentity, error) {
@@ -149,7 +142,6 @@ func (process *NativeProcessHost) TryWait() (*lifecycle.ChildExit, error) {
 		return process.recordedExit(), process.waitError
 	}
 	info, err := process.inspectChild()
-	// Darwin can stop exposing live credentials before the process becomes a zombie.
 	if errors.Is(err, syscall.ESRCH) {
 		return nil, nil
 	}

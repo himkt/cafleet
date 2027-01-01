@@ -33,10 +33,7 @@ func (identity ProcessIdentity) Matches() (bool, error) {
 }
 
 func InspectProcess(pid int) (*ProcessInfo, error) {
-	if err := validatePID(pid); err != nil {
-		return nil, err
-	}
-	info, err := readProcess(pid)
+	info, err := InspectProcessState(pid)
 	if err != nil || info == nil || info.Zombie {
 		return info, err
 	}
@@ -56,6 +53,14 @@ func InspectProcess(pid int) (*ProcessInfo, error) {
 		return nil, fmt.Errorf("process %d changed during inspection", pid)
 	}
 	return info, nil
+}
+
+// InspectProcessState reports identity, parent, group and zombie state from a single kernel record.
+func InspectProcessState(pid int) (*ProcessInfo, error) {
+	if err := validatePID(pid); err != nil {
+		return nil, err
+	}
+	return readProcess(pid)
 }
 
 func validatePID(pid int) error {

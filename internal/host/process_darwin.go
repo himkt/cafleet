@@ -29,15 +29,18 @@ func readProcess(pid int) (*ProcessInfo, error) {
 	reportedPID := int32(binary.NativeEndian.Uint32(record[40:44]))
 	var layout unix.KinfoProc
 	const parentOffset = unsafe.Offsetof(layout.Eproc) + unsafe.Offsetof(layout.Eproc.Ppid)
+	const groupOffset = unsafe.Offsetof(layout.Eproc) + unsafe.Offsetof(layout.Eproc.Pgid)
 	parent := int32(binary.NativeEndian.Uint32(record[parentOffset : parentOffset+4]))
+	group := int32(binary.NativeEndian.Uint32(record[groupOffset : groupOffset+4]))
 	if int(reportedPID) != pid || seconds <= 0 || micros < 0 || micros >= 1_000_000 {
 		return nil, fmt.Errorf("invalid kinfo_proc identity for process %d", pid)
 	}
 	const zombieState = 5
 	return &ProcessInfo{
-		Identity:  ProcessIdentity{PID: pid, StartIdentity: fmt.Sprintf("%d:%d", seconds, micros)},
-		ParentPID: int(parent),
-		Zombie:    state == zombieState,
+		Identity:       ProcessIdentity{PID: pid, StartIdentity: fmt.Sprintf("%d:%d", seconds, micros)},
+		ParentPID:      int(parent),
+		ProcessGroupID: int(group),
+		Zombie:         state == zombieState,
 	}, nil
 }
 

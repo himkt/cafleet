@@ -46,7 +46,7 @@ func SignalVerifiedProcess(identity ProcessIdentity, group int, signal syscall.S
 func liveProcessGroupMembers(group int, pids []int) ([]ProcessIdentity, error) {
 	var live []ProcessIdentity
 	for _, pid := range pids {
-		info, err := inspectDescendant(pid)
+		info, err := InspectProcessState(pid)
 		if err != nil {
 			return nil, err
 		}
@@ -55,17 +55,6 @@ func liveProcessGroupMembers(group int, pids []int) ([]ProcessIdentity, error) {
 		}
 	}
 	return live, nil
-}
-
-func inspectDescendant(pid int) (*ProcessInfo, error) {
-	info, err := InspectProcess(pid)
-	if err != nil {
-		// A process can exit between the identity observation and the executable read.
-		if current, probeErr := readProcess(pid); probeErr == nil && (current == nil || current.Zombie) {
-			return current, nil
-		}
-	}
-	return info, err
 }
 
 func RecoverDescendants(child *ProcessIdentity, termDeadline, cleanupDeadline time.Time) (DescendantRecovery, error) {
@@ -77,7 +66,7 @@ func RecoverDescendants(child *ProcessIdentity, termDeadline, cleanupDeadline ti
 	if err := validatePID(group); err != nil {
 		return DescendantRecovery{}, err
 	}
-	leader, err := inspectDescendant(group)
+	leader, err := InspectProcessState(group)
 	if err != nil {
 		return DescendantRecovery{}, err
 	}
@@ -164,7 +153,7 @@ func observeDescendantGroup(group int, owned map[int]ProcessIdentity) ([]Process
 		if !known {
 			continue
 		}
-		current, err := inspectDescendant(pid)
+		current, err := InspectProcessState(pid)
 		if err != nil {
 			return nil, false, err
 		}
@@ -215,7 +204,7 @@ func anyLiveDescendant(owned map[int]ProcessIdentity) (bool, error) {
 }
 
 func verifyDescendantSignal(identity ProcessIdentity, group int) (bool, error) {
-	info, err := inspectDescendant(identity.PID)
+	info, err := InspectProcessState(identity.PID)
 	if err != nil || info == nil || info.Zombie || info.ProcessGroupID != group {
 		return false, err
 	}
