@@ -80,7 +80,7 @@ func newHealthProbeFixture(t *testing.T) (broker.RunRecord, string, string) {
 	if applied, err := storage.Prepare(db); err != nil || !applied {
 		t.Fatalf("initialize probe database = (%t, %v)", applied, err)
 	}
-	conn, err := storage.Open(db)
+	conn, err := storage.Invocation(db, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

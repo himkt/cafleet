@@ -417,10 +417,10 @@ func newCoordinatorFixture(t *testing.T) *coordinatorFixture {
 		}
 	})
 	path := filepath.Join(dir, "fleet.db")
-	conn := openObservationWriteDB(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := openObservationWriteDB(t, path)
 	identity, err := storage.ReadIdentity(conn)
 	if err != nil {
 		t.Fatal(err)

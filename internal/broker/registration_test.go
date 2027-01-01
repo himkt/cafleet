@@ -207,10 +207,10 @@ func TestRegisterMemberRowsLetsCallerRollBackAfterPlacementFailure(t *testing.T)
 func registrationFixture(t *testing.T) (*sqlite3.Conn, *sqlite3.Conn) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "registration.db")
-	conn := eventOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := eventOpen(t, path)
 	eventExec(t, conn, `INSERT INTO director_sessions(session_id,runner_pid,runner_started_at,executable_identity,
 		native_pid,native_started_at,database_identity,coding_agent,mux_backend,mux_server,mux_session,mux_window_id,mux_pane_id)
 		VALUES('registration-fixture',1,'runner-generation','fixture-executable',2,'native-generation','{}',

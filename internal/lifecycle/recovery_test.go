@@ -255,10 +255,10 @@ func newRecoveryTestFixture(t *testing.T) recoveryTestFixture {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "recovery.db")
-	conn := recoveryTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := recoveryTestOpen(t, path)
 	observer := recoveryTestOpen(t, path)
 	identity, err := storage.ReadIdentity(conn)
 	if err != nil {
@@ -448,7 +448,7 @@ func (h *recoveryTestHost) UnlinkDescriptor(path string, deadline time.Time) err
 
 func recoveryTestOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -480,7 +480,10 @@ func attachmentListen(t *testing.T, dir string) *net.UnixListener {
 func attachmentDatabase(t *testing.T) (*sqlite3.Conn, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "attachment.db")
-	conn, err := storage.Open(path)
+	if _, err := storage.Prepare(path); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,8 +492,5 @@ func attachmentDatabase(t *testing.T) (*sqlite3.Conn, string) {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	return conn, path
 }

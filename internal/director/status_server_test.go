@@ -191,10 +191,10 @@ func newStatusServerFixture(t *testing.T) statusServerFixture {
 		}
 	})
 	databasePath := filepath.Join(base, "db")
-	conn := sessionTestOpen(t, databasePath)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(databasePath); err != nil {
 		t.Fatal(err)
 	}
+	conn := sessionTestOpen(t, databasePath)
 	database, err := storage.ReadIdentity(conn)
 	if err != nil {
 		t.Fatal(err)

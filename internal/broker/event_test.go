@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
@@ -100,10 +101,10 @@ func eventFixture(t *testing.T) (*sqlite3.Conn, string) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "event.db")
-	conn := eventOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := eventOpen(t, path)
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +149,7 @@ func eventFixture(t *testing.T) (*sqlite3.Conn, string) {
 
 func eventOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

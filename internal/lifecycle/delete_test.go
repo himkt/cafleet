@@ -284,10 +284,10 @@ func newDeleteTestFixture(t *testing.T, placed int) deleteTestFixture {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "teardown.db")
-	conn := deleteTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := deleteTestOpen(t, path)
 	deleteTestSQL(t, conn, `
 		INSERT INTO fleets(fleet_id,name,created_at) VALUES (1,'Fixture','2026-01-01T00:00:00Z');
 		INSERT INTO members(member_id,fleet_id,name,status,registered_at) VALUES
@@ -508,7 +508,7 @@ func (r *deleteTestMuxRunner) RunFor(args []string, timeout time.Duration) (stri
 
 func deleteTestOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

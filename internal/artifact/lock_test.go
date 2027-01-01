@@ -410,14 +410,14 @@ func newLockTestFixture(t *testing.T) lockTestFixture {
 		t.Fatal(err)
 	}
 	database := filepath.Join(root, "lock.db")
-	conn, err := storage.Open(database)
+	if _, err := storage.Prepare(database); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(database, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { lockTestClose(t, conn) })
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	identity, err := storage.ReadIdentity(conn)
 	if err != nil {
 		t.Fatal(err)

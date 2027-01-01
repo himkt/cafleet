@@ -207,7 +207,7 @@ func newObservationWriteFixture(t *testing.T) observationWriteFixture {
 
 func openObservationWriteDB(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

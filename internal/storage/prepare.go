@@ -61,7 +61,7 @@ func prepareWith(path string, validateLive func(*sqlite3.Conn) error) (applied b
 			return err
 		}
 		if state == schemaEmpty {
-			applied, err = initialize(conn, func() error { return selected.checkFile(conn, path) })
+			applied, err = selected.initialize(conn, path)
 			if err != nil && !errors.Is(err, errIncompatible) && ctx.Err() == nil {
 				return fmt.Errorf("database initialization failed: %s", sqliteDiagnostic(err))
 			}

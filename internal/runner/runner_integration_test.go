@@ -469,10 +469,10 @@ func newRunnerIntegrationFixtureForNative(t *testing.T, creator host.ProcessIden
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "runner.db")
-	conn := openHandshakeDB(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := openHandshakeDB(t, path)
 	fleet, err := broker.RegisterFleet(conn, "integrated runner", func(*sqlite3.Conn, int64) (broker.Placement, error) {
 		return broker.Placement{Backend: "tmux", MuxSession: "fixture", MuxServer: filepath.Join(root, "unused-mux"),
 			MuxWindowID: new("@1"), MuxWindowName: new("main"), MuxPaneID: new("%1"),

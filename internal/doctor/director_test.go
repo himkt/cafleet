@@ -237,7 +237,10 @@ func TestDirectorChecksRejectInvalidSamplesBeforeProbing(t *testing.T) {
 func directorTestRegistry(t *testing.T) (*sqlite3.Conn, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "doctor inventory.db")
-	conn, err := storage.Open(path)
+	if _, err := storage.Prepare(path); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,9 +249,6 @@ func directorTestRegistry(t *testing.T) (*sqlite3.Conn, string) {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	directorTestExec(t, conn, `
 		UPDATE runtime_database_identity SET instance_id='0123456789abcdef0123456789abcdef' WHERE singleton_id=1;
 		INSERT INTO fleets(fleet_id,name,created_at) VALUES(1,'fleet','2026-01-01T00:00:00Z');

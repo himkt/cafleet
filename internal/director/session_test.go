@@ -308,16 +308,16 @@ func sessionTestInsertFleet(t *testing.T, conn *sqlite3.Conn) {
 func sessionTestDB(t *testing.T) (*sqlite3.Conn, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "director.db")
-	conn := sessionTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := sessionTestOpen(t, path)
 	return conn, path
 }
 
 func sessionTestOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

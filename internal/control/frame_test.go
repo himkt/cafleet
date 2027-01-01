@@ -138,12 +138,10 @@ func TestControlReadReplyDistinguishesEOFAndRejectsUnexpectedBytes(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			reader, writer := net.Pipe()
 			defer reader.Close()
-			defer writer.Close()
 			go func() {
 				defer writer.Close()
-				if tc.wire != "" {
-					writer.Write([]byte(tc.wire))
-				}
+				// Even an empty net.Pipe write waits for Read to begin after SetReadDeadline.
+				writer.Write([]byte(tc.wire))
 			}()
 			frame, err := ReadReply(reader, time.Now().Add(time.Second))
 			if tc.errorText != "" {

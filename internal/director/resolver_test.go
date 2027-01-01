@@ -70,10 +70,10 @@ func TestRelayAttachmentResolverSelectsRegistryLazilyAndVerifiesMux(t *testing.T
 	if err := os.MkdirAll(filepath.Dir(defaultPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defaultReader := sessionTestOpen(t, defaultPath)
-	if err := storage.Initialize(defaultReader); err != nil {
+	if _, err := storage.Prepare(defaultPath); err != nil {
 		t.Fatal(err)
 	}
+	defaultReader := sessionTestOpen(t, defaultPath)
 	defaultIdentity, err := storage.ReadIdentity(defaultReader)
 	if err != nil {
 		t.Fatal(err)
@@ -91,10 +91,10 @@ func TestRelayAttachmentResolverSelectsRegistryLazilyAndVerifiesMux(t *testing.T
 	})
 
 	explicitPath := filepath.Join(t.TempDir(), "literal%20registry.db")
-	explicitReader := sessionTestOpen(t, explicitPath)
-	if err := storage.Initialize(explicitReader); err != nil {
+	if _, err := storage.Prepare(explicitPath); err != nil {
 		t.Fatal(err)
 	}
+	explicitReader := sessionTestOpen(t, explicitPath)
 	explicitIdentity, err := storage.ReadIdentity(explicitReader)
 	if err != nil {
 		t.Fatal(err)

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/himkt/cafleet"
 	"github.com/himkt/cafleet/internal/storage"
@@ -118,16 +119,20 @@ func doctorInitializeDB(t *testing.T, path string) {
 
 func doctorInitializeConn(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn := doctorOpenDB(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
 	return conn
 }
 
 func doctorOpenDB(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := sqlite3.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}

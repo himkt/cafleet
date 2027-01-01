@@ -183,7 +183,11 @@ func (f brokerCLI) url(name string) string { return "sqlite:///" + f.path(name) 
 
 func (f brokerCLI) database(t *testing.T, name string) (string, *sqlite3.Conn) {
 	t.Helper()
-	conn, err := storage.Open(f.path(name))
+	registryPath := f.path(name)
+	if _, err := storage.Prepare(registryPath); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(registryPath, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,9 +196,6 @@ func (f brokerCLI) database(t *testing.T, name string) (string, *sqlite3.Conn) {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	return f.url(name), conn
 }
 

@@ -207,7 +207,7 @@ func applyRecordedRun(t *testing.T, view *View, run recordedRun, apply func(*scr
 	}
 }
 
-func checkRecordedObservations(t *testing.T, backend string, view View, expected map[string]json.RawMessage) *ComposerText {
+func checkRecordedObservations(t *testing.T, backend string, view View, expected map[string]json.RawMessage) *recordedDraft {
 	t.Helper()
 	observed, err := Observe(backend, view)
 	if err != nil {
@@ -250,7 +250,7 @@ func observationProjection(observed Observation) map[string]any {
 	}
 }
 
-func composerTextProjection(t *testing.T, text *ComposerText) any {
+func composerTextProjection(t *testing.T, text *recordedDraft) any {
 	t.Helper()
 	if text == nil {
 		return nil
@@ -268,13 +268,13 @@ func composerTextProjection(t *testing.T, text *ComposerText) any {
 				}
 			}
 			segments = append(segments, map[string]any{"kind": segment.Kind, "items": items})
-		case "scalars", "lines":
+		case "scalars":
 			segments = append(segments, map[string]any{"kind": segment.Kind, "count": segment.Count})
 		default:
 			t.Fatalf("unknown composer segment kind %q", segment.Kind)
 		}
 	}
-	return map[string]any{"mode_prefix": text.ModePrefix, "segments": segments}
+	return map[string]any{"mode_prefix": "!", "segments": segments}
 }
 
 func assertProjection(t *testing.T, entry string, expected json.RawMessage, actual any) {
@@ -290,7 +290,7 @@ func assertProjection(t *testing.T, entry string, expected json.RawMessage, actu
 	}
 }
 
-func checkRecordedLiterals(t *testing.T, backend string, view View, capture recordedScreen, text *ComposerText, director bool) {
+func checkRecordedLiterals(t *testing.T, backend string, view View, capture recordedScreen, text *recordedDraft, director bool) {
 	t.Helper()
 	for _, record := range capture.Composer {
 		if record.Kind != "unsubmitted_literal" {
@@ -319,7 +319,7 @@ func checkRecordedLiterals(t *testing.T, backend string, view View, capture reco
 	}
 }
 
-func checkRecordedLiteral(t *testing.T, backend string, view View, record recordedComposer, source, projection string, chunks []string, capture recordedScreen, text *ComposerText) {
+func checkRecordedLiteral(t *testing.T, backend string, view View, record recordedComposer, source, projection string, chunks []string, capture recordedScreen, text *recordedDraft) {
 	t.Helper()
 	label := fmt.Sprintf("%s %s %s pre-submit", source, record.Multiplexer, record.Operation)
 	inspected, err := InspectComposer(backend, view, ComposerContext{
@@ -374,7 +374,53 @@ func decodeRecorded[T any](t *testing.T, data []byte) T {
 	return value
 }
 
-func recordedComposerText(backend string, view View) (*ComposerText, error) {
+type recordedDraft struct {
+	Segments                          []Segment
+	clipped, scrolled, explicitScroll bool
+}
+
+func (text *recordedDraft) Compare(chunks []string) string {
+	literal := []rune(strings.Join(chunks, ""))
+	positions := map[int]bool{0: true}
+	if len(literal) > 0 && literal[0] == '!' {
+		positions[1] = true
+	}
+	if !text.explicitScroll && text.ends(literal, maps.Clone(positions))[len(literal)] {
+		return "complete"
+	}
+	if text.scrolled {
+		for i := 1; i <= len(literal); i++ {
+			positions[i] = true
+		}
+	}
+	if (text.clipped || text.scrolled) && len(text.ends(literal, positions)) > 0 {
+		return "partial"
+	}
+	return "contradicts"
+}
+
+func (text *recordedDraft) ends(literal []rune, positions map[int]bool) map[int]bool {
+	for _, segment := range text.Segments {
+		if segment.Kind == "scalars" {
+			positions = advanceScalars(positions, len(literal), segment.Count)
+			continue
+		}
+		for _, item := range segment.Items {
+			if !item.Break {
+				positions = advanceText(positions, literal, item, false)
+				continue
+			}
+			for pos := range positions {
+				for at := pos; at < len(literal) && literal[at] == ' '; at++ {
+					positions[at+1] = true
+				}
+			}
+		}
+	}
+	return positions
+}
+
+func recordedComposerText(backend string, view View) (*recordedDraft, error) {
 	spec, err := checkedEditor(backend, view)
 	if err != nil {
 		return nil, err
@@ -430,7 +476,6 @@ func recordedComposerText(backend string, view View) (*ComposerText, error) {
 	if !ok {
 		return nil, nil
 	}
-	modePrefix := "!"
 	scrolled := marked || backend == "opencode" && count >= min(6, max(0, int(view.Screen.Rows)-3))
-	return &ComposerText{ModePrefix: &modePrefix, Segments: segments, clipped: bottom == view.Screen.Rows, scrolled: scrolled, explicitScroll: marked}, nil
+	return &recordedDraft{Segments: segments, clipped: bottom == view.Screen.Rows, scrolled: scrolled, explicitScroll: marked}, nil
 }

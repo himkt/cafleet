@@ -5,15 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 )
-
-type ComposerText struct {
-	ModePrefix                        *string
-	Segments                          []Segment
-	clipped, scrolled, explicitScroll bool
-	measured                          *measuredText
-}
 
 type Segment struct {
 	Kind  string
@@ -33,6 +25,7 @@ type rowJoin struct {
 }
 
 type measuredText struct {
+	clipped, scrolled                                                   bool
 	visible, collapsed                                                  []Segment
 	mode                                                                string
 	trailingBlankRows, cursorSuffix                                     int
@@ -124,7 +117,7 @@ type payloadRow struct {
 	fillsWidth, caretAtStart                                        bool
 }
 
-func (r *directorRows) formattedText(backend string, spec editorSpec, edit editorCandidate, scrolled, notification bool) *ComposerText {
+func (r *directorRows) formattedText(backend string, spec editorSpec, edit editorCandidate, scrolled, notification bool) *measuredText {
 	width := int(r.view.PaintedCols) - 4
 	if backend == "codex" {
 		width++
@@ -193,13 +186,13 @@ func (r *directorRows) formattedText(backend string, spec editorSpec, edit edito
 	}
 	visible := []Segment{{Kind: "text", Items: appendTextItems(nil, joined, 0, breaks)}}
 	collapsed, ok := composerSegments(joined, breaks, backend == "codex")
-	mode := "!"
 	last := rows[len(rows)-1]
-	return &ComposerText{ModePrefix: &mode, clipped: edit.clipped, scrolled: scrolled, measured: &measuredText{
+	return &measuredText{
+		clipped: edit.clipped, scrolled: scrolled,
 		mode: edit.mode, visible: visible, collapsed: collapsed, trailingBlankRows: min(trailing, len(rows)-1),
 		cursorSuffix: last.cursorSuffix, paintedSuffix: last.paintedSuffix, uncertainSuffix: uncertain,
 		unprovenWrap: unprovenWrap, unreadablePlaceholder: !ok, notification: notification,
-	}}
+	}
 }
 
 func notificationDraftVisible(rows []payloadRow, opaqueOffset int, clipped, unprovenWrap bool) bool {
@@ -356,45 +349,23 @@ func (r *directorRows) readPayload(backend string, spec editorSpec, row uint16, 
 	}, true
 }
 
-func (text *ComposerText) Compare(chunks []string) string {
+func (m *measuredText) Compare(chunks []string) string {
 	literal := []rune(strings.Join(chunks, ""))
-	prefix := 0
-	if text.ModePrefix != nil && strings.HasPrefix(string(literal), *text.ModePrefix) {
-		prefix = utf8.RuneCountInString(*text.ModePrefix)
-	}
-	if text.measured != nil {
-		if text.measured.mode == chatMode {
-			prefix = 0
-		} else if prefix == 0 {
+	start := 0
+	if m.mode != chatMode {
+		if len(literal) == 0 || literal[0] != '!' {
 			return "contradicts"
 		}
-		return text.compareMeasured(chunks, literal, prefix)
+		start = 1
 	}
-	for _, start := range []int{0, prefix} {
-		if !text.explicitScroll && endsAfter(text.Segments, chunks, literal, start, 0, false, false)[len(literal)] {
-			return "complete"
-		}
-	}
-	if text.clipped || text.scrolled {
-		for _, start := range []int{0, prefix} {
-			if len(endsAfter(text.Segments, chunks, literal, start, 0, text.scrolled, false)) > 0 {
-				return "partial"
-			}
-		}
-	}
-	return "contradicts"
-}
-
-func (text *ComposerText) compareMeasured(chunks []string, literal []rune, start int) string {
-	m := text.measured
 	complete := func(segments []Segment, input []rune, trailing int, unproven bool) bool {
-		return segments != nil && start <= len(input) && endsAfter(segments, chunks, input, start, trailing, false, unproven)[len(input)]
+		return segments != nil && start <= len(input) && endsAfter(segments, input, start, trailing, false, unproven)[len(input)]
 	}
 	partial := func(segments []Segment, unproven bool) bool {
 		return len(segments) > 0 && !(len(segments) == 1 && segments[0].Kind == "text" && len(segments[0].Items) == 0) &&
-			len(endsAfter(segments, chunks, literal, start, 0, text.scrolled, unproven)) > 0
+			len(endsAfter(segments, literal, start, 0, m.scrolled, unproven)) > 0
 	}
-	if text.clipped || text.scrolled {
+	if m.clipped || m.scrolled {
 		if partial(m.visible, false) || partial(m.collapsed, false) {
 			return "partial"
 		}
@@ -433,7 +404,7 @@ func (text *ComposerText) compareMeasured(chunks []string, literal []rune, start
 	return "contradicts"
 }
 
-func endsAfter(segments []Segment, chunks []string, literal []rune, start, trailing int, anyOffset, unproven bool) map[int]bool {
+func endsAfter(segments []Segment, literal []rune, start, trailing int, anyOffset, unproven bool) map[int]bool {
 	positions := map[int]bool{start: true}
 	if anyOffset {
 		for i := start + 1; i <= len(literal); i++ {
@@ -473,29 +444,22 @@ func endsAfter(segments []Segment, chunks []string, literal []rune, start, trail
 				}
 			}
 		case "scalars":
-			next := make(map[int]bool)
-			for pos := range positions {
-				if segment.Count <= len(literal)-pos {
-					next[pos+segment.Count] = true
-				}
-			}
-			positions = next
-		case "lines":
-			next := make(map[int]bool)
-			offset := 0
-			for _, chunk := range chunks {
-				end := offset + utf8.RuneCountInString(chunk)
-				if positions[offset] && strings.Count(chunk, "\n")+1 == segment.Count {
-					next[end] = true
-				}
-				offset = end
-			}
-			positions = next
+			positions = advanceScalars(positions, len(literal), segment.Count)
 		default:
 			panic("invalid composer text segment")
 		}
 	}
 	return positions
+}
+
+func advanceScalars(positions map[int]bool, length, count int) map[int]bool {
+	next := make(map[int]bool)
+	for pos := range positions {
+		if count <= length-pos {
+			next[pos+count] = true
+		}
+	}
+	return next
 }
 
 func advanceText(positions map[int]bool, literal []rune, item TextItem, unproven bool) map[int]bool {
@@ -510,13 +474,6 @@ func advanceText(positions map[int]bool, literal []rune, item TextItem, unproven
 		return next
 	}
 	for pos := range positions {
-		if item.join == nil {
-			next[pos] = true
-			for at := pos; at < len(literal) && literal[at] == ' '; at++ {
-				next[at+1] = true
-			}
-			continue
-		}
 		join := item.join
 		remaining := join.remaining
 		if unproven {

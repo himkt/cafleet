@@ -199,10 +199,10 @@ func TestSendMessageRollsBackFailedCommit(t *testing.T) {
 func messageTestFixture(t *testing.T) (*sqlite3.Conn, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "messages.db")
-	conn := messageTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := messageTestOpen(t, path)
 	messageTestExec(t, conn, `INSERT INTO fleets (fleet_id, name, created_at) VALUES
 		(1, 'first', '2026-12-19T12:00:00.000000+00:00'),
 		(2, 'second', '2026-12-19T12:00:00.000000+00:00');
@@ -220,7 +220,7 @@ func messageTestFixture(t *testing.T) (*sqlite3.Conn, string) {
 
 func messageTestOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -49,10 +49,10 @@ func newHandshakeFixture(t *testing.T) handshakeFixture {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "runner.db")
-	conn := openHandshakeDB(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := openHandshakeDB(t, path)
 	fleet, err := broker.RegisterFleet(conn, "startup fixture", func(*sqlite3.Conn, int64) (broker.Placement, error) {
 		return broker.Placement{Backend: "tmux", MuxSession: "fixture", MuxServer: filepath.Join(root, "mux"),
 			MuxWindowID: new("@1"), MuxWindowName: new("main"), MuxPaneID: new("%1"),
@@ -121,7 +121,7 @@ func newHandshakeFixture(t *testing.T) handshakeFixture {
 
 func openHandshakeDB(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

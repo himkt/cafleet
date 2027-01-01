@@ -253,10 +253,10 @@ type runnerPreviewFixture struct {
 func newRunnerPreviewFixture(t *testing.T, source string, framing backend.LiteralFraming) *runnerPreviewFixture {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.db")
-	conn := previewTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := previewTestOpen(t, path)
 	placement := broker.Placement{Backend: "tmux", MuxSession: "preview-fixture", MuxServer: "/fixture/tmux.sock", CodingAgent: "codex",
 		MuxWindowID: new("@1"), MuxWindowName: new("fixture"), MuxPaneID: new("%1"), ColumnSide: "left"}
 	fleet, err := broker.RegisterFleet(conn, "preview fixture", func(*sqlite3.Conn, int64) (broker.Placement, error) { return placement, nil })
@@ -432,7 +432,7 @@ func previewTestEnvelope(msg broker.Message) string {
 
 func previewTestOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

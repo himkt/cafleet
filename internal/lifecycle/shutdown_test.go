@@ -64,20 +64,11 @@ func TestRunnerExitStatusKeepsNativeOutcomeSeparateFromCleanup(t *testing.T) {
 	}
 }
 
-func TestShutdownOutcomeAndNativeCauseKeepJSONShape(t *testing.T) {
+func TestNativeExitCauseJSON(t *testing.T) {
 	code := shutdownTestCode(7)
 	signal := shutdownTestSignal(9)
 	assertShutdownJSON(t, code.Cause(), `{"kind":"native_exit","exit_code":7,"exit_signal":null}`)
 	assertShutdownJSON(t, signal.Cause(), `{"kind":"native_exit","exit_code":null,"exit_signal":9}`)
-	outcome := NewShutdownOutcome(code, nil)
-	assertShutdownJSON(t, outcome, `{"native_exit":{"Code":7},"cleanup_state":"complete","diagnostics":[]}`)
-	outcome.Fail("first")
-	outcome.Fail("second")
-	assertShutdownJSON(t, outcome, `{"native_exit":{"Code":7},"cleanup_state":"incomplete","diagnostics":["first","second"]}`)
-	outcome = NewShutdownOutcome(signal, []string{"pending"})
-	assertShutdownJSON(t, outcome, `{"native_exit":{"Signal":9},"cleanup_state":"incomplete","diagnostics":["pending"]}`)
-	outcome = NewShutdownOutcome(nil, nil)
-	assertShutdownJSON(t, outcome, `{"native_exit":null,"cleanup_state":"complete","diagnostics":[]}`)
 }
 
 func TestShutdownOrdersCleanupAndUsesOriginalDeadlines(t *testing.T) {

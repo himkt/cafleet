@@ -573,7 +573,11 @@ func lookupTestProcess(t *testing.T, pid int) host.ProcessIdentity {
 
 func lookupTestDB(t *testing.T, text string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(filepath.Join(t.TempDir(), "lookup.db"))
+	registryPath := filepath.Join(t.TempDir(), "lookup.db")
+	if _, err := storage.Prepare(registryPath); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(registryPath, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,9 +586,6 @@ func lookupTestDB(t *testing.T, text string) *sqlite3.Conn {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	lookupTestExec(t, conn, fmt.Sprintf(`INSERT INTO fleets(fleet_id,name,created_at) VALUES(1,'lookup fixture',%[1]s);
 		INSERT INTO members(member_id,fleet_id,name,status,registered_at) VALUES(1,1,'Director','active',%[1]s),(2,1,'Member','active',%[1]s);
 		UPDATE fleets SET director_member_id=1 WHERE fleet_id=1;

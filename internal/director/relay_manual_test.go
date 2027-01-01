@@ -25,10 +25,10 @@ import (
 func TestDirectorRelayManualSubmitClearsOnlyAfterVerifiedEmptyRedraw(t *testing.T) {
 	root := attachmentTempRoot(t)
 	path := filepath.Join(root, "manual.db")
-	conn := sessionTestOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := sessionTestOpen(t, path)
 	sessionTestInsertFleet(t, conn)
 	sessionTestExec(t, conn, `INSERT INTO members (member_id,fleet_id,name,status,registered_at)
 		VALUES (11,1,'sender','active','2026-12-19T12:00:00.000000+00:00')`)

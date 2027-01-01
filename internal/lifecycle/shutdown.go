@@ -1,7 +1,6 @@
 package lifecycle
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -34,17 +33,6 @@ func (exit ChildExit) Cause() NativeExitCause {
 		return NativeExitCause{Kind: "native_exit", ExitSignal: &exit.Value}
 	default:
 		panic("unknown native exit kind")
-	}
-}
-
-func (exit ChildExit) MarshalJSON() ([]byte, error) {
-	switch exit.Kind {
-	case ChildExitCode:
-		return json.Marshal(struct{ Code int32 }{Code: exit.Value})
-	case ChildExitSignal:
-		return json.Marshal(struct{ Signal int32 }{Signal: exit.Value})
-	default:
-		return nil, errors.New("unknown native exit kind")
 	}
 }
 
@@ -113,17 +101,9 @@ func (deadlines ShutdownDeadlines) DisplayDeadline() time.Time { return deadline
 func (deadlines ShutdownDeadlines) StorageDeadline() time.Time { return deadlines.boundary(4) }
 
 type ShutdownOutcome struct {
-	NativeExit   *ChildExit `json:"native_exit"`
-	CleanupState string     `json:"cleanup_state"`
-	Diagnostics  []string   `json:"diagnostics"`
-}
-
-func (outcome ShutdownOutcome) MarshalJSON() ([]byte, error) {
-	type wireOutcome ShutdownOutcome
-	if outcome.Diagnostics == nil {
-		outcome.Diagnostics = []string{}
-	}
-	return json.Marshal(wireOutcome(outcome))
+	NativeExit   *ChildExit
+	CleanupState string
+	Diagnostics  []string
 }
 
 func NewShutdownOutcome(native *ChildExit, diagnostics []string) ShutdownOutcome {

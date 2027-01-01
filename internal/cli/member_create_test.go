@@ -241,14 +241,14 @@ func memberCreateTestSetup(t *testing.T, useDefault bool) *memberCreateTestFixtu
 			t.Fatal(err)
 		}
 	}
-	conn, err := storage.Open(path)
+	if _, err := storage.Prepare(path); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	fleet, err := broker.RegisterFleet(conn, "fixture fleet", func(*sqlite3.Conn, int64) (broker.Placement, error) {
 		return broker.Placement{
 			Backend: "tmux", MuxSession: "main", CodingAgent: "claude", MuxServer: memberCreateTestServer,
@@ -335,7 +335,7 @@ func (write memberCreateTestWriter) Write(p []byte) (int, error) { return write(
 
 func (f *memberCreateTestFixture) allowLaunch(t *testing.T, runner mux.CommandRunner, expectedAgent backend.Agent) *memberCreateTestLaunch {
 	t.Helper()
-	peer, err := storage.Open(f.path)
+	peer, err := storage.Invocation(f.path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -141,7 +141,7 @@ func newFleetCreateFixture(t *testing.T, backend string) fleetCreateFixture {
 	t.Helper()
 	sandbox := brokerCLI{cliSandbox: newCLISandbox(t)}
 	_, writer := sandbox.database(t, "registry")
-	observer, err := storage.Open(sandbox.path("registry"))
+	observer, err := storage.Invocation(sandbox.path("registry"), time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

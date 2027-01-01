@@ -25,14 +25,6 @@ const (
 	schemaCurrent
 )
 
-// Open gives the caller ownership of a connection with CAFleet's standard settings.
-func Open(path string) (*sqlite3.Conn, error) {
-	if path == "" || strings.ContainsRune(path, 0) {
-		return nil, fmt.Errorf("invalid database path %q", path)
-	}
-	return openConfigured(path, sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE)
-}
-
 func openConfigured(path string, flags sqlite3.OpenFlag) (*sqlite3.Conn, error) {
 	conn, err := openFile(path, flags)
 	if err != nil {
@@ -52,13 +44,7 @@ func openFile(path string, flags sqlite3.OpenFlag) (*sqlite3.Conn, error) {
 	return sqlite3.OpenFlags(path, flags)
 }
 
-// Initialize creates the current schema in an empty database and preserves existing data.
-func Initialize(conn *sqlite3.Conn) error {
-	_, err := initialize(conn, nil)
-	return err
-}
-
-func initialize(conn *sqlite3.Conn, validateFile func() error) (applied bool, err error) {
+func (selection databaseSelection) initialize(conn *sqlite3.Conn, path string) (applied bool, err error) {
 	tx, err := conn.BeginImmediate()
 	if err != nil {
 		return false, err
@@ -84,10 +70,8 @@ func initialize(conn *sqlite3.Conn, validateFile func() error) (applied bool, er
 	if err := insertMarker(conn); err != nil {
 		return false, err
 	}
-	if validateFile != nil {
-		if err := validateFile(); err != nil {
-			return false, err
-		}
+	if err := selection.checkFile(conn, path); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

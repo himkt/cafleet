@@ -194,14 +194,14 @@ func newMemberInputTestFixture(t *testing.T) memberInputTestFixture {
 		t.Fatal(err)
 	}
 	path := filepath.Join(root, "registry.db")
-	conn, err := storage.Open(path)
+	if _, err := storage.Prepare(path); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	seedMemberCLI(t, conn)
 	identity, err := storage.ReadIdentity(conn)
 	if err != nil {

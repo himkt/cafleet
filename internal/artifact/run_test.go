@@ -322,7 +322,11 @@ func runArtifactTestFixture(t *testing.T) (*sqlite3.Conn, broker.RunRecord) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := storage.Open(filepath.Join(canonical, "registry.db"))
+	registryPath := filepath.Join(canonical, "registry.db")
+	if _, err := storage.Prepare(registryPath); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(registryPath, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,9 +335,6 @@ func runArtifactTestFixture(t *testing.T) (*sqlite3.Conn, broker.RunRecord) {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	runArtifactTestExec(t, conn, `INSERT INTO fleets(fleet_id,name,created_at) VALUES (1,'fixture','2026-12-19T12:00:00.000000+00:00');
 		INSERT INTO members(member_id,fleet_id,name,status,registered_at) VALUES
 		 (1,1,'Director','active','2026-12-19T12:00:00.000000+00:00'),

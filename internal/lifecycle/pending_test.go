@@ -78,10 +78,11 @@ func TestRegisterPendingRunRollsBackBeforeCommit(t *testing.T) {
 func TestRegisterPendingRunRefusesAnotherDatabaseIdentity(t *testing.T) {
 	conn, path, spec, settings := pendingFixture(t)
 	reader := pendingOpen(t, path)
-	other := pendingOpen(t, filepath.Join(filepath.Dir(path), "other.db"))
-	if err := storage.Initialize(other); err != nil {
+	otherPath := filepath.Join(filepath.Dir(path), "other.db")
+	if _, err := storage.Prepare(otherPath); err != nil {
 		t.Fatal(err)
 	}
+	other := pendingOpen(t, otherPath)
 	identity, err := storage.ReadIdentity(other)
 	if err != nil {
 		t.Fatal(err)
@@ -220,10 +221,10 @@ func pendingFixture(t *testing.T) (*sqlite3.Conn, string, PendingMemberSpec, Run
 
 func pendingRegistry(t *testing.T, path string) (*sqlite3.Conn, PendingMemberSpec, RunSettings) {
 	t.Helper()
-	conn := pendingOpen(t, path)
-	if err := storage.Initialize(conn); err != nil {
+	if _, err := storage.Prepare(path); err != nil {
 		t.Fatal(err)
 	}
+	conn := pendingOpen(t, path)
 	fleet, err := broker.RegisterFleet(conn, "fleet", func(*sqlite3.Conn, int64) (broker.Placement, error) {
 		return broker.Placement{
 			Backend: "tmux", MuxSession: "main", CodingAgent: "codex", MuxServer: "/private/fixture",
@@ -270,7 +271,7 @@ func pendingRoot(t *testing.T) string {
 
 func pendingOpen(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(path)
+	conn, err := storage.Invocation(path, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}

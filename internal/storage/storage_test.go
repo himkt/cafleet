@@ -49,7 +49,7 @@ func TestInitializeMatchesSharedSchema(t *testing.T) {
 		t.Fatalf("invalid or repeated database identity %q", identity)
 	}
 	execSQL(t, conn, "INSERT INTO fleets(fleet_id, name, created_at) VALUES(1, 'preserved', 'fixture')")
-	if err := Initialize(conn); err != nil {
+	if _, err := Prepare(path); err != nil {
 		t.Fatal(err)
 	}
 	checkValue(t, conn, instanceQuery, identity)
@@ -79,11 +79,20 @@ func TestInitializeRollsBackSQLiteFaultsAndCanRetry(t *testing.T) {
 		},
 	} {
 		t.Run(fault.name, func(t *testing.T) {
-			conn := openConn(t, ":memory:")
+			path := filepath.Join(t.TempDir(), "fault.db")
+			selected, err := selectForSetup(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn, err := selected.open(path, sqlite3.OPEN_READWRITE)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cleanupConn(t, conn)
 			execSQL(t, conn, "CREATE VIEW retained AS SELECT 1")
 			before := readColumn(t, conn, catalogQuery)
 			fault.arm(t, conn)
-			if err := Initialize(conn); !errors.Is(err, fault.want) {
+			if _, err := selected.initialize(conn, path); !errors.Is(err, fault.want) {
 				t.Fatalf("initialization error = %v, want %v", err, fault.want)
 			}
 			if !conn.GetAutocommit() {
@@ -94,7 +103,7 @@ func TestInitializeRollsBackSQLiteFaultsAndCanRetry(t *testing.T) {
 				t.Fatalf("failed initialization left sqlite_schema %q, want %q", got, before)
 			}
 			fault.disarm(t, conn)
-			if err := Initialize(conn); err != nil {
+			if _, err := selected.initialize(conn, path); err != nil {
 				t.Fatalf("initialization retry: %v", err)
 			}
 			checkValue(t, conn, releaseQuery, cafleet.Version)
@@ -117,7 +126,7 @@ func TestCheckReleaseRefusesWithoutCreatingOrMutatingFiles(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "storage %23 #?.db")
 			if fixture.seed != "" {
 				conn := openConn(t, path)
-				if err := Initialize(conn); err != nil {
+				if _, err := Prepare(path); err != nil {
 					t.Fatal(err)
 				}
 				execSQL(t, conn, fixture.seed)
@@ -135,7 +144,7 @@ func initializedFile(t *testing.T) (*sqlite3.Conn, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "fixture.db")
 	conn := openConn(t, path)
-	if err := Initialize(conn); err != nil {
+	if _, err := Prepare(path); err != nil {
 		t.Fatal(err)
 	}
 	return conn, path
@@ -143,7 +152,7 @@ func initializedFile(t *testing.T) (*sqlite3.Conn, string) {
 
 func openConn(t *testing.T, path string) *sqlite3.Conn {
 	t.Helper()
-	conn, err := Open(path)
+	conn, err := openConfigured(path, sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE)
 	if err != nil {
 		t.Fatal(err)
 	}

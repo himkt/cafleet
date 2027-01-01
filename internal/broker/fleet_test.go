@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
@@ -111,7 +112,11 @@ func TestFleetReadsRejectInvalidStoredValues(t *testing.T) {
 
 func fleetRegistry(t *testing.T) *sqlite3.Conn {
 	t.Helper()
-	conn, err := storage.Open(filepath.Join(t.TempDir(), "fleets.db"))
+	registryPath := filepath.Join(t.TempDir(), "fleets.db")
+	if _, err := storage.Prepare(registryPath); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := storage.Invocation(registryPath, time.Now().Add(5*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,9 +125,6 @@ func fleetRegistry(t *testing.T) *sqlite3.Conn {
 			t.Error(err)
 		}
 	})
-	if err := storage.Initialize(conn); err != nil {
-		t.Fatal(err)
-	}
 	fleetExec(t, conn, `
 		INSERT INTO fleets(fleet_id, name, created_at, deleted_at) VALUES
 			(1, 'newer', '2026-01-02T00:00:00Z', NULL),
