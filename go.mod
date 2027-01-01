@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/creack/pty v1.1.24
-	github.com/mattn/go-runewidth v0.0.19
+	github.com/mattn/go-runewidth v0.0.34
 	github.com/ncruces/go-sqlite3 v0.39.1
 	github.com/rivo/uniseg v0.4.7
 	golang.org/x/sys v0.51.0
