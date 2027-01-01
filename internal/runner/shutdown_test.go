@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime"
 	"slices"
 	"syscall"
 	"testing"
@@ -38,6 +39,9 @@ func TestLiveRunnerShutdownDrainsTermTailAndRestoresAttachedStreams(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outer := runnerShutdownAttach(t)
+			if err := outer.terminal.EnterRaw(); err != nil {
+				t.Fatal(err)
+			}
 			native := NewNativeProcessHost()
 			spec := runnerProcessTestSpec(t, "shutdown")
 			spec.Argv = []string{spec.Argv[0], "-test.run=^TestLiveRunnerShutdownPrivateChild$", "--", "shutdown"}
@@ -182,7 +186,20 @@ func runnerShutdownAttach(t *testing.T) runnerShutdownOuter {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { output.Close() })
+	for _, file := range []*os.File{input, output} {
+		raw, err := file.SyscallConn()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var flagErr error
+		if err := raw.Control(func(fd uintptr) { flagErr = unix.SetNonblock(int(fd), false) }); err != nil || flagErr != nil {
+			t.Fatal(errors.Join(err, flagErr))
+		}
+	}
 	outer := runnerShutdownOuter{masterFD: masterFD, input: input, output: output, before: runnerShutdownFlags(t, input, output)}
+	if (outer.before[0]|outer.before[1])&unix.O_NONBLOCK != 0 {
+		t.Fatalf("private outer descriptors must start blocking: %v", outer.before)
+	}
 	outer.terminal, err = terminal.NewAttachedTerminal(input)
 	if err != nil {
 		t.Fatal(err)
@@ -192,15 +209,13 @@ func runnerShutdownAttach(t *testing.T) runnerShutdownOuter {
 			t.Error(err)
 		}
 	})
-	if err := outer.terminal.EnterRaw(); err != nil {
-		t.Fatal(err)
-	}
 	if err := outer.terminal.ConfigureNonblocking(output); err != nil {
 		t.Fatal(err)
 	}
 	flags := runnerShutdownFlags(t, input, output)
-	if flags[0]&unix.O_NONBLOCK == 0 || flags[1]&unix.O_NONBLOCK == 0 || flags == outer.before {
-		t.Fatalf("private outer descriptors did not enter nonblocking mode: before=%v after=%v", outer.before, flags)
+	want := [2]int{outer.before[0] | unix.O_NONBLOCK, outer.before[1] | unix.O_NONBLOCK}
+	if flags != want {
+		t.Fatalf("private outer descriptors did not enter nonblocking mode: before=%v after=%v want=%v", outer.before, flags, want)
 	}
 	return outer
 }
@@ -226,6 +241,11 @@ func runnerShutdownFlags(t *testing.T, input, output *os.File) [2]int {
 		var flagErr error
 		if err := raw.Control(func(fd uintptr) { flags[i], flagErr = unix.FcntlInt(fd, unix.F_GETFL, 0) }); err != nil || flagErr != nil {
 			t.Fatal(errors.Join(err, flagErr))
+		}
+		if runtime.GOOS == "darwin" {
+			// Darwin sets FWASWRITTEN on output independently of mutable status flags.
+			const fwaswritten = 0x10000
+			flags[i] &^= fwaswritten
 		}
 	}
 	return flags
