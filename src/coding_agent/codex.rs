@@ -24,6 +24,31 @@ use std::sync::LazyLock;
 
 const CODEX_MODAL_TAIL_ROWS: u16 = 24;
 
+pub(super) fn word_boundary(
+    previous: &str,
+    next: &str,
+    word_width: usize,
+    notification: bool,
+) -> (bool, usize) {
+    use unicode_linebreak::linebreaks;
+    use unicode_width::UnicodeWidthStr;
+
+    let punctuation = previous.ends_with('-') || previous.ends_with(':') && next.starts_with('{');
+    if !notification {
+        return (punctuation, word_width);
+    }
+    let joined = format!("{previous}{next}");
+    let boundary = punctuation
+        || previous.ends_with('/')
+        || previous.ends_with(':') && next.starts_with('[')
+        || linebreaks(&joined).any(|(offset, _)| offset == previous.len());
+    let (end, _) = linebreaks(next).next().expect("a line has an end break");
+    (
+        boundary,
+        word_width.max(next[..end].trim_matches(' ').width()),
+    )
+}
+
 pub(super) fn codex_visible_rows_cap(rows: u16) -> u16 {
     // The native cap includes the textarea's two insets.
     let composer_rows = ((u32::from(rows) * 2 / 3) as u16).max(8).min(rows);

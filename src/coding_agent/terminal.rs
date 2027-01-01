@@ -303,6 +303,7 @@ struct EditorRow {
     payload: String,
     payload_offset: usize,
     remaining: usize,
+    fills_width: bool,
     painted_remaining: usize,
     first_cell_width: usize,
     first_word_width: usize,
@@ -610,6 +611,22 @@ impl ComposerTextSpec {
                 )
             })
             .collect::<Option<Vec<_>>>()?;
+        let codex = matches!(
+            evidence.layout,
+            ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules
+        ) && format.wrap == TextWrap::Word;
+        let notification_wrap = evidence.notification_wrap_margin;
+        if codex
+            && notification_wrap.is_some()
+            && painted_width == width
+            && let [.., previous, last] = rows.as_slice()
+            && previous.fills_width
+            && last.payload.is_empty()
+            && last.caret == Some(0)
+            && !last.uncertain_suffix
+        {
+            rows.pop();
+        }
         let mut joined = String::new();
         let mut breaks = BTreeMap::new();
         let mut previous: Option<&EditorRow> = None;
@@ -618,18 +635,17 @@ impl ComposerTextSpec {
                 if previous.payload.is_empty() || row.payload.is_empty() {
                     joined.push('\n');
                 } else {
-                    let notification_wrap = evidence.notification_wrap_margin;
-                    let codex_wrap = matches!(
-                        evidence.layout,
-                        ComposerLayout::CodexBlankInsets | ComposerLayout::CodexHorizontalRules
-                    ) && format.wrap == TextWrap::Word
-                        && row.first_word_width > previous.remaining
-                        && (previous.payload.ends_with('-')
-                            || (previous.payload.ends_with(':')
-                                && (row.payload.starts_with('{')
-                                    || notification_wrap.is_some()
-                                        && row.payload.starts_with('[')))
-                            || (notification_wrap.is_some() && previous.payload.ends_with('/')));
+                    let (boundary, word_width) = if codex {
+                        super::codex::word_boundary(
+                            &previous.payload,
+                            &row.payload,
+                            row.first_word_width,
+                            notification_wrap.is_some(),
+                        )
+                    } else {
+                        (false, row.first_word_width)
+                    };
+                    let codex_wrap = boundary && word_width > previous.remaining;
                     let claude_wrap = evidence.layout == ComposerLayout::ClaudeFrame
                         && painted_width == width
                         && notification_wrap.is_some_and(|margin| {
@@ -641,7 +657,7 @@ impl ComposerTextSpec {
                         TextItem::RowJoin {
                             remaining: previous.remaining,
                             painted_remaining: previous.painted_remaining,
-                            word_width: row.first_word_width,
+                            word_width,
                             next_cell_width: row.first_cell_width,
                             terminal_wrap: previous.terminal_wrap || codex_wrap || claude_wrap,
                             word_wrap: format.wrap == TextWrap::Word,
@@ -865,6 +881,7 @@ impl ComposerTextSpec {
             payload,
             payload_offset: 0,
             remaining: text_end.saturating_sub(proven_end),
+            fills_width: rendered_end == text_end,
             painted_remaining: (payload_start + painted_width).saturating_sub(proven_end),
             first_cell_width,
             first_word_width,
