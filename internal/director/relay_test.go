@@ -179,8 +179,8 @@ func TestDirectorRelayRetiresAttemptedPreviewWithCurrentBinding(t *testing.T) {
 				"WHEN NEW.status_state='sent' BEGIN SELECT fixture_accounting_failure(); END")
 
 			host := &relayTestHost{}
-			start := time.Now()
 			empty := relayTestObservation(t, 1, "")
+			start := time.Now()
 			relay := relayState{host: host, now: start}
 			if err := relay.attach(RelayTick{Now: start, Observation: empty, Attachment: attachment}); err != nil {
 				t.Fatal(err)
@@ -192,8 +192,7 @@ func TestDirectorRelayRetiresAttemptedPreviewWithCurrentBinding(t *testing.T) {
 			}
 			relay.binding = binding
 
-			reserved := start.Add(10 * time.Millisecond)
-			attempted := reserved.Add(10 * time.Millisecond)
+			var reserved, attempted time.Time
 			const stamp = "2006-01-02T15:04:05.000000+00:00"
 			reservationSQL := fmt.Sprintf("SELECT coalesce(preview_reserved_at,'') FROM messages WHERE message_id=%d", head.MessageID)
 			clock := func() time.Time {
@@ -214,8 +213,10 @@ func TestDirectorRelayRetiresAttemptedPreviewWithCurrentBinding(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			relay.now = start.Add(30 * time.Millisecond)
-			relay.advance(RelayTick{Now: relay.now, Observation: empty})
+			stage := RelayTick{Now: time.Now(), Observation: empty}
+			relay.now = stage.Now
+			reserved, attempted = stage.Now, stage.Now.Add(10*time.Millisecond)
+			relay.advance(stage)
 			frame := "\x1b[200~" + relayTestLiteral(head) + "\x1b[201~"
 			if relay.delivery.Reason != tc.reason || relay.delivery.MessageID == nil ||
 				*relay.delivery.MessageID != head.MessageID || !slices.Equal(host.writes, []string{frame}) {
