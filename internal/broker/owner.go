@@ -24,14 +24,17 @@ func (run RunRecord) Owner() RunOwner {
 	}
 }
 
-func validateOwner(conn *sqlite3.Conn, owner RunOwner) (RunRecord, error) {
+func ValidateOwner(conn *sqlite3.Conn, owner RunOwner) (RunRecord, error) {
 	run, err := GetRun(conn, owner.RunID)
 	if err != nil {
 		return RunRecord{}, err
 	}
 	if run.OwnerEpoch != owner.OwnerEpoch || run.OwnerKind != owner.OwnerKind ||
-		run.OwnerPID != owner.OwnerPID || run.OwnerStartIdentity != owner.OwnerStartIdentity ||
-		!sameEventJSON(jsontext.Value(run.DatabaseIdentityJSON), jsontext.Value(owner.DatabaseIdentityJSON)) {
+		run.OwnerPID != owner.OwnerPID || run.OwnerStartIdentity != owner.OwnerStartIdentity {
+		return RunRecord{}, eventInvalid("member_runs.owner", "stale ownership token")
+	}
+	identity, err := decodeExactRunIdentity(owner.DatabaseIdentityJSON)
+	if err != nil || !run.DatabaseIdentity.Same(identity) {
 		return RunRecord{}, eventInvalid("member_runs.owner", "stale ownership token")
 	}
 	if err := checkRunDatabase(conn, run); err != nil {
@@ -43,7 +46,7 @@ func validateOwner(conn *sqlite3.Conn, owner RunOwner) (RunRecord, error) {
 	return run, nil
 }
 
-func checkRunDatabase(conn *sqlite3.Conn, run RunRecord) (err error) {
+func checkRunDatabase(conn *sqlite3.Conn, run RunRecord) error {
 	const field = "member_runs.database_identity_json"
 	mismatch := eventInvalid(field, "database identity changed")
 	fields, err := eventObject(jsontext.Value(run.DatabaseIdentityJSON), field)
@@ -53,25 +56,11 @@ func checkRunDatabase(conn *sqlite3.Conn, run RunRecord) (err error) {
 	if len(fields) != 4 {
 		return mismatch
 	}
-	stmt, _, err := conn.Prepare(`SELECT instance_id FROM runtime_database_identity WHERE singleton_id=1`)
-	if err != nil {
-		return databaseError(err)
-	}
-	defer closeMessageStatement(stmt, &err)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return databaseError(err)
-		}
-		return mismatch
-	}
-	instance, err := readText(stmt, 0)
+	current, err := storage.ReadIdentity(conn)
 	if err != nil {
 		return err
 	}
-	if instance != run.DatabaseIdentity.InstanceID {
-		return mismatch
-	}
-	if err := run.DatabaseIdentity.CheckFile(conn); err != nil {
+	if !current.Same(run.DatabaseIdentity) {
 		return mismatch
 	}
 	return nil
@@ -112,7 +101,7 @@ func ownedTransaction(conn *sqlite3.Conn, owner RunOwner, work func(RunRecord) e
 				}
 			}
 		}()
-		run, err := validateOwner(conn, owner)
+		run, err := ValidateOwner(conn, owner)
 		if err != nil {
 			return err
 		}
