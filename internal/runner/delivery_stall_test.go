@@ -155,7 +155,7 @@ func newDeliveryStallFixture(t *testing.T) (*coordinatorFixture, *serviceEvents)
 	if err != nil {
 		t.Fatal(err)
 	}
-	events := &serviceEvents{run: f.run, writer: writer, wake: make(chan struct{}, 1)}
+	events := &serviceEvents{run: f.run, controller: &ObservationController{started: true}, writer: writer, wake: make(chan struct{}, 1)}
 	options := f.coordinator.options
 	options.DeliveryStallBound = testDeliveryStallBound
 	options.EnqueueDeliveryResult = events.EnqueueDeliveryResult
@@ -169,6 +169,9 @@ func newDeliveryStallFixture(t *testing.T) (*coordinatorFixture, *serviceEvents)
 
 func trackDeliveryStall(t *testing.T, f *coordinatorFixture, health control.ObservationHealth) {
 	t.Helper()
+	if err := f.coordinator.HousekeepQueue(f.deadline()); err != nil && !errors.Is(err, errObservationWriterFull) {
+		t.Fatal(err)
+	}
 	if err := f.coordinator.TrackDeliveryWait(health, f.deadline()); err != nil && !errors.Is(err, errObservationWriterFull) {
 		t.Fatal(err)
 	}
@@ -204,7 +207,7 @@ func deliveryStallResult(id int64, status broker.DeliveryStatus, stage string) d
 
 func assertDeliveryStallEvents(t *testing.T, f *coordinatorFixture, events *serviceEvents, want ...deliveryStallPayload) {
 	t.Helper()
-	admitted, err := events.admitDrafts(&events.drafts)
+	admitted, err := events.admitFinalEvents()
 	if err != nil || !admitted {
 		t.Fatalf("admit delivery events: %t, %v", admitted, err)
 	}

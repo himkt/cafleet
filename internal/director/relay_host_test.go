@@ -18,11 +18,92 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/himkt/cafleet/internal/host"
+	"github.com/himkt/cafleet/internal/runner"
+	"github.com/himkt/cafleet/internal/screen"
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/himkt/cafleet/internal/terminal"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
+
+func TestDirectorTransportQuiesceDeadlineDefersInputUntilQuietTurn(t *testing.T) {
+	size := terminal.Size{Rows: 24, Cols: 80}
+	model, err := screen.New(size.Rows, size.Cols, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	transport, err := runner.NewTransport(model, runner.TransportLimits{
+		InputBytes: 64, DisplayBytes: 64, BytesPerTick: 64,
+	}, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := terminal.PreparePTY(size.Rows, size.Cols)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := native.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	quiet := relayHostTestReader(func([]byte) (int, error) { return 0, unix.EAGAIN })
+	var displayed bytes.Buffer
+	relay := &nativeRelayHost{
+		input: quiet, native: native, transport: transport, size: size, display: relayDisplay{&displayed},
+	}
+	initial := RelayTick{Now: now}
+	if err := relay.observeInput(&initial); err != nil || relay.proof == nil {
+		t.Fatalf("initial quiet turn: proof=%v, err=%v", relay.proof, err)
+	}
+
+	var forwarded bytes.Buffer
+	endpoint := struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader("redraw"), &forwarded}
+	manual := io.MultiReader(strings.NewReader("x"), quiet)
+	if _, err := transport.Tick(manual, endpoint, relay.display, relayObserver{}); err != nil {
+		t.Fatal(err)
+	}
+	if forwarded.String() != "x" || displayed.String() != "redraw" {
+		t.Fatalf("normal turn: forwarded=%q, displayed=%q", &forwarded, &displayed)
+	}
+
+	expired := RelayTick{Now: now}
+	now = expired.Now.Add(relayTurnBudget)
+	ioFailure := relayHostTestReader(func([]byte) (int, error) { return 0, os.ErrDeadlineExceeded })
+	relay.input = ioFailure
+	if err := relay.observeInput(&expired); err != nil {
+		t.Fatalf("quiesce expiry ended the relay turn: %v", err)
+	}
+	if relay.proof != nil || expired.Observation == nil || expired.Observation.Current ||
+		expired.Observation.Sequence == 0 || !expired.EditorInput {
+		t.Fatalf("expired turn: proof=%v, observation=%+v, editor input=%t",
+			relay.proof, expired.Observation, expired.EditorInput)
+	}
+
+	relay.input = quiet
+	recovered := RelayTick{Now: now}
+	if err := relay.observeInput(&recovered); err != nil {
+		t.Fatal(err)
+	}
+	if relay.proof == nil || recovered.Observation == nil || !recovered.Observation.Current ||
+		recovered.Observation.Sequence != expired.Observation.Sequence || recovered.EditorInput {
+		t.Fatalf("next quiet turn: proof=%v, observation=%+v, editor input=%t",
+			relay.proof, recovered.Observation, recovered.EditorInput)
+	}
+
+	relay.input = ioFailure
+	if err := relay.observeInput(&RelayTick{Now: now}); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("outer I/O timeout = %v; want %v", err, os.ErrDeadlineExceeded)
+	}
+}
+
+type relayHostTestReader func([]byte) (int, error)
+
+func (read relayHostTestReader) Read(p []byte) (int, error) { return read(p) }
 
 func TestDirectorTransportPrivatePTYAndSIGURGAttachment(t *testing.T) {
 	root := attachmentTempRoot(t)
