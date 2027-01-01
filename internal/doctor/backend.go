@@ -10,11 +10,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/himkt/cafleet"
+	"github.com/himkt/cafleet/internal/backend"
 	"github.com/himkt/cafleet/internal/config"
 	"github.com/himkt/cafleet/internal/install"
 )
@@ -22,33 +21,15 @@ import (
 func BackendChecks() []Check {
 	agents := install.Agents()
 	home, homeErr := config.Home()
-	path := os.Getenv("PATH")
 	rows := make([][]Check, len(agents))
 	var probes sync.WaitGroup
 	for i, agent := range agents {
 		probes.Go(func() {
-			rows[i] = checkBackend(agent, home, homeErr, backendExecutable(path, agent))
+			rows[i] = checkBackend(agent, home, homeErr, backend.ResolveExecutable(agent))
 		})
 	}
 	probes.Wait()
 	return slices.Concat(rows...)
-}
-
-func backendExecutable(path, agent string) string {
-	for _, dir := range filepath.SplitList(path) {
-		if !filepath.IsAbs(dir) {
-			continue
-		}
-		candidate := backendPath(dir, agent)
-		if info, err := os.Stat(candidate); err == nil && executableFile(info) {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func executableFile(info fs.FileInfo) bool {
-	return info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0
 }
 
 func backendPath(dir, file string) string {
@@ -106,7 +87,7 @@ func checkBackend(agent, home string, configErr error, executable string) []Chec
 				name += "." + mode
 			}
 			if _, err := os.ReadFile(preset.Target); err != nil {
-				rows = append(rows, backendFixable(name, "error", preset.Target+": "+backendIOError(err)))
+				rows = append(rows, backendFixable(name, "error", preset.Target+": "+backend.IOErrorDetail(err)))
 			} else {
 				rows = append(rows, Check{Name: name, Status: "ok", Detail: preset.Target})
 			}
@@ -165,7 +146,7 @@ func backendExtensionCheck(paths install.ExtensionPaths) Check {
 func checkBackendAsset(path, expected string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return fmt.Errorf("%s: %s", path, backendIOError(err))
+		return fmt.Errorf("%s: %s", path, backend.IOErrorDetail(err))
 	}
 	if string(data) != expected {
 		return fmt.Errorf("%s: differs from the embedded copy", path)
@@ -176,7 +157,7 @@ func checkBackendAsset(path, expected string) error {
 func checkBackendRecord(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return errors.New(backendIOError(err))
+		return errors.New(backend.IOErrorDetail(err))
 	}
 	if !utf8.Valid(data) {
 		return errors.New("stream did not contain valid UTF-8")
@@ -187,20 +168,10 @@ func checkBackendRecord(path string) error {
 	}
 	info, err := os.Stat(target)
 	if err != nil {
-		return fmt.Errorf("%s: %s", target, backendIOError(err))
+		return fmt.Errorf("%s: %s", target, backend.IOErrorDetail(err))
 	}
-	if !executableFile(info) {
+	if !backend.IsExecutableFile(info) {
 		return fmt.Errorf("%s is not an executable file", target)
 	}
 	return nil
-}
-
-func backendIOError(err error) string {
-	var errno syscall.Errno
-	if !errors.As(err, &errno) {
-		return err.Error()
-	}
-	text := errno.Error()
-	first, size := utf8.DecodeRuneInString(text)
-	return fmt.Sprintf("%c%s (os error %d)", unicode.ToUpper(first), text[size:], errno)
 }
