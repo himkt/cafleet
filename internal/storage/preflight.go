@@ -20,66 +20,104 @@ type databaseFile struct {
 	stat func() (os.FileInfo, error)
 }
 
+type databaseSelection struct {
+	canonical string
+	file      os.FileInfo
+	state     schemaState
+}
+
 // CheckRelease reads the committed release marker without modifying the selected database.
 func CheckRelease(path string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
 	defer cancel()
-	if err := checkRelease(ctx, path); err != nil {
+	selected, err := inspectDatabase(ctx, path)
+	if err == nil {
+		err = selected.state.requireCurrent()
+	}
+	if err != nil {
 		return fmt.Errorf("check database release at %q: %w", path, err)
 	}
 	return nil
 }
 
-func checkRelease(ctx context.Context, path string) (err error) {
+func inspectDatabase(ctx context.Context, path string) (selected databaseSelection, err error) {
+	if err := ctx.Err(); err != nil {
+		return selected, err
+	}
 	resolved, err := canonicalPath(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return databaseSelection{state: schemaEmpty}, nil
+	}
 	if err != nil {
-		return err
+		return selected, err
 	}
 	conn, err := openFile(resolved, sqlite3.OPEN_READONLY)
 	if err != nil {
-		return err
+		return selected, fmt.Errorf("failed to open database at '%s': %s", path, sqliteDiagnostic(err))
 	}
 	defer func() { err = errors.Join(err, conn.Close()) }()
 	conn.SetInterrupt(ctx)
 	if _, err := conn.Config(sqlite3.DBCONFIG_NO_CKPT_ON_CLOSE, true); err != nil {
-		return err
+		return selected, err
 	}
 
-	handle, err := conn.FileControl("main", sqlite3.FCNTL_FILE_POINTER)
+	source, err := connectionFile(conn)
 	if err != nil {
-		return err
-	}
-	source, err := databaseFileHandle(handle)
-	if err != nil {
-		return err
+		return selected, err
 	}
 	opened, err := source.stat()
 	if err != nil {
-		return err
+		return selected, err
 	}
 	if !opened.Mode().IsRegular() {
-		return errors.New("expected a regular database file")
+		return selected, errors.New("expected a regular database file")
 	}
 	if err := holdSharedLock(ctx, source); err != nil {
-		return err
+		return selected, err
+	}
+	// Take the size under the shared lock, including when another setup has just committed.
+	opened, err = source.stat()
+	if err != nil {
+		return selected, err
+	}
+	state, err := inspectSchema(ctx, conn, source, resolved, opened.Size())
+	if err != nil {
+		return selected, err
+	}
+	if err := confirmPath(path, resolved, opened); err != nil {
+		return selected, err
+	}
+	return databaseSelection{canonical: resolved, file: opened, state: state}, ctx.Err()
+}
+
+func inspectSchema(ctx context.Context, conn *sqlite3.Conn, source databaseFile, path string, size int64) (schemaState, error) {
+	if size == 0 {
+		return schemaEmpty, nil
 	}
 	var header [20]byte
+	if size < int64(len(header)) {
+		return schemaUnknown, errIncompatible
+	}
 	if _, err := source.ReadAt(header[:], 0); err != nil {
-		return err
+		return schemaUnknown, err
 	}
 	if string(header[:16]) != "SQLite format 3\x00" {
-		return errIncompatible
+		return schemaUnknown, errIncompatible
 	}
 	if header[18] == 2 || header[19] == 2 {
 		// A SQLite WAL read can create or update the shared index. Let SQLite
 		// recover and read the committed view only on a private copy.
-		if err := checkWALRelease(ctx, source, resolved); err != nil {
-			return err
-		}
-	} else if err := readRelease(conn); err != nil {
-		return err
+		return inspectWALSchema(ctx, source, path)
 	}
-	return confirmPath(path, resolved, opened)
+	return readSchema(conn)
+}
+
+func connectionFile(conn *sqlite3.Conn) (databaseFile, error) {
+	handle, err := conn.FileControl("main", sqlite3.FCNTL_FILE_POINTER)
+	if err != nil {
+		return databaseFile{}, err
+	}
+	return databaseFileHandle(handle)
 }
 
 func databaseFileHandle(handle any) (databaseFile, error) {
@@ -159,43 +197,39 @@ func isBusyLock(err error) bool {
 	return code.Kind() == reflect.Uint32 && code.Uint() == uint64(sqlite3.BUSY)
 }
 
-func readRelease(conn *sqlite3.Conn) error {
-	if err := conn.Exec("BEGIN"); err != nil {
-		return err
-	}
-	id, err := readApplicationID(conn)
-	if err != nil {
-		return err
-	}
-	if id != applicationID {
-		return errIncompatible
-	}
-	return checkMarker(conn)
+func readSchema(conn *sqlite3.Conn) (_ schemaState, err error) {
+	tx := conn.Begin()
+	defer func() {
+		if !conn.GetAutocommit() {
+			err = errors.Join(err, tx.Rollback())
+		}
+	}()
+	return classifySchema(conn)
 }
 
-func checkWALRelease(ctx context.Context, source databaseFile, path string) (err error) {
+func inspectWALSchema(ctx context.Context, source databaseFile, path string) (_ schemaState, err error) {
 	dir, err := os.MkdirTemp("", "cafleet-preflight-*")
 	if err != nil {
-		return err
+		return schemaUnknown, err
 	}
 	defer func() { err = errors.Join(err, os.RemoveAll(dir)) }()
 	snapshot := filepath.Join(dir, "database")
 	for {
 		copied, err := copySnapshot(ctx, source, path, snapshot)
 		if err != nil {
-			return err
+			return schemaUnknown, err
 		}
 		if copied {
 			conn, openErr := openFile(snapshot, sqlite3.OPEN_READWRITE)
 			if openErr != nil {
-				return openErr
+				return schemaUnknown, openErr
 			}
 			defer func() { err = errors.Join(err, conn.Close()) }()
 			conn.SetInterrupt(ctx)
-			return readRelease(conn)
+			return readSchema(conn)
 		}
 		if err := waitForSnapshot(ctx); err != nil {
-			return err
+			return schemaUnknown, err
 		}
 	}
 }

@@ -32,14 +32,8 @@ func DecodeIdentity(raw string) (Identity, error) {
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		return Identity{}, fmt.Errorf("decode database identity: %w", err)
 	}
-	if !filepath.IsAbs(fields.Path) || strings.ContainsRune(fields.Path, 0) {
-		return Identity{}, errors.New("database identity requires an absolute path")
-	}
-	if len(fields.InstanceID) != 32 {
-		return Identity{}, errors.New("database identity requires a 32-digit hexadecimal instance ID")
-	}
-	if _, err := hex.DecodeString(fields.InstanceID); err != nil {
-		return Identity{}, fmt.Errorf("decode database instance ID: %w", err)
+	if err := validateIdentityFields(fields.Path, fields.InstanceID); err != nil {
+		return Identity{}, err
 	}
 	if fields.Device == nil || fields.Inode == nil {
 		return Identity{}, errors.New("database identity requires a device and an inode")
@@ -50,6 +44,41 @@ func DecodeIdentity(raw string) (Identity, error) {
 		device:     *fields.Device,
 		inode:      *fields.Inode,
 	}, nil
+}
+
+func validateIdentityFields(path, instanceID string) error {
+	if !filepath.IsAbs(path) || strings.ContainsRune(path, 0) {
+		return errors.New("database identity requires an absolute path")
+	}
+	if len(instanceID) != 32 {
+		return errors.New("database identity requires a 32-digit hexadecimal instance ID")
+	}
+	if _, err := hex.DecodeString(instanceID); err != nil {
+		return fmt.Errorf("decode database instance ID: %w", err)
+	}
+	return nil
+}
+
+func (identity Identity) CanonicalPath() string {
+	return identity.path
+}
+
+// CanonicalJSON uses the field order and literal encoding of Rust's database identity.
+func (identity Identity) CanonicalJSON() ([]byte, error) {
+	if err := validateIdentityFields(identity.path, identity.InstanceID); err != nil {
+		return nil, err
+	}
+	return json.Marshal(struct {
+		Path       string `json:"canonical_path"`
+		Device     uint64 `json:"device"`
+		Inode      uint64 `json:"inode"`
+		InstanceID string `json:"instance_id"`
+	}{
+		Path:       identity.path,
+		Device:     identity.device,
+		Inode:      identity.inode,
+		InstanceID: identity.InstanceID,
+	})
 }
 
 func (identity Identity) Same(other Identity) bool {

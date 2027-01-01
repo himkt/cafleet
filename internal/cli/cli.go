@@ -1,20 +1,218 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
+	"strings"
+	"syscall"
+	"unicode/utf8"
 
 	"github.com/himkt/cafleet"
+	"github.com/himkt/cafleet/internal/config"
 )
 
-func Run(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 1 || args[0] != "--version" {
-		fmt.Fprintln(stderr, "cafleet: this Go candidate accepts only --version")
-		return 2
+const databaseHelp = "SQLite database URL `sqlite:///<path>` [default: the running version's database under ~/.local/share/cafleet]"
+
+type commandSpec struct {
+	usage    string
+	help     string
+	options  []string
+	children map[string]commandSpec
+	run      func(commandContext, []string) error
+}
+
+var rootCommand = commandSpec{
+	usage:   "cafleet [OPTIONS] <COMMAND>",
+	options: []string{"--version", "-V"},
+	help: `CAFleet — CLI for the message broker and member registry.
+
+Usage: cafleet [OPTIONS] <COMMAND>
+
+Commands:
+  setup  ` + setupSummary + `
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --database-url <URL>  ` + databaseHelp + `
+  -h, --help                Print help
+  -V, --version             Print version
+`,
+	children: map[string]commandSpec{"setup": setupCommand},
+}
+
+type commandContext struct {
+	explicitDatabaseURL *string
+	stdin               io.Reader
+	stdout              io.Writer
+	spec                commandSpec
+	databaseAtLevel     bool
+}
+
+func (ctx commandContext) databaseURL() (string, error) {
+	return config.DatabaseURL(ctx.explicitDatabaseURL)
+}
+
+func (ctx commandContext) databasePath() (string, error) {
+	url, err := ctx.databaseURL()
+	if err != nil {
+		return "", err
 	}
-	if _, err := fmt.Fprintln(stdout, "cafleet", cafleet.Version); err != nil {
-		fmt.Fprintf(stderr, "cafleet: write version: %v\n", err)
+	return config.DatabasePath(url)
+}
+
+type commandResult struct {
+	status int
+	text   string
+}
+
+func (r commandResult) Error() string { return r.text }
+
+func usageError(usage, format string, args ...any) error {
+	text := "error: " + fmt.Sprintf(format, args...)
+	if usage != "" {
+		text += "\n\nUsage: " + usage
+	}
+	return commandResult{2, text + "\n\nFor more information, try '--help'.\n"}
+}
+
+func writeOutput(out io.Writer, text string) error {
+	n, err := io.WriteString(out, text)
+	if err == nil && n != len(text) {
+		err = io.ErrShortWrite
+	}
+	if err == nil || errors.Is(err, syscall.EPIPE) {
+		return nil
+	}
+	return fmt.Errorf("failed to write output: %w", err)
+}
+
+func Run(args []string, stdout, stderr io.Writer) int {
+	err := dispatch(rootCommand, commandContext{stdin: os.Stdin, stdout: stdout}, args, true)
+	var result commandResult
+	if errors.As(err, &result) {
+		if result.status != 0 {
+			fmt.Fprint(stderr, result.text)
+			return result.status
+		}
+		err = writeOutput(stdout, result.text)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) error {
+	ctx.spec = spec
+	ctx.databaseAtLevel = false
+	if spec.run != nil {
+		return spec.run(ctx, args)
+	}
+	for len(args) > 0 {
+		rest, handled, err := ctx.consumeCommon(args)
+		if err != nil {
+			return err
+		}
+		if handled {
+			args = rest
+			continue
+		}
+		switch {
+		case root && (args[0] == "--version" || args[0] == "-V"):
+			return commandResult{0, "cafleet " + cafleet.Version + "\n"}
+		case args[0] == "help":
+			return commandHelp(spec, args[1:])
+		default:
+			if child, ok := spec.children[args[0]]; ok {
+				return dispatch(child, ctx, args[1:], false)
+			}
+			if strings.HasPrefix(args[0], "-") {
+				return unexpectedOption(spec.usage, args[0])
+			}
+			return usageError(spec.usage, "unrecognized subcommand '%s'", args[0])
+		}
+	}
+	return commandResult{2, spec.help}
+}
+
+func commandHelp(spec commandSpec, names []string) error {
+	for _, name := range names {
+		child, ok := spec.children[name]
+		if !ok {
+			return usageError(spec.usage, "unrecognized subcommand '%s'", name)
+		}
+		spec = child
+	}
+	return commandResult{0, spec.help}
+}
+
+func (ctx *commandContext) consumeCommon(args []string) ([]string, bool, error) {
+	name, inline, assigned := strings.Cut(args[0], "=")
+	switch name {
+	case "--database-url":
+		if !assigned {
+			if len(args) < 2 || !optionValue(args[1]) {
+				return nil, true, ctx.missingOptionValue(args[1:], "--database-url <URL>", "")
+			}
+			inline = args[1]
+			args = args[1:]
+		}
+		if ctx.databaseAtLevel {
+			return nil, true, usageError(ctx.spec.usage, "the argument '--database-url <URL>' cannot be used multiple times")
+		}
+		if !utf8.ValidString(inline) {
+			return nil, true, usageError(ctx.spec.usage, "invalid UTF-8 was detected in one or more arguments")
+		}
+		ctx.explicitDatabaseURL = &inline
+		ctx.databaseAtLevel = true
+		return args[1:], true, nil
+	case "--help":
+		if assigned {
+			command, _, _ := strings.Cut(ctx.spec.usage, " [")
+			return nil, true, usageError(command+" --help", "unexpected value '%s' for '--help' found; no more were expected", inline)
+		}
+		return nil, true, commandResult{0, ctx.spec.help}
+	default:
+		if strings.HasPrefix(args[0], "-h") {
+			return nil, true, commandResult{0, ctx.spec.help}
+		}
+		return args, false, nil
+	}
+}
+
+func optionValue(arg string) bool { return arg == "-" || !strings.HasPrefix(arg, "-") }
+
+func (ctx commandContext) missingOptionValue(next []string, option, choices string) error {
+	if len(next) > 0 {
+		name, _, _ := strings.Cut(next[0], "=")
+		if name == "--" && len(next) > 1 {
+			return usageError(ctx.spec.usage, "unexpected argument '%s' found", next[1])
+		}
+		if ctx.spec.options != nil && name != "--" && name != "--help" && name != "--database-url" &&
+			!strings.HasPrefix(name, "-h") && !slices.Contains(ctx.spec.options, name) {
+			return unexpectedOption(ctx.spec.usage, name)
+		}
+	}
+	return invalidOptionValue(option, "", choices)
+}
+
+func unexpectedOption(usage, argument string) error {
+	if strings.HasPrefix(argument, "--") {
+		argument, _, _ = strings.Cut(argument, "=")
+	} else if strings.HasPrefix(argument, "-") && len(argument) > 1 {
+		_, size := utf8.DecodeRuneInString(argument[1:])
+		argument = argument[:1+size]
+	}
+	return usageError(usage, "unexpected argument '%s' found", argument)
+}
+
+func invalidOptionValue(option, value, choices string) error {
+	if choices != "" {
+		return usageError("", "invalid value '%s' for '%s' (possible values: %s)", value, option, choices)
+	}
+	return usageError("", "invalid value '%s' for '%s'", value, option)
 }
