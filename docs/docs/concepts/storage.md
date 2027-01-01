@@ -36,13 +36,14 @@ Use a fresh database for each CAFleet version or incompatible development build.
 
 1. Finish and delete active fleets with their matching release before replacing its binary and assets.
 2. After upgrading, run `cafleet setup` once. It creates the version's `~/.local/share/cafleet/cafleet_<VERSION>.db` and installs the embedded assets; until then `cafleet doctor` reports the database as absent.
-3. Create your fleets anew.
+3. Check the skill names and directories printed by setup. If an earlier release installed a CAFleet skill that the current release omits, move that skill outside the backend's skills directory before restarting the backend. Setup replaces only the skill directories it lists.
+4. Create your fleets anew.
 
 For an explicit `--database-url`, select a fresh path when running setup. Use the previous release to quiesce its fleets and preserve their database and artifacts for history. Start new sessions with the matching executable, fresh database and freshly installed assets.
 
 ## Installed assets
 
-Setup writes each backend's embedded skills and any preset or plugin, and `cafleet doctor` compares every installed file with the embedded copy at each backend's resolved path. Operator customizations belong outside setup-owned assets.
+Setup writes each backend's embedded skills and any preset or plugin, and `cafleet doctor` compares each embedded file with its installed copy at the backend's resolved path. Operator customizations belong outside setup-owned assets.
 
 ## Retention and pane locks
 

@@ -65,9 +65,9 @@ Before each spawn, the Director resolves the member's backend and model from the
 
 Name a model, a backend or both. A bare Claude or GPT reference selects Claude Code or Codex on any fleet. A provider-prefixed reference such as `opencode/glm-5.3`, naming OpenCode, or a bare name only OpenCode offers that uniquely matches a catalog ID selects OpenCode; an OpenCode model named without a provider uses the Go form when your providers offer it, otherwise the Console form. The Director asks you to resolve an unknown, ambiguous or mismatched reference, a missing suitable model or an OpenCode model your providers do not offer.
 
-Explicit backend, model and effort settings take precedence over role defaults. The bundled `cafleet-model-policy` skill applies cost ranking to ordinary members without a pinned model only when your original request contains `cost efficiency mode`. It uses a catalog reviewed within 30 days. Prices are estimates.
+Explicit backend, model and effort settings take precedence over role defaults. The Director applies [cost ranking](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/director.md#cost-ranking) to ordinary members without a pinned model only when your original request contains `cost efficiency mode`. It uses a catalog reviewed within 30 days. Prices are estimates.
 
-You can invoke the same skill separately to replace a member after a demonstrated capability failure. A pinned model or effort requires your decision before replacement.
+Request [ranked replacement](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/director.md#ranked-replacement) separately to replace a member after a demonstrated capability failure. A pinned model or effort requires your decision before replacement.
 
 `cafleet member create --model <string>` forwards the value to the backend's model flag; omitted, the binary's default applies. Claude and Codex pass any value through and let the binary reject unknown models, so a new model needs no CAFleet release. OpenCode requires `<provider-id>/<model-id>`, checked at creation ([model selection contract](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/cli.md#member-create)).
 
