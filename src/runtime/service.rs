@@ -541,7 +541,7 @@ pub(crate) fn run_service(
 
     let mut conn = crate::db::connect(&settings.database_url)?;
     crate::db::classify_selected_schema(&conn, &settings.database_url).require_current()?;
-    let descriptor = load_descriptor(&conn, descriptor_path)?;
+    let mut descriptor = load_descriptor(&conn, descriptor_path)?;
     let original = storage::get_run(&conn, descriptor.identity.run_id)?;
     let creator = original.owner_process();
     ensure(
@@ -593,6 +593,7 @@ pub(crate) fn run_service(
         },
         clock.clone(),
     )?;
+    transport.lookup = super::lookup::Lookup::prepare(&mut descriptor.spawn);
     InputCoordinator::configure_transport(
         #[cfg(test)]
         services.behavior.as_ref(),
@@ -1123,6 +1124,13 @@ impl RunnerLoop<'_> {
             )
         })?;
         let child = self.native.pty.spawn(&self.descriptor.spawn)?;
+        if let Some(lookup) = &mut self.native.transport.lookup {
+            lookup.bind(
+                &self.run.backend,
+                self.run.native_version.as_deref(),
+                &child,
+            );
+        }
         with_database_deadline(self.conn, self.handshake_deadline, |conn| {
             self.lock.validate(conn, &self.run.owner())?;
             let changed=conn.execute("UPDATE member_runs SET status='running',child_pid=?1,child_start_identity=?2,started_at=?3,last_health_at=?3 WHERE run_id=?4 AND owner_epoch=?5 AND status='prepared'",params![child.pid,child.start_identity,self.native.clock.wall_stamp(),self.run.run_id,self.run.owner_epoch])?;

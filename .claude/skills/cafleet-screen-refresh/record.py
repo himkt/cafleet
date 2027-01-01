@@ -257,6 +257,7 @@ class Case:
             (claude / "settings.json").write_text(json.dumps(dict(permissions=dict(ask=[tool_name]))))
         if self.options.form == "no-tip":
             (claude / "settings.json").write_text(json.dumps(dict(permissions=dict(disableAutoMode="disable"))))
+        (codex / "hooks.json").write_text('{"hooks":{}}')
         (codex / "config.toml").write_text(
             'model = "gpt-6-luna"\nmodel_provider = "screen"\n'
             'approval_policy = "on-request"\napprovals_reviewer = "user"\nsandbox_mode = "read-only"\n'

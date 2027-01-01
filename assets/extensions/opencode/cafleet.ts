@@ -29,6 +29,30 @@ interface EventData {
   reason?: string
 }
 
+const LOOKUP_TIMEOUT_MS = 2_000
+const FETCH_PROMPT = /^\[cafleet #[1-9][0-9]* from #[1-9][0-9]*\] resume your work if something was running \| fetch(?![\s\S])/
+
+function lookupContext(executable: string, prompt: string, sessionId: string, turnId: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    if (executable !== recordedExecutable()) return resolve(undefined)
+    const child = execFile(executable, ["internal-lookup", "opencode"], { timeout: LOOKUP_TIMEOUT_MS }, (error, stdout) => {
+      if (error) return resolve(undefined)
+      try {
+        const response = JSON.parse(stdout)
+        resolve(typeof response?.context === "string" && Object.keys(response).length === 1 ? response.context : undefined)
+      } catch {
+        resolve(undefined)
+      }
+    })
+    if (!child.stdin) {
+      child.kill()
+      return resolve(undefined)
+    }
+    child.stdin.once("error", () => resolve(undefined))
+    child.stdin.end(JSON.stringify({ prompt, session_id: sessionId, turn_id: turnId }))
+  })
+}
+
 interface DirectorInput {
   director_id: number
   database_url?: string
@@ -295,6 +319,13 @@ export default Plugin.define({
           (message.metadata?.[GENERATION_KEY] as number | undefined)
         return generation === undefined || generation === goal.generation
       })
+      const lookupExecutable = process.env.CAFLEET_LOOKUP_EXE
+      const latestUser = input.messages.at(-1)
+      if (!lookupExecutable || !latestUser || latestUser.role !== "user" || !input.sessionID || !latestUser.id || latestUser.content.length !== 1) return
+      const [part] = latestUser.content
+      if (part.type !== "text" || !FETCH_PROMPT.test(part.text)) return
+      const context = await lookupContext(lookupExecutable, part.text, input.sessionID, latestUser.id).catch(() => undefined)
+      if (context !== undefined) latestUser.content = [...latestUser.content, { type: "text", text: context }]
     })
 
     const events = ctx.event.subscribe({

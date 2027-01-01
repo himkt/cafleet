@@ -411,6 +411,18 @@ impl SubmissionController {
             if matches!(write, Err(CafleetError::DeadlineExceeded)) {
                 return Ok(DeliveryReport::held("draining"));
             }
+            if matches!(write, Ok(ProgrammaticWrite::Complete { .. }))
+                && let Some(channel) = &mut io.transport.lookup
+                && let Some(Staged {
+                    message_id,
+                    phase: SlotPhase::AwaitingEnter { literal, .. },
+                    ..
+                }) = &self.staged
+                && let Err(cause) =
+                    channel.submitted(&tx, turn.recipient, *message_id, literal, io.clock.now())
+            {
+                eprintln!("Native lookup unavailable: {cause}");
+            }
             self.attempt(
                 io.transport,
                 matches!(write, Ok(ProgrammaticWrite::Pending)),

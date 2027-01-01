@@ -94,7 +94,48 @@ pub(crate) fn install_agent(
         out,
         |path, bytes| std::fs::write(path, bytes),
         remove_existing_target,
-    )
+    )?;
+    install_prompt_hook(agent, paths).map_err(|e| {
+        CafleetError::App(format!(
+            "failed to install {} prompt hook: {e}",
+            agent.name()
+        ))
+    })
+}
+
+fn install_prompt_hook(agent: CodingAgent, paths: &AgentPaths) -> io::Result<()> {
+    let name = match agent {
+        CodingAgent::Claude => "settings.json",
+        CodingAgent::Codex => "hooks.json",
+        CodingAgent::Opencode => return Ok(()),
+    };
+    let base = paths
+        .skills_dir
+        .parent()
+        .expect("skill directory has a configuration root");
+    let target = base.join(name);
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let raw = exe
+        .to_str()
+        .filter(|path| !path.contains(['\r', '\n']))
+        .ok_or_else(|| io::Error::other("hook executable requires a single-line UTF-8 path"))?;
+    let quoted = crate::cli::shell_word(raw);
+    let command = format!(
+        r#"[ "$CAFLEET_LOOKUP_EXE" = {quoted} ] || exit 0; exec {quoted} internal-lookup {}"#,
+        agent.name()
+    );
+    let config = serde_json::json!({"hooks":{"UserPromptSubmit":[{"hooks":[
+        {"type":"command","command":command,"timeout":2}
+    ]}]}});
+    let fragment = paths.skills_dir.join("cafleet/lookup-hook.json");
+    std::fs::write(fragment, format!("{config}\n"))?;
+    let mut file = tempfile::NamedTempFile::new_in(base)?;
+    writeln!(file, "{config}")?;
+    match file.persist_noclobber(&target) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e.error),
+    }
 }
 
 fn install_agent_with(
@@ -447,7 +488,20 @@ mod tests {
             fs::read_to_string(record).unwrap(),
             format!("{}\n", exe.display())
         );
-        install(CodingAgent::Codex);
+        for (agent, name) in [
+            (CodingAgent::Codex, "hooks.json"),
+            (CodingAgent::Claude, "settings.json"),
+        ] {
+            install(agent);
+            let path = base.join(name);
+            let fragment = base.join("skills/cafleet/lookup-hook.json");
+            let config = fs::read_to_string(&fragment).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), config);
+            assert!(config.contains(&format!("internal-lookup {}", agent.name())));
+            fs::write(&path, b"{ }\n").unwrap();
+            install(agent);
+            assert_eq!(fs::read(&path).unwrap(), b"{ }\n");
+        }
         for (source, path) in [
             ("codex/cafleet.rules", "rules/cafleet.rules"),
             ("opencode/cafleet.md", "agents/cafleet.md"),

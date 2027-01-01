@@ -64,7 +64,7 @@ PTY transport continues under SQLite contention. Events become durable at commit
 
 ## Follow a message
 
-A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. A recipient seeing a `fetch` reference runs `cafleet message show MESSAGE_ID --json` on the original database and reads the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
+A member or Director runs `cafleet message send` with the sender ID, recipient ID and body. The broker stores the original body and returns a queued receipt with a message ID. For an ordinary notification the native prompt hook can attach the original message before inference. Use the matching attachment or run `cafleet message show MESSAGE_ID --json` on the original database to read the exact `message.text`. Match the ID and sender in the envelope and handle the ID once per database. Verify linked runtime events separately as described under [Answer an observed request](#answer-an-observed-request).
 
 ### Recipient PTY delivery
 

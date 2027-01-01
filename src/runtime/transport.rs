@@ -122,6 +122,7 @@ pub(crate) struct Transport {
     editor_input_generation: u64,
     human_generation: u64,
     pointer_generation: u64,
+    pub(super) lookup: Option<super::lookup::Lookup>,
     input_classifier: InputClassifier,
     last_prefix_byte: Option<Instant>,
     manual_submit: ManualSubmit,
@@ -237,6 +238,7 @@ impl Transport {
             editor_input_generation: 0,
             human_generation: 0,
             pointer_generation: 0,
+            lookup: None,
             input_classifier: InputClassifier::default(),
             last_prefix_byte: None,
             manual_submit: ManualSubmit::default(),
@@ -267,6 +269,9 @@ impl Transport {
             human_bytes: self.drain_outer(human)?,
             ..TransportProgress::default()
         };
+        if let Some(lookup) = &mut self.lookup {
+            lookup.poll(self.clock.now());
+        }
         progress.forwarded_bytes = self.forward_input(pty, usize::MAX)?;
         if let Some(remainder) = self.observation_remainder.take() {
             self.observe_tick_child(&remainder, observer)?;
@@ -594,6 +599,9 @@ impl Transport {
 
     fn count_input(&mut self, classified: InputCounts) {
         if classified.affects_editor() {
+            if let Some(lookup) = &mut self.lookup {
+                lookup.cancel();
+            }
             self.manual_output_boundary = Some(self.screen_seq());
             self.editor_input_generation = self
                 .editor_input_generation
@@ -797,6 +805,9 @@ impl Transport {
         let write_deadline = guard.begin_write(self, bytes, completion_deadline)?;
         self.invalidate_input_drain();
         check_deadline(self.clock.now(), write_deadline)?;
+        if let Some(lookup) = &mut self.lookup {
+            lookup.cancel();
+        }
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
         let may_have_written = match &result {

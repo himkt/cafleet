@@ -107,12 +107,13 @@ pub(crate) fn run(
         if size != initial_size {
             relay.transport.resize(&mut relay.pty, size)?;
         }
-        let spec = SpawnSpec {
+        let mut spec = SpawnSpec {
             argv,
             cwd,
             environment: Vec::new(),
             size,
         };
+        relay.transport.lookup = super::lookup::Lookup::prepare(&mut spec);
         let child = relay.pty.spawn_launch(&spec)?;
         relay.serve_pty(child, &spec.argv, requested, database_url, table)
     })();
@@ -234,6 +235,9 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             context,
             child,
         )?;
+        if let Some(lookup) = &mut self.transport.lookup {
+            lookup.bind(agent.name(), Some(version), child);
+        }
         let director = Director::new(
             session,
             settings,

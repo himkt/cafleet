@@ -47,6 +47,8 @@ enum Command {
         #[arg(last = true, required = true, num_args = 1.., value_name = "COMMAND")]
         native: Vec<String>,
     },
+    #[command(hide = true)]
+    InternalLookup { backend: String },
     #[command(name = "__member-run", hide = true)]
     MemberRun {
         #[arg(long, value_name = "ABSOLUTE_PATH")]
@@ -100,6 +102,9 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<(), CafleetError
         Err(error) => exit_parse_error(error),
     };
     match args.command {
+        Command::InternalLookup { backend } => {
+            write_output(&crate::runtime::lookup::hook(&backend).to_string())
+        }
         Command::Launch { native } => {
             let code = crate::runtime::director::run(
                 args.database_url,
@@ -261,7 +266,9 @@ fn require_director(
 fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
     let director = director_only(&command);
     match command {
-        Command::Launch { .. } => unreachable!("launch dispatches before database settings"),
+        Command::Launch { .. } | Command::InternalLookup { .. } => {
+            unreachable!("launch dispatches before database settings")
+        }
         Command::Setup(cmd) => setup::run(settings, cmd),
         Command::Doctor(cmd) => setup::doctor(settings, cmd),
         Command::MemberRun { descriptor } => {
@@ -311,6 +318,7 @@ fn dispatch(settings: &Settings, command: Command) -> Result<(), CafleetError> {
                 Command::Input(cmd) => runtime::input(&mut conn, settings, cmd, deadline),
                 Command::Setup(_)
                 | Command::Launch { .. }
+                | Command::InternalLookup { .. }
                 | Command::Doctor(_)
                 | Command::MemberRun { .. }
                 | Command::Permission(_) => {
@@ -327,7 +335,7 @@ pub(crate) fn database_option(database_url: Option<&str>) -> String {
     })
 }
 
-fn shell_word(value: &str) -> Cow<'_, str> {
+pub(crate) fn shell_word(value: &str) -> Cow<'_, str> {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_./:~@%+=,-".contains(c);
     if value.contains(['\r', '\n']) {
         Cow::Owned(format!(

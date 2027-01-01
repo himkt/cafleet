@@ -7,6 +7,7 @@ pub(crate) mod director_status;
 mod input;
 pub(crate) mod input_client;
 mod lifecycle;
+pub(crate) mod lookup;
 mod marker;
 pub(crate) mod observation;
 mod press;
