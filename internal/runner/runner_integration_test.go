@@ -197,8 +197,21 @@ func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const columns = 104
-	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, ""))
+	size, err := outer.terminal.Size()
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyPaint := runnerIntegrationComposer(size, "")
+	runnerShutdownExpectBytes(t, outer.masterFD, emptyPaint)
+	running := handshakeReadRun(t, f.creator, f.run.RunID)
+	frame, err := creator.Exchange(runnerIntegrationHealthRequest(t, started.Identity), deadline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := control.DecodeHealth(frame.Body, running)
+	if err != nil || health.OutputSeq != uint64(len(emptyPaint)) {
+		t.Fatalf("empty editor observation: health = %+v, error = %v", health, err)
+	}
 
 	expired := control.InputRequest{Kind: "submit_prompt", Identity: started.Identity, ExpiresAtMonoNS: 1,
 		OperationKey: "prompt:expired-integration", Literal: "expired input must stay off the PTY"}
@@ -223,8 +236,8 @@ func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
 	if n, err := lost.Read(lostReply[:]); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("closed reply path read error = %v, want EOF", err)
 	}
-	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, runnerIntegrationLiteral))
-	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, ""))
+	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(size, runnerIntegrationLiteral))
+	runnerShutdownExpectBytes(t, outer.masterFD, emptyPaint)
 
 	stored := runnerIntegrationWaitForAcceptedInput(t, f, request.OperationKey)
 	digest, err := broker.InputPayloadDigest(f.run.RunID, "prompt", runnerIntegrationLiteral)
@@ -556,14 +569,14 @@ const (
 	runnerIntegrationBarrierAck   = "native-barrier-received\r\n"
 )
 
-func runnerIntegrationComposer(cols int, literal string) string {
+func runnerIntegrationComposer(size terminal.Size, literal string) string {
 	text := literal
 	if literal == "" {
 		text = "\x1b[2mAsk Codex\x1b[0m"
 	}
-	border := strings.Repeat("─", cols)
-	return fmt.Sprintf("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[17;1H%s\r\n\x1b[1m›\x1b[0m %s\r\n%s\r\n  GPT-6\x1b[18;%dH",
-		border, text, border, len(literal)+3)
+	border := strings.Repeat("─", int(size.Cols))
+	return fmt.Sprintf("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[%d;1H%s\r\n\x1b[1m›\x1b[0m %s\r\n%s\r\n  GPT-6\x1b[%d;%dH",
+		int(size.Rows)-3, border, text, border, int(size.Rows)-2, len(literal)+3)
 }
 
 func runnerIntegrationInputChild(t *testing.T) {
@@ -593,11 +606,11 @@ func runnerIntegrationInputChild(t *testing.T) {
 			t.Fatalf("native received %q, error = %v, want %q", got[:n], err, want)
 		}
 	}
-	write(runnerIntegrationComposer(int(size.Cols), ""))
+	write(runnerIntegrationComposer(size, ""))
 	readExact("\x1b[200~" + runnerIntegrationLiteral + "\x1b[201~")
-	write(runnerIntegrationComposer(int(size.Cols), runnerIntegrationLiteral))
+	write(runnerIntegrationComposer(size, runnerIntegrationLiteral))
 	readExact("\r")
-	write(runnerIntegrationComposer(int(size.Cols), ""))
+	write(runnerIntegrationComposer(size, ""))
 	readExact(runnerIntegrationInputBarrier)
 	write(runnerIntegrationBarrierAck)
 	select {

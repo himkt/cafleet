@@ -56,7 +56,7 @@ func TestRelayAttachmentResolverSelectsRegistryLazilyAndVerifiesMux(t *testing.T
 	child, executable := resolverNativeFixture(t, "codex", "codex 0.177.4+fixture.1")
 	argv := []string{executable, "--literal=argument"}
 	t.Setenv("HOME", "relative-home")
-	defaultResolver := NewRelayAttachmentResolver(nil)
+	defaultResolver := newRelayAttachmentResolver(nil, resolverCallerAncestry)
 	defaultHome := t.TempDir()
 	t.Setenv("HOME", defaultHome)
 	defaultURL, err := config.DatabaseURL(nil)
@@ -116,7 +116,8 @@ func TestRelayAttachmentResolverSelectsRegistryLazilyAndVerifiesMux(t *testing.T
 			resolverMuxFixture(t, tc.panePID, tc.contextPane)
 			ctx, cancel := resolverContext(t)
 			defer cancel()
-			got, err := NewRelayAttachmentResolver(&tc.url)(ctx, child, argv, "codex", tc.identity)
+			resolve := newRelayAttachmentResolver(&tc.url, resolverCallerAncestry)
+			got, err := resolve(ctx, child, argv, "codex", tc.identity)
 			if tc.want != "" {
 				resolverRequireRefusal(t, got, err, tc.want)
 				return
@@ -124,6 +125,17 @@ func TestRelayAttachmentResolverSelectsRegistryLazilyAndVerifiesMux(t *testing.T
 			resolverRequireAttachment(t, got, err, child, tc.identity)
 		})
 	}
+}
+
+func resolverCallerAncestry(context.Context) (mux.CallerAncestry, error) {
+	callerPID := os.Getpid()
+	walk := mux.WalkCaller(callerPID, func(pid int) (*mux.CallerProcess, error) {
+		if pid != callerPID {
+			return nil, fmt.Errorf("unexpected lookup for PID %d", pid)
+		}
+		return &mux.CallerProcess{ParentPID: 1, Argv: os.Args}, nil
+	})
+	return walk, walk.RequireComplete()
 }
 
 func resolverNativeFixture(t *testing.T, agent, version string) (host.ProcessIdentity, string) {

@@ -35,8 +35,14 @@ func TestDirectorTransportPrivatePTYAndSIGURGAttachment(t *testing.T) {
 	if err := pty.Setsize(master, &pty.Winsize{Rows: 26, Cols: 180}); err != nil {
 		t.Fatal(err)
 	}
+	relayHostTestControl(t, slave, func(fd uintptr) error {
+		return unix.SetNonblock(int(fd), false)
+	})
 	before := relayHostTestAttributes(t, slave)
 	beforeFlags := relayHostTestFlags(t, slave)
+	if beforeFlags&unix.O_NONBLOCK != 0 {
+		t.Fatalf("private outer PTY must start blocking: flags %#x", beforeFlags)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, sessionTestExecutable(t), "-test.run=^TestDirectorTransportRelayHelper$")
@@ -57,6 +63,9 @@ func TestDirectorTransportPrivatePTYAndSIGURGAttachment(t *testing.T) {
 	relayHostTestReadUntil(t, ctx, master, &displayed, "private-native-ready")
 	if got := relayHostTestAttributes(t, slave); got.Lflag&(unix.ICANON|unix.ECHO|unix.ISIG) != 0 {
 		t.Fatalf("outer private PTY did not enter raw mode: local flags %#x", got.Lflag)
+	}
+	if got, want := relayHostTestFlags(t, slave), beforeFlags|unix.O_NONBLOCK; got != want {
+		t.Fatalf("outer PTY flags during relay = %#x; want %#x", got, want)
 	}
 	runner := attachmentProcess(t, cmd.Process.Pid)
 	request := func() error {
@@ -254,6 +263,11 @@ func relayHostTestFlags(t *testing.T, file *os.File) int {
 		flags, err = unix.FcntlInt(fd, unix.F_GETFL, 0)
 		return err
 	})
+	if runtime.GOOS == "darwin" {
+		// Darwin sets FWASWRITTEN on output independently of mutable status flags.
+		const fwaswritten = 0x10000
+		flags &^= fwaswritten
+	}
 	return flags
 }
 

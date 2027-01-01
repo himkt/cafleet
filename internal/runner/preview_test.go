@@ -159,34 +159,64 @@ func TestPreviewClosesInterruptedPasteWithoutEnter(t *testing.T) {
 	f := newRunnerPreviewFixture(t, "member", "bracketed_paste")
 	head := f.queue(t, "message body")
 	literal := previewTestEnvelope(head) + "body: message body"
-	prefix := "\x1b[200~" + literal[:20]
+	const open, close = "\x1b[200~", "\x1b[201~"
+	prefix := open + literal[:20]
 	var child bytes.Buffer
-	accepted := false
-	writer := func(data []byte, deadline time.Time) (int, error) {
-		if !accepted {
-			accepted = true
-			if string(data) != "\x1b[200~"+literal+"\x1b[201~" {
-				t.Fatalf("first paste attempt = %q", data)
+
+	wire := transportTestNew(t, transportTestLimits())
+	wire.now, wire.until = f.now, f.deadline()
+	native := NewNativeWriter(wire.transport)
+	stageProof := transportTestProof(t, wire)
+	bindWriter := func(proof *DrainedInput, sink writerTestSink) PreviewWriter {
+		return func(data []byte, deadline time.Time) (int, error) {
+			if f.conn.GetAutocommit() {
+				t.Fatal("native preview offer requires the guarded SQLite transaction")
 			}
-			n, _ := child.WriteString(prefix)
-			return n, io.ErrShortWrite
+			if !deadline.Equal(wire.until) {
+				t.Fatalf("native preview deadline = %v; want %v", deadline, wire.until)
+			}
+			writerTestReady(t, native, wire, proof)
+			result, err := native.WritePreview(proof, sink, data, deadline)
+			return result.Bytes, err
 		}
-		if string(data) != "\x1b[201~" {
-			t.Fatalf("interrupted paste cleanup = %q; want closing marker", data)
+	}
+	stage := bindWriter(stageProof, func(data []byte) (int, error) {
+		if string(data) != open+literal+close {
+			t.Fatalf("first paste attempt = %q", data)
 		}
-		return child.Write(data)
+		n, _ := child.WriteString(prefix)
+		return n, io.ErrShortWrite
+	})
+	f.preview.options.PreparePasteCleanup = func(deadline time.Time) (PreviewWriter, error) {
+		if !f.conn.GetAutocommit() {
+			t.Fatal("cleanup proof acquisition requires an idle SQLite connection")
+		}
+		if child.String() != prefix {
+			t.Fatalf("child bytes before cleanup preparation = %q; want %q", child.Bytes(), prefix)
+		}
+		writerTestRefused(t, wire.transport.ValidateInputProof(stageProof, deadline))
+		drain, err := wire.transport.QuiesceForPreviewContinuation(&wire.outer, &wire.native, &wire.display, &wire.observer, deadline)
+		if err != nil || drain.Proof == nil || drain.Proof == stageProof || drain.Blocker != "" {
+			t.Fatalf("cleanup drain = %+v, %v; want a fresh unblocked proof", drain, err)
+		}
+		return bindWriter(drain.Proof, func(data []byte) (int, error) {
+			if string(data) != close {
+				t.Fatalf("interrupted paste cleanup = %q; want closing marker", data)
+			}
+			return child.Write(data)
+		}), nil
 	}
-	if _, err := f.preview.Step(f.observation(t, 1, ""), f.deadline(), writer); err != nil && !errors.Is(err, io.ErrShortWrite) {
-		t.Fatal(err)
+	if _, err := f.preview.Step(f.observation(t, 1, ""), f.deadline(), stage); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("interrupted paste error = %v; want %v", err, io.ErrShortWrite)
 	}
-	if child.String() != prefix+"\x1b[201~" {
+	if child.String() != prefix+close {
 		t.Fatalf("partial paste bytes = %q; want only accepted prefix and closing marker", child.Bytes())
 	}
 	f.requireMessage(t, head.MessageID, "uncertain", false)
-	f.step(t, f.observation(t, 2, literal), writer)
-	if child.String() != prefix+"\x1b[201~" {
-		t.Fatalf("uncertain notification accepted Enter or another write: %q", child.Bytes())
-	}
+	f.step(t, f.observation(t, 2, literal), func(data []byte, _ time.Time) (int, error) {
+		t.Fatalf("uncertain notification attempted another offer: %q", data)
+		return 0, nil
+	})
 }
 
 const previewTestStamp = "2026-01-01T00:00:00.000000+00:00"
