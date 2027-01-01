@@ -19,6 +19,7 @@ func pipeTestEnv(root string) []string {
 		"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
 		"XDG_RUNTIME_DIR=" + filepath.Join(root, "runtime"),
 		"TMPDIR=" + filepath.Join(root, "tmp"),
+		"GOCOVERDIR=" + filepath.Join(root, "coverage"),
 		"LC_ALL=C",
 	}
 }
@@ -49,7 +50,7 @@ func TestVersionWithClosedStdoutPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"home", "config", "runtime", "tmp"} {
+	for _, dir := range []string{"home", "config", "runtime", "tmp", "coverage"} {
 		if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
 			t.Fatal(err)
 		}

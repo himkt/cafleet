@@ -37,13 +37,14 @@ func (s paritySandbox) environment() []string {
 		"CODEX_HOME=" + filepath.Join(s.root, "codex"),
 		"OPENCODE_CONFIG_DIR=" + filepath.Join(s.root, "opencode"),
 		"TMPDIR=" + filepath.Join(s.root, "tmp"),
+		"GOCOVERDIR=" + filepath.Join(s.root, "coverage"),
 		"LC_ALL=C",
 	}
 }
 
 var parityDirectories = []string{
 	"home", "home/.local", "home/.local/share", parityDatabaseDirectory,
-	"config", "data", "runtime", "claude", "codex", "opencode", "tmp", "databases",
+	"config", "data", "runtime", "claude", "codex", "opencode", "tmp", "databases", "coverage",
 }
 
 func newParitySandbox(t *testing.T) paritySandbox {
