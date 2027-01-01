@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,9 +23,11 @@ import (
 
 	"github.com/himkt/cafleet/internal/artifact"
 	"github.com/himkt/cafleet/internal/broker"
+	"github.com/himkt/cafleet/internal/clock"
 	"github.com/himkt/cafleet/internal/control"
 	"github.com/himkt/cafleet/internal/host"
 	"github.com/himkt/cafleet/internal/storage"
+	"github.com/himkt/cafleet/internal/terminal"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
@@ -156,6 +159,192 @@ func TestMemberRunnerCarriesStartupConnectionThroughTransportAndShutdown(t *test
 	}
 }
 
+func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
+	f := newRunnerIntegrationFixtureForNative(t, runnerIntegrationCreator(t), "input")
+	outer := runnerShutdownAttach(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	type result struct {
+		code int
+		err  error
+	}
+	done := make(chan struct{})
+	var outcome result
+	go func() {
+		defer close(done)
+		outcome.code, outcome.err = runMemberWith(ctx, f.runner, f.paths.Descriptor, outer.terminal,
+			func(broker.RunRecord, artifact.SpawnSpec) error { return nil })
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(runnerProcessTestBudget):
+			t.Error("private input runner did not stop after cancellation")
+		}
+	})
+	deadline := func() time.Time { return time.Now().Add(runnerProcessTestBudget) }
+	creator, err := control.ConnectStarting(f.paths.ControlSocket, deadline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { creator.Close() })
+	prepared, err := creator.Prepare(f.descriptor.Identity, 8_000, deadline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.publishPrepared(t, prepared.Identity.OwnerEpoch)
+	started, err := creator.Start(prepared.Identity, "%9", deadline())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const columns = 104
+	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, ""))
+
+	expired := control.InputRequest{Kind: "submit_prompt", Identity: started.Identity, ExpiresAtMonoNS: 1,
+		OperationKey: "prompt:expired-integration", Literal: "expired input must stay off the PTY"}
+	_, err = runnerIntegrationInputReply(t, f.paths.ControlSocket, expired)
+	if err == nil || err.Error() != "operation exceeded its deadline" {
+		t.Fatalf("expired submission error = %v", err)
+	}
+	if count := runnerIntegrationCountInputRows(t, f.creator, f.run.RunID); count != 0 {
+		t.Fatalf("expired submission created %d receipt rows", count)
+	}
+
+	request := control.InputRequest{Kind: "submit_prompt", Identity: started.Identity,
+		OperationKey: "prompt:integration-lost-reply", Literal: runnerIntegrationLiteral}
+	request = runnerIntegrationInputBudget(t, request, runnerProcessTestBudget)
+	lost := runnerIntegrationDialInput(t, f.paths.ControlSocket)
+	// Keep the write half open so the pump can finish an admitted request while the reply path is gone.
+	if err := lost.CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+	runnerIntegrationWriteInput(t, lost, request)
+	var lostReply [1]byte
+	if n, err := lost.Read(lostReply[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("closed reply path read error = %v, want EOF", err)
+	}
+	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, runnerIntegrationLiteral))
+	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationComposer(columns, ""))
+
+	stored := runnerIntegrationWaitForAcceptedInput(t, f, request.OperationKey)
+	digest, err := broker.InputPayloadDigest(f.run.RunID, "prompt", runnerIntegrationLiteral)
+	if err != nil || stored.Kind != "prompt" || stored.PayloadDigest != digest || stored.DeferredAt != nil || stored.StopCause != nil {
+		t.Fatalf("accepted receipt = %+v, digest error = %v", stored, err)
+	}
+	request = runnerIntegrationInputBudget(t, request, runnerProcessTestBudget)
+	readback, err := runnerIntegrationInputReply(t, f.paths.ControlSocket, request)
+	if err != nil || readback.Submission == nil || readback.Submission.InputID == nil ||
+		*readback.Submission.InputID != stored.InputID || readback.Submission.Status != "accepted" || readback.Submission.Stage != "submitted" {
+		t.Fatalf("same-key retry = %+v, error = %v, want accepted receipt %d", readback.Submission, err, stored.InputID)
+	}
+	if n, err := unix.Write(outer.masterFD, []byte(runnerIntegrationInputBarrier)); err != nil || n != len(runnerIntegrationInputBarrier) {
+		t.Fatalf("drive input barrier: wrote %d, error = %v", n, err)
+	}
+	runnerShutdownExpectBytes(t, outer.masterFD, runnerIntegrationBarrierAck)
+	if count := runnerIntegrationCountInputRows(t, f.creator, f.run.RunID); count != 1 {
+		t.Fatalf("lost submission reply and retry left %d receipt rows, want 1", count)
+	}
+	after, err := broker.FindInput(f.creator, f.run.RunID, request.OperationKey)
+	if err != nil || !reflect.DeepEqual(after, stored) {
+		t.Fatalf("retry changed receipt: before = %+v, after = %+v, error = %v", stored, after, err)
+	}
+	if _, err := creator.Shutdown(started.Identity, deadline()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(runnerProcessTestBudget):
+		t.Fatal("private input runner did not return after shutdown")
+	}
+	if outcome.code != runnerIntegrationCode || outcome.err != nil {
+		t.Fatalf("private input runner exited with status %d, error = %v", outcome.code, outcome.err)
+	}
+}
+
+func runnerIntegrationInputBudget(t *testing.T, request control.InputRequest, remaining time.Duration) control.InputRequest {
+	t.Helper()
+	sample, err := clock.Now()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.ExpiresAtMonoNS, err = clock.Capture(time.Now().Add(remaining), sample)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func runnerIntegrationDialInput(t *testing.T, path string) *net.UnixConn {
+	t.Helper()
+	deadline := time.Now().Add(runnerProcessTestBudget)
+	dialer := net.Dialer{Deadline: deadline}
+	conn, err := dialer.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	return conn.(*net.UnixConn)
+}
+
+func runnerIntegrationWriteInput(t *testing.T, conn *net.UnixConn, request control.InputRequest) {
+	t.Helper()
+	frame, err := control.EncodeInputRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := conn.Write(frame); err != nil || n != len(frame) {
+		t.Fatalf("send private input request: wrote %d of %d, error = %v", n, len(frame), err)
+	}
+}
+
+func runnerIntegrationInputReply(t *testing.T, path string, request control.InputRequest) (control.InputReply, error) {
+	t.Helper()
+	conn := runnerIntegrationDialInput(t, path)
+	defer conn.Close()
+	runnerIntegrationWriteInput(t, conn, request)
+	frame, err := control.ReadReply(conn, time.Now().Add(runnerProcessTestBudget))
+	if err != nil {
+		t.Fatalf("read private input reply: %v", err)
+	}
+	return control.DecodeInputReply(frame.Body, request)
+}
+
+func runnerIntegrationWaitForAcceptedInput(t *testing.T, f runnerIntegrationFixture, key string) *broker.InputOperation {
+	t.Helper()
+	var last *broker.InputOperation
+	for deadline := time.Now().Add(runnerProcessTestBudget); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		input, err := broker.FindInput(f.creator, f.run.RunID, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last = input
+		if input != nil && input.State == "accepted" {
+			return input
+		}
+	}
+	t.Fatalf("missing accepted receipt after reply loss, last receipt = %+v", last)
+	return nil
+}
+
+func runnerIntegrationCountInputRows(t *testing.T, conn *sqlite3.Conn, runID int64) int64 {
+	t.Helper()
+	stmt, _, err := conn.Prepare("SELECT count(*) FROM member_input_operations WHERE run_id = ?1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	if err := stmt.BindInt64(1, runID); err != nil {
+		t.Fatal(err)
+	}
+	if !stmt.Step() {
+		t.Fatalf("read private receipt count: %v", stmt.Err())
+	}
+	return stmt.ColumnInt64(0)
+}
+
 type runnerIntegrationFixture struct {
 	runner, creator *sqlite3.Conn
 	run             broker.RunRecord
@@ -164,6 +353,11 @@ type runnerIntegrationFixture struct {
 }
 
 func newRunnerIntegrationFixture(t *testing.T, creator host.ProcessIdentity) runnerIntegrationFixture {
+	t.Helper()
+	return newRunnerIntegrationFixtureForNative(t, creator, "native")
+}
+
+func newRunnerIntegrationFixtureForNative(t *testing.T, creator host.ProcessIdentity, nativeMode string) runnerIntegrationFixture {
 	t.Helper()
 	// Keep derived control paths under the shorter native Unix sockaddr limit.
 	dir, err := os.MkdirTemp("/tmp", "ri-")
@@ -231,7 +425,7 @@ func newRunnerIntegrationFixture(t *testing.T, creator host.ProcessIdentity) run
 	})
 	run = handshakeReadRun(t, conn, run.RunID)
 	spec := runnerProcessTestSpec(t, "integrated")
-	spec.Argv = []string{spec.Argv[0], "-test.run=^TestMemberRunnerIntegrationPrivateChild$", "--", "native"}
+	spec.Argv = []string{spec.Argv[0], "-test.run=^TestMemberRunnerIntegrationPrivateChild$", "--", nativeMode}
 	spec.Cwd = root
 	descriptor, err := artifact.NewLaunchDescriptor(run, spec)
 	if err != nil {
@@ -349,7 +543,67 @@ func TestMemberRunnerIntegrationPrivateChild(t *testing.T) {
 		case <-time.After(3 * runnerProcessTestBudget):
 			t.Fatal("private native did not receive shutdown TERM")
 		}
+	case "input":
+		runnerIntegrationInputChild(t)
 	default:
 		t.Fatal("unknown integrated runner fixture mode")
+	}
+}
+
+const (
+	runnerIntegrationLiteral      = "fixture literal ;$"
+	runnerIntegrationInputBarrier = "manual-barrier\r"
+	runnerIntegrationBarrierAck   = "native-barrier-received\r\n"
+)
+
+func runnerIntegrationComposer(cols int, literal string) string {
+	text := literal
+	if literal == "" {
+		text = "\x1b[2mAsk Codex\x1b[0m"
+	}
+	border := strings.Repeat("─", cols)
+	return fmt.Sprintf("\x1b[?1049h\x1b[?2004h\x1b[2J\x1b[17;1H%s\r\n\x1b[1m›\x1b[0m %s\r\n%s\r\n  GPT-6\x1b[18;%dH",
+		border, text, border, len(literal)+3)
+}
+
+func runnerIntegrationInputChild(t *testing.T) {
+	attached, err := terminal.NewAttachedTerminal(os.Stdin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attached.Close()
+	if err := attached.EnterRaw(); err != nil {
+		t.Fatal(err)
+	}
+	size, err := attached.Size()
+	if err != nil {
+		t.Fatal(err)
+	}
+	termination := make(chan os.Signal, 1)
+	signal.Notify(termination, syscall.SIGTERM)
+	defer signal.Stop(termination)
+	write := func(data string) {
+		if _, err := io.WriteString(os.Stdout, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readExact := func(want string) {
+		got := make([]byte, len(want))
+		if n, err := io.ReadFull(os.Stdin, got); err != nil || string(got) != want {
+			t.Fatalf("native received %q, error = %v, want %q", got[:n], err, want)
+		}
+	}
+	write(runnerIntegrationComposer(int(size.Cols), ""))
+	readExact("\x1b[200~" + runnerIntegrationLiteral + "\x1b[201~")
+	write(runnerIntegrationComposer(int(size.Cols), runnerIntegrationLiteral))
+	readExact("\r")
+	write(runnerIntegrationComposer(int(size.Cols), ""))
+	readExact(runnerIntegrationInputBarrier)
+	write(runnerIntegrationBarrierAck)
+	select {
+	case <-termination:
+		os.Exit(runnerIntegrationCode)
+	case <-time.After(3 * runnerProcessTestBudget):
+		t.Fatal("private input native did not receive shutdown TERM")
 	}
 }
