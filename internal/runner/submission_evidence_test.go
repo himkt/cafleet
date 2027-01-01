@@ -47,6 +47,13 @@ func TestSubmissionEvidenceTransientClearDoesNotConfirmRetainedDraft(t *testing.
 	assertEvidenceResult(t, f, advanceEvidence(t, f), "uncertain", "submitted", "submit_unconfirmed", evidenceLiteral+"\r")
 }
 
+func TestSubmissionEvidenceTrailingNewlineIsLiteralMismatch(t *testing.T) {
+	inspection := detector.ComposerInspection{Guard: "clear", Comparison: "trailing_newline", Fits: true}
+	if got := stagedLiteralObstacle(inspection); got != "literal_mismatch" {
+		t.Fatalf("unexpected stop cause for a trailing newline: %q", got)
+	}
+}
+
 func TestSubmissionEvidenceManualEditBeforeEnterIsPartialLiteralMismatch(t *testing.T) {
 	f := startEvidenceSubmission(t)
 	f.paintComposer(evidenceLiteral)

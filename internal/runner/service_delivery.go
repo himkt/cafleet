@@ -133,6 +133,9 @@ func (s *memberService) enqueueStoppedResults(deadline time.Time) error {
 	if s.events.sealed {
 		return errors.New("stopped input results require an open event stream")
 	}
+	if err := s.input.coordinator.settleStoppedInputs(deadline); err != nil {
+		return err
+	}
 	// A writer can commit a pending result while the read snapshot is opening.
 	pending := s.events.pendingDeliveryKeys()
 	var results []broker.UnpublishedDeliveryResult

@@ -46,7 +46,7 @@ func (w *NativeWriter) ValidateComposer(proof *DrainedInput, deadline time.Time)
 	if err := w.transport.ValidateInputProof(proof, deadline); err != nil {
 		return err
 	}
-	if proof.health.Eligibility != "composer_empty" || proof.health.Visibility != "not_visible" {
+	if !w.transport.PreviewScreenCurrent() || proof.health.Eligibility != "composer_empty" || proof.health.Visibility != "not_visible" {
 		return errors.New("input drain is not eligible for composer input")
 	}
 	return nil

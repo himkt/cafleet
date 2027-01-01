@@ -59,6 +59,12 @@ func TestNativeWriterRequiresComposerEvidenceAndHealthyObservationPersistence(t 
 	if proof := transportTestProof(t, f); writer.ValidateComposer(proof, f.until) != nil {
 		t.Fatal("fresh, healthy empty-composer proof was rejected")
 	}
+	f.outer.queue("x")
+	writerTestRefused(t, writer.ValidateComposer(transportTestProof(t, f), f.until))
+	f.native.input.queue("\r\x1b[K")
+	if err := writer.ValidateComposer(transportTestProof(t, f), f.until); err != nil {
+		t.Fatalf("empty composer after native redraw: %v", err)
+	}
 
 	observer.health = control.ObservationHealth{Visibility: "not_visible", Eligibility: "hold:gap", PendingCount: 1}
 	result, err = f.transport.QuiesceForInput(&f.outer, &f.native, &f.display, observer, f.until)

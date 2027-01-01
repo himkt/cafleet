@@ -308,7 +308,7 @@ func (s *memberService) compensateStartup() error {
 
 func (s *memberService) finishRunning() (lifecycle.ShutdownOutcome, error) {
 	deadlines := s.selectShutdown(time.Now())
-	s.input.gateShutdown(deadlines.StorageDeadline())
+	s.input.gateShutdown()
 	outcome := RunLiveShutdown(s.process, s.transport, s.outer, s.events, s.events, deadlines, s.nativeExit)
 	preview := &servicePreviewRetirement{
 		run: s.run, placement: s.placement, attempt: s.input.preview.RetirementEvidence(),

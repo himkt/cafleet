@@ -129,6 +129,26 @@ func TestPreviewLeavesQueuedHeadUnwrittenWhenEditorOrEventIsUnverified(t *testin
 	}
 }
 
+func TestPreviewManualSubmitDuringAccountingWaitsForCommitAndNewerClear(t *testing.T) {
+	f := newRunnerPreviewFixture(t, "member", "plain")
+	head := f.queue(t, "first")
+	next := f.queue(t, "later")
+	previewRetireTestUnaccounted(t, f, head)
+	f.preview.ObserveManualSubmit(2)
+	var child bytes.Buffer
+	writer := f.writer(t, &child, next.MessageID)
+	f.step(t, f.observation(t, 2, ""), writer)
+	f.requireMessage(t, head.MessageID, "sent", false)
+	f.step(t, f.observation(t, 2, ""), writer)
+	if child.Len() != 0 {
+		t.Fatalf("wrote %q before a new clear observation", child.String())
+	}
+	f.step(t, f.observation(t, 3, ""), writer)
+	if got := child.String(); got != previewTestEnvelope(next)+"body: later" {
+		t.Fatalf("writes after manual submission = %q", got)
+	}
+}
+
 func TestPreviewAccountingFailureFencesEnterAndFollowingMessages(t *testing.T) {
 	f := newRunnerPreviewFixture(t, "member", "plain")
 	head := f.queue(t, "first")

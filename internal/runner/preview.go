@@ -39,8 +39,9 @@ type PreviewObservation struct {
 }
 
 type PreviewReport struct {
-	Reason    string
-	MessageID *int64
+	Reason      string
+	MessageID   *int64
+	UncertainID *int64
 }
 
 type PreviewStatus struct {
@@ -150,7 +151,7 @@ func (p *Preview) Status() PreviewStatus {
 
 func (p *Preview) ObserveManualSubmit(outputSequence uint64) {
 	slot := p.slot
-	if slot == nil || slot.pending || p.fencedID != 0 || outputSequence < slot.boundary {
+	if slot == nil || p.fencedID != 0 || outputSequence < slot.boundary {
 		return
 	}
 	slot.phase, slot.boundary = previewAwaitClear, outputSequence
@@ -360,7 +361,9 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 		if err != nil {
 			return p.fencePreviewAttempt(slot, errors.Join(writeErr, err))
 		}
-		return reportPreview("ready", id), writeErr
+		report := reportPreview("ready", id)
+		report.UncertainID = report.MessageID
+		return report, writeErr
 	}
 	if err != nil {
 		if accepted == 0 && p.conn.GetAutocommit() {

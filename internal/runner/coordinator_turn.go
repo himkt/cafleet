@@ -227,13 +227,19 @@ func (c *InputCoordinator) FinishPendingAttempt() {
 	}
 }
 
-func (c *InputCoordinator) GateShutdown(deadline time.Time) {
+func (c *InputCoordinator) GateShutdown() {
 	c.closing = true
 	c.reconciliation = nil
+}
+
+func (c *InputCoordinator) settleStoppedInputs(deadline time.Time) error {
 	if c.permission != nil {
 		_, _ = c.advancePermission(CoordinatorTurn{}, deadline)
 	}
-	err := c.withBudget(deadline, func() error {
+	if c.active == nil && len(c.queue) == 0 {
+		return nil
+	}
+	return c.withBudget(deadline, func() error {
 		if err := c.checkOwner(); err != nil {
 			return err
 		}
@@ -258,7 +264,4 @@ func (c *InputCoordinator) GateShutdown(deadline time.Time) {
 		}
 		return nil
 	})
-	if err != nil {
-		c.deferredFailure = true
-	}
 }

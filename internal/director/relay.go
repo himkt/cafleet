@@ -79,6 +79,7 @@ type relayState struct {
 	generation, gaps             uint64
 	verifiedSubmit               uint64
 	delivery                     control.DirectorDelivery
+	lastUncertain                *int64
 }
 
 func RunRelay(host RelayHost) (_ int, err error) {
@@ -292,15 +293,16 @@ func (relay *relayState) advance(tick RelayTick) {
 	if !reflect.DeepEqual(relay.binding, binding) {
 		relay.closeStatus()
 		relay.preview, relay.binding = nil, binding
+		relay.lastUncertain = nil
 		if native {
 			relay.verifiedSubmit = host.transport.ManualSubmitGeneration()
 			host.transport.InvalidatePreviewChat()
 		}
 		relay.nextSample = tick.Now
 		relay.delivery = control.DirectorDelivery{State: "held", Reason: "composer_busy"}
-		if binding != nil {
-			relay.bindStatus(*binding)
-		}
+	}
+	if binding != nil && relay.status == nil {
+		relay.bindStatus(*binding)
 	}
 	if binding == nil || relay.latest == nil {
 		return
@@ -324,6 +326,9 @@ func (relay *relayState) advance(tick RelayTick) {
 		return relay.host.WriteChild(bytes)
 	})
 	relay.delivery = relaySample(report, relay.preview.Status())
+	if report.UncertainID != nil {
+		relay.lastUncertain = report.UncertainID
+	}
 	if err != nil {
 		relay.host.Diagnostic("Director preview failed: " + err.Error())
 	}
@@ -402,25 +407,31 @@ func relaySample(report runner.PreviewReport, status runner.PreviewStatus) contr
 func (relay *relayState) publishSample(binding Binding, observation RelayObservation, deadline time.Time) {
 	minimumRows, minimumCols := relay.agent.ComposerMinimum()
 	screen, sample := observation.View.Screen, relay.delivery
-	_ = storage.WithBudget(relay.conn, deadline, func() error {
+	err := storage.WithBudget(relay.conn, deadline, func() error {
 		if err := relay.session.requireDatabase(relay.conn); err != nil {
 			return err
 		}
 		return changeSession(relay.conn, "Director binding changed before sample publication", `UPDATE director_sessions
-			SET observed_at=?3,rows=?4,columns=?5,min_rows=?6,min_columns=?7,delivery_state=?8,reason=?9,message_id=?10
+			SET observed_at=?3,rows=?4,columns=?5,min_rows=?6,min_columns=?7,delivery_state=?8,reason=?9,message_id=?10,
+				last_uncertain_at=CASE WHEN ?11 IS NOT NULL THEN ?3 ELSE last_uncertain_at END,
+				last_uncertain_message_id=coalesce(?11,last_uncertain_message_id)
 			WHERE session_id=?1 AND fleet_id=?2`, func(stmt *sqlite3.Stmt) error {
-			var messageErr error
-			if sample.MessageID == nil {
-				messageErr = stmt.BindNull(10)
-			} else {
-				messageErr = stmt.BindInt64(10, *sample.MessageID)
+			bindID := func(column int, id *int64) error {
+				if id == nil {
+					return stmt.BindNull(column)
+				}
+				return stmt.BindInt64(column, *id)
 			}
 			return errors.Join(stmt.BindText(1, relay.session.ID), stmt.BindInt64(2, binding.FleetID),
 				stmt.BindText(3, relay.now.UTC().Format("2006-01-02T15:04:05.000000+00:00")),
 				stmt.BindInt(4, int(screen.Rows)), stmt.BindInt(5, int(screen.Cols)), stmt.BindInt(6, int(minimumRows)),
-				stmt.BindInt(7, int(minimumCols)), stmt.BindText(8, sample.State), stmt.BindText(9, sample.Reason), messageErr)
+				stmt.BindInt(7, int(minimumCols)), stmt.BindText(8, sample.State), stmt.BindText(9, sample.Reason),
+				bindID(10, sample.MessageID), bindID(11, relay.lastUncertain))
 		})
 	})
+	if err == nil {
+		relay.lastUncertain = nil
+	}
 }
 
 func (relay *relayState) bindStatus(binding Binding) {

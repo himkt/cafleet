@@ -89,6 +89,48 @@ func TestDirectorRelayAttachesAfterFreshObservationAndCommitsBeforeEnter(t *test
 	relayTestMessageState(t, conn, second.MessageID, "queued")
 }
 
+type shortRelayHost struct{ relayTestHost }
+
+func (host *shortRelayHost) WriteChild(data []byte) (int, error) {
+	if len(host.writes) == 0 {
+		host.writes = append(host.writes, string(data[:10]))
+		return 10, io.ErrShortWrite
+	}
+	return host.relayTestHost.WriteChild(data)
+}
+
+func TestDirectorRelayRetriesUncertainSampleAfterPartialWrite(t *testing.T) {
+	conn, attachment := newRelayTestRegistry(t)
+	head := relayTestSend(t, conn, "partial notification")
+	empty := relayTestObservation(t, 1, "")
+	host := &shortRelayHost{}
+	relay := relayState{host: host, now: time.Now()}
+	if err := relay.attach(RelayTick{Now: relay.now, Observation: empty, Attachment: attachment}); err != nil {
+		t.Fatal(err)
+	}
+	defer relay.cleanup()
+	relayTestBind(t, conn, attachment.Native.PID)
+	sessionTestExec(t, conn, `CREATE TEMP TRIGGER reject_sample BEFORE UPDATE ON director_sessions
+		WHEN NEW.last_uncertain_message_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'delayed sample'); END`)
+	relay.now = time.Now()
+	relay.advance(RelayTick{Now: relay.now, Observation: empty})
+	relayTestMessageState(t, conn, head.MessageID, "uncertain")
+	const sample = "SELECT coalesce(last_uncertain_message_id || '@' || last_uncertain_at,'') FROM director_sessions"
+	if got := sessionTestScalar(t, conn, sample); got != "" {
+		t.Fatalf("rejected sample = %q", got)
+	}
+	sessionTestExec(t, conn, "DROP TRIGGER reject_sample")
+	relay.now = relay.now.Add(time.Second)
+	want := fmt.Sprintf("%d@%s", head.MessageID, relay.now.UTC().Format("2006-01-02T15:04:05.000000+00:00"))
+	for seq := uint64(2); seq <= 3; seq++ {
+		relay.advance(RelayTick{Now: relay.now, Observation: relayTestObservation(t, seq, "")})
+		if got := sessionTestScalar(t, conn, sample); got != want {
+			t.Fatalf("sample after retry = %q, want %q", got, want)
+		}
+		relay.now = relay.now.Add(time.Second)
+	}
+}
+
 func TestDirectorRelayDoesNotSubmitAfterManualEditorInput(t *testing.T) {
 	conn, attachment := newRelayTestRegistry(t)
 	msg := relayTestSend(t, conn, "manual input wins")

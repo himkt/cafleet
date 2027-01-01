@@ -62,7 +62,7 @@ func stagedLiteralObstacle(inspection detector.ComposerInspection) broker.StopCa
 	case inspection.Clipped || inspection.Scrolled || inspection.Comparison == "partial" ||
 		inspection.Comparison == "complete" && !inspection.Fits:
 		return "composer_clipped"
-	case inspection.Comparison == "contradicts" || inspection.Comparison == "literal_with_trailing_newline":
+	case inspection.Comparison == "contradicts" || inspection.Comparison == "trailing_newline":
 		return "literal_mismatch"
 	case inspection.Comparison == "complete":
 		return ""

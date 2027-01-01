@@ -146,8 +146,8 @@ func (s *memberService) ReceiveInput(peerID uint64, request control.InputRequest
 }
 
 func (s *memberService) RequestShutdown(_ uint64, admitted time.Time) error {
-	deadlines := s.selectShutdown(admitted)
-	s.input.gateShutdown(deadlines.StorageDeadline())
+	s.selectShutdown(admitted)
+	s.input.gateShutdown()
 	return nil
 }
 
@@ -157,7 +157,7 @@ func (s *memberService) TerminateRequested() bool {
 
 func (s *memberService) ShutdownDeadlines() lifecycle.ShutdownDeadlines {
 	deadlines := s.selectShutdown(s.Now())
-	s.input.gateShutdown(deadlines.StorageDeadline())
+	s.input.gateShutdown()
 	return deadlines
 }
 
@@ -173,7 +173,7 @@ func (s *memberService) ObserveExit() (*lifecycle.ShutdownDeadlines, error) {
 	return &deadlines, nil
 }
 
-func (input *serviceInput) gateShutdown(deadline time.Time) {
+func (input *serviceInput) gateShutdown() {
 	if input.shuttingDown {
 		return
 	}
@@ -181,7 +181,7 @@ func (input *serviceInput) gateShutdown(deadline time.Time) {
 	input.service.transport.InvalidateInputDrain()
 	input.service.InvalidatePreviewChat()
 	input.service.lookup.Cancel()
-	input.coordinator.GateShutdown(deadline)
+	input.coordinator.GateShutdown()
 }
 
 func (s *memberService) ResizeRequested() bool {
