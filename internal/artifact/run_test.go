@@ -164,7 +164,7 @@ func TestLaunchDescriptorRoundTripAndInclusiveLoadLimit(t *testing.T) {
 	}
 	want := fmt.Sprintf(`{"identity":{"database_identity_json":%s,"fleet_id":1,"member_id":2,"director_member_id":1,"run_id":%d,"owner_epoch":1,"launch_nonce":%q},"spawn":{"argv":["fixture","","雪"],"cwd":%q,"environment":[["EMPTY",""],["VAR","two words"]],"size":{"rows":24,"cols":80}}}`, run.DatabaseIdentityJSON, run.RunID, run.LaunchNonce, descriptor.Spawn.Cwd)
 	if string(data) != want {
-		t.Fatalf("written descriptor = %s; want Rust encoding %s", data, want)
+		t.Fatalf("written descriptor = %s; want canonical encoding %s", data, want)
 	}
 	if err := artifacts.WriteDescriptor(descriptor); err == nil {
 		t.Fatal("descriptor write overwrote the existing launch file")

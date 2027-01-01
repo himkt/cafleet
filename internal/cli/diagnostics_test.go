@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -129,23 +128,8 @@ func TestCLISetupRejectsInvalidHomeBeforeExplicitDatabase(t *testing.T) {
 			t.Run("HOME="+home, func(t *testing.T) {
 				parent := filepath.Join(fixture.root, "databases", "new")
 				args := []string{"setup", "--database-url", "sqlite:///" + filepath.Join(parent, "registry.db")}
-				var got processObservation
-				if fixture.reference == "" {
-					t.Setenv("HOME", home)
-					got = fixture.run(t, args...)
-				} else {
-					var stdout, stderr bytes.Buffer
-					cmd := exec.CommandContext(t.Context(), fixture.reference, args...)
-					cmd.Dir, cmd.Env = fixture.root, append(fixture.environment(), "HOME="+home)
-					cmd.Stdout, cmd.Stderr = &stdout, &stderr
-					if err := cmd.Run(); err != nil {
-						var exit *exec.ExitError
-						if !errors.As(err, &exit) {
-							t.Fatal(err)
-						}
-					}
-					got = processObservation{Status: cmd.ProcessState.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
-				}
+				t.Setenv("HOME", home)
+				got := fixture.run(t, args...)
 				if got.Status != 1 || got.Stdout != "" || !strings.Contains(got.Stderr, "HOME must be an absolute path") {
 					t.Errorf("setup invalid HOME: %s", got)
 				}
@@ -191,7 +175,7 @@ VALUES(1,2,1,CAST(X'80' AS TEXT),'queued','`+brokerCLICreatedAt+`','private body
 }
 
 func TestCLICaptureClassifiesOutputFailure(t *testing.T) {
-	fixture := brokerCLI{paritySandbox: newParitySandbox(t)}
+	fixture := brokerCLI{cliSandbox: newCLISandbox(t)}
 	for _, entry := range fixture.environment() {
 		key, value, _ := strings.Cut(entry, "=")
 		t.Setenv(key, value)

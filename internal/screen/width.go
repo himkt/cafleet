@@ -29,7 +29,7 @@ func promotesWithVS16(r rune) bool {
 	return i < len(vs16Promotion) && r >= vs16Promotion[i].first
 }
 
-// TestScreenWidthParity derives these ranges from the pinned Rust unicode-width oracle.
+// Preserve terminal column measurements where the default width table differs.
 var columnOverrides = [...]struct {
 	first, last rune
 	columns     int

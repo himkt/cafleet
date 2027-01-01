@@ -10,7 +10,7 @@ import (
 	"github.com/himkt/cafleet"
 )
 
-func TestReportOrdersChecksAndPreservesRustEscaping(t *testing.T) {
+func TestReportOrdersChecksAndEscapesDetails(t *testing.T) {
 	home := doctorPrivateEnvironment(t)
 	path := filepath.Join(home, "team<&>\nregistry\r\u2028.db")
 	doctorInitializeDB(t, path)

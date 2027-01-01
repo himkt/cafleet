@@ -59,7 +59,7 @@ func TestPermissionCLIRejectsInvalidAnswersAndMissingPins(t *testing.T) {
 func TestPermissionCLIRefusesBeforeOpeningNativeControl(t *testing.T) {
 	withBrokerCLI(t, func(t *testing.T, fixture brokerCLI) {
 		f := seedEventCLI(t, fixture)
-		scratch := setupFixture{sandbox: fixture.paritySandbox}
+		scratch := setupFixture{sandbox: fixture.cliSandbox}
 		before := setupTree(t, scratch, false)
 		fixture.check(t, processObservation{Status: 1, Stderr: "Error: no cafleet database; run 'cafleet setup'\ninteraction_id=41\n"},
 			"--database-url", fixture.url("missing"), "permission", "inspect", "41", "--event-id", "51", "--from-member-id", "1", "--json")

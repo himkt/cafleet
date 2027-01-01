@@ -40,7 +40,7 @@ var doctorParseCases = []doctorInvocation{
 	}},
 }
 
-func doctorReportArguments(s paritySandbox) (defaultJSON, defaultText, currentJSON, currentText []string) {
+func doctorReportArguments(s cliSandbox) (defaultJSON, defaultText, currentJSON, currentText []string) {
 	current := "sqlite:///" + s.setupDatabase("selected")
 	missing := "sqlite:///" + s.setupDatabase("outer")
 	return []string{"doctor", "--json"},
@@ -49,7 +49,7 @@ func doctorReportArguments(s paritySandbox) (defaultJSON, defaultText, currentJS
 		[]string{"--database-url", missing, "doctor", "--database-url=" + current}
 }
 
-func allowedParityDoctor(s paritySandbox, args []string) bool {
+func allowedDoctorArgs(s cliSandbox, args []string) bool {
 	defaultJSON, defaultText, currentJSON, currentText := doctorReportArguments(s)
 	for _, allowed := range [][]string{defaultJSON, defaultText, currentJSON, currentText} {
 		if slices.Equal(allowed, args) {
@@ -66,8 +66,8 @@ func allowedParityDoctor(s paritySandbox, args []string) bool {
 
 func newDoctorFixture(t *testing.T) setupFixture {
 	t.Helper()
-	s := newParitySandbox(t)
-	exe := goParityExecutable(t, s)
+	s := newCLISandbox(t)
+	exe := copyCLIExecutable(t, s)
 	bin := filepath.Join(s.root, doctorStubDirectory)
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
@@ -76,20 +76,6 @@ func newDoctorFixture(t *testing.T) setupFixture {
 	writeSetupFile(t, filepath.Join(bin, "claude"), stub+"printf '%s\\n' '2.1.337 (Claude Code)'\n", 0o700)
 	writeSetupFile(t, filepath.Join(bin, "codex"), stub+"printf '<fixture>&\\rprobe\\nsecond line\\n' >&2\nexit 7\n", 0o700)
 	return setupFixture{sandbox: s, exe: exe}
-}
-
-func doctorImplementations(f setupFixture) []setupFixture {
-	if reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE"); ok {
-		return []setupFixture{{sandbox: f.sandbox, exe: reference}, f}
-	}
-	return []setupFixture{f}
-}
-
-func assertDoctorParity(t *testing.T, args []string, results []processObservation) {
-	t.Helper()
-	if len(results) == 2 && results[0] != results[1] {
-		t.Errorf("%q differs\n Rust %v\n   Go %v", args, results[0], results[1])
-	}
 }
 
 type doctorCLIRow struct {
@@ -188,28 +174,20 @@ func TestDoctorReportsWithoutWritingFixture(t *testing.T) {
 		{"explicit current database", currentJSON, currentText, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var jsonResults, textResults []processObservation
-			for _, impl := range doctorImplementations(f) {
-				gotJSON := impl.observe(t, tc.json...)
-				gotText := impl.observe(t, tc.text...)
-				jsonResults = append(jsonResults, gotJSON)
-				textResults = append(textResults, gotText)
-				assertSetupTree(t, setupTree(t, f, false), before)
-				var decoded []doctorCLIRow
-				if err := json.Unmarshal([]byte(gotJSON.Stdout), &decoded); err != nil {
-					t.Errorf("%s returned invalid doctor JSON: %v; process %v", filepath.Base(impl.exe), err, gotJSON)
-					continue
-				}
-				rows := doctorExpectedRows(f, doctorCallerRows(decoded), tc.current)
-				if want := doctorExpectedReport(t, rows, true); gotJSON != want {
-					t.Errorf("%s doctor JSON: got %v, want %v", filepath.Base(impl.exe), gotJSON, want)
-				}
-				if want := doctorExpectedReport(t, rows, false); gotText != want {
-					t.Errorf("%s doctor text: got %v, want %v", filepath.Base(impl.exe), gotText, want)
-				}
+			gotJSON := f.observe(t, tc.json...)
+			gotText := f.observe(t, tc.text...)
+			assertSetupTree(t, setupTree(t, f, false), before)
+			var decoded []doctorCLIRow
+			if err := json.Unmarshal([]byte(gotJSON.Stdout), &decoded); err != nil {
+				t.Fatalf("invalid doctor JSON: %v; process %v", err, gotJSON)
 			}
-			assertDoctorParity(t, tc.json, jsonResults)
-			assertDoctorParity(t, tc.text, textResults)
+			rows := doctorExpectedRows(f, doctorCallerRows(decoded), tc.current)
+			if want := doctorExpectedReport(t, rows, true); gotJSON != want {
+				t.Errorf("doctor JSON: got %v, want %v", gotJSON, want)
+			}
+			if want := doctorExpectedReport(t, rows, false); gotText != want {
+				t.Errorf("doctor text: got %v, want %v", gotText, want)
+			}
 		})
 	}
 }
@@ -219,24 +197,19 @@ func TestDoctorRejectsInvalidOptionPlacement(t *testing.T) {
 	before := setupTree(t, f, false)
 	for _, tc := range doctorParseCases {
 		t.Run(tc.name, func(t *testing.T) {
-			var results []processObservation
-			for _, impl := range doctorImplementations(f) {
-				got := impl.observe(t, tc.args...)
-				if got != tc.want {
-					t.Errorf("%s doctor parse: got %v, want %v", filepath.Base(impl.exe), got, tc.want)
-				}
-				results = append(results, got)
-				assertSetupTree(t, setupTree(t, f, false), before)
+			got := f.observe(t, tc.args...)
+			if got != tc.want {
+				t.Errorf("doctor parse: got %v, want %v", got, tc.want)
 			}
-			assertDoctorParity(t, tc.args, results)
+			assertSetupTree(t, setupTree(t, f, false), before)
 		})
 	}
 }
 
-func TestDoctorParityRejectsUnconfinedInputs(t *testing.T) {
+func TestDoctorRejectsUnconfinedInputs(t *testing.T) {
 	f := newDoctorFixture(t)
 	args := []string{"doctor", "--json"}
-	env := f.sandbox.parityEnvironment(args)
+	env := f.sandbox.commandEnvironment(args)
 	if err := f.sandbox.validate(f.sandbox.root, env, args); err != nil {
 		t.Fatal(err)
 	}

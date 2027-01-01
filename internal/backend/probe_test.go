@@ -52,7 +52,7 @@ printf 'opencode v2.4.5-beta.4+operator.12\r\n1.0.0 2.0.0\n'
 	}
 }
 
-func TestProbeNativeVersionKeepsBoundedOutputAndRustLossyStderr(t *testing.T) {
+func TestProbeNativeVersionBoundsOutputAndReplacesInvalidUTF8(t *testing.T) {
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
 	for _, tc := range []struct{ name, body, version, diagnostic string }{

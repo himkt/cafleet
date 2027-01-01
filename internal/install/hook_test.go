@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestInstallPromptHookWritesRustBytesAndPreservesExistingConfig(t *testing.T) {
+func TestInstallPromptHookWritesExactBytesAndPreservesExistingConfig(t *testing.T) {
 	for _, backend := range []struct{ agent, config string }{
 		{"claude", "settings.json"},
 		{"codex", "hooks.json"},

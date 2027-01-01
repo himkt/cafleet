@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from contextlib import closing
-import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 import manifest
@@ -15,8 +16,12 @@ import manifest
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 BUMP_FILES = {".bumpversion.toml", "VERSION", manifest.VERSION_MIRROR}
-RUST_REFERENCE_REVISION = "97a78be7339d5a24adfc19b868b6b1e6deb3b1e2"
-RUST_REFERENCE_TEST_PATCH = SCRIPT_DIR.parents[1] / manifest.RUST_REFERENCE_TEST_PATCH
+PREVIOUS_RELEASE = "0.47.1"
+PREVIOUS_ARCHIVES = {
+    ("Darwin", "arm64"): ("aarch64-apple-darwin", "130c2713a6b30fc1f7df84705b150e891763d346517cd8528a42161d5929518a"),
+    ("Linux", "x86_64"): ("x86_64-unknown-linux-musl", "e171c32240a93371db07a48b95076d2f1ce7ee0e66fbe8281412f7f64050295c"),
+    ("Linux", "aarch64"): ("aarch64-unknown-linux-musl", "73075ff2d8e6fb5524646a0da6c426f8304dcc0d4386fc0beaced2a4b748fa81"),
+}
 
 
 def run(repo: Path, *args, env=None, capture=False) -> bytes:
@@ -115,62 +120,28 @@ def full_go_checks(repo: Path, env: dict[str, str]) -> None:
     run(repo, "mise", "//:go-race", env={**env, "CGO_ENABLED": "1"})
 
 
-def build_rust_reference(repo: Path, scratch: Path, rust_version: str) -> dict[str, str]:
-    reference = scratch / "rust"
-    checkout_private(repo, RUST_REFERENCE_REVISION, reference)
-    target = scratch / "rust-target"
-    env = {**os.environ, "CARGO_TARGET_DIR": str(target)}
-    run(reference, "mise", "//:build", env=env)
-    binary = target / "release/cafleet"
-    if run(reference, binary, "--version", capture=True) != f"cafleet {rust_version}\n".encode("ascii"):
-        raise manifest.ManifestError("frozen Rust executable does not match manifest.rust_version")
-    verify_checkout(reference, RUST_REFERENCE_REVISION)
-    git(reference, "apply", "--whitespace=error", str(RUST_REFERENCE_TEST_PATCH))
-    try:
-        built = run(
-            reference, "mise", "exec", "--", "cargo", "test", "--locked", "--workspace",
-            "--no-run", "--message-format=json", env=env, capture=True,
-        )
-    finally:
-        git(reference, "apply", "--reverse", "--whitespace=error", str(RUST_REFERENCE_TEST_PATCH))
-        verify_checkout(reference, RUST_REFERENCE_REVISION)
-    expected = {"cafleet": "CAFLEET_RUST_CLOCK_TEST", "cafleet_terminal": "CAFLEET_RUST_SCREEN_TEST"}
-    parity = {"CAFLEET_RUST_REFERENCE": str(binary)}
-    for line in built.splitlines():
-        record = json.loads(line)
-        if record.get("reason") != "compiler-artifact" or not record["profile"]["test"]:
-            continue
-        name = record["target"]["name"]
-        executable = record.get("executable")
-        if name not in expected or not executable:
-            continue
-        key = expected[name]
-        if key in parity or not Path(executable).is_absolute():
-            raise manifest.ManifestError(f"expected one absolute Rust test executable for {name}")
-        parity[key] = executable
-    for name, key in expected.items():
-        if key not in parity:
-            raise manifest.ManifestError(f"missing Rust test executable for {name}")
-    peers = {
-        "CAFLEET_RUST_CLOCK_TEST": (
-            "db::tests::go_port_observation",
-            "coding_agent::geometry::tests::go_width_peer",
-            "runtime::input::tests::go_clock_peer",
-        ),
-        "CAFLEET_RUST_SCREEN_TEST": (
-            "input::tests::go_input_peer",
-            "screen::tests::go_screen_peer",
-        ),
-    }
-    for key, names in peers.items():
-        tests = run(reference, parity[key], "--list", "--ignored", capture=True).decode("utf-8").splitlines()
-        for name in names:
-            if f"{name}: test" not in tests:
-                raise manifest.ManifestError(f"{key} lacks the ignored parity peer {name}")
-    return parity
+def install_previous_release(destination: Path) -> None:
+    host = platform.system(), platform.machine()
+    if host not in PREVIOUS_ARCHIVES:
+        raise manifest.ManifestError(f"no verified installation fixture for {host}")
+    target, digest = PREVIOUS_ARCHIVES[host]
+    archive = destination.parent / "previous.tar.gz"
+    url = f"https://github.com/himkt/cafleet/releases/download/{PREVIOUS_RELEASE}/cafleet-v{PREVIOUS_RELEASE}-{target}.tar.gz"
+    run(destination.parent, "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+        "--retry", "3", "--max-time", "90", "--output", archive, url)
+    if manifest.sha256(archive.read_bytes()) != digest:
+        raise manifest.ManifestError("previous release archive digest mismatch")
+    with tarfile.open(archive, "r:gz") as package:
+        members = package.getmembers()
+        if len(members) != 1 or members[0].name != "cafleet" or not members[0].isfile():
+            raise manifest.ManifestError("expected one regular cafleet executable")
+        with package.extractfile(members[0]) as binary, destination.open("xb") as output:
+            shutil.copyfileobj(binary, output)
+    destination.chmod(0o700)
+    archive.unlink()
 
 
-def rust_seed(scratch: Path, binary: Path) -> tuple[Path, Path]:
+def rust_seed(scratch: Path) -> tuple[Path, Path]:
     seed = scratch / "rust-install"
     destinations = {"HOME": "home", "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data",
                     "XDG_RUNTIME_DIR": "runtime", "CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex",
@@ -182,7 +153,7 @@ def rust_seed(scratch: Path, binary: Path) -> tuple[Path, Path]:
         env[variable] = str(directory)
     installed = seed / "bin/cafleet"
     installed.parent.mkdir(mode=0o700)
-    shutil.copy2(binary, installed)
+    install_previous_release(installed)
     database = Path("data/cafleet.db")
     run(seed, installed, "--database-url", f"sqlite:///{seed / database}", "setup", "--coding-agent", "codex", env=env)
     return seed, database
@@ -190,7 +161,7 @@ def rust_seed(scratch: Path, binary: Path) -> tuple[Path, Path]:
 
 def refusal_gate(
     repo: Path, beginning: manifest.GitTree, bumped: manifest.GitTree, manifest_bytes: bytes,
-    scratch: Path, rust: Path, env: dict[str, str],
+    scratch: Path, env: dict[str, str],
 ) -> None:
     copies = []
     for name, tree in (("selected-rust", beginning), ("selected-go", bumped)):
@@ -203,7 +174,7 @@ def refusal_gate(
     tool = run(
         repo, "mise", "which", "go", env=env, capture=True,
     ).decode("utf-8").strip()
-    seed, database = rust_seed(scratch, rust)
+    seed, database = rust_seed(scratch)
     with closing(sqlite3.connect(seed / database)) as database_conn:
         if database_conn.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
             raise manifest.ManifestError("Rust install seed requires SQLite WAL mode")
@@ -227,7 +198,7 @@ def verify(repo: Path, revision: str, require_bumped: bool, scratch: Path, *, dr
     records = {manifest.MANIFEST_PATH, manifest.ACCEPTANCE_PATH}
     rehearsal = draft and not require_bumped and records.isdisjoint(tree.by_path)
     if rehearsal:
-        rust_version = current
+        rust_version = PREVIOUS_RELEASE
     else:
         manifest_bytes = tree.read_path(manifest.MANIFEST_PATH)
         acceptance = tree.read_path(manifest.ACCEPTANCE_PATH)
@@ -239,7 +210,7 @@ def verify(repo: Path, revision: str, require_bumped: bool, scratch: Path, *, dr
             check_first_bump(repo, revision, rust_version, go_version, required=require_bumped)
             full_go_checks(repo, env)
             return
-    if current != rust_version or require_bumped:
+    if current != rust_version or rust_version != PREVIOUS_RELEASE or require_bumped:
         raise manifest.ManifestError(f"checkout VERSION {current!r} is ineligible for this CI route")
     copy, bumped_revision = prime_bumped_copy(repo, revision, scratch, policy)
     bumped = manifest.GitTree(copy, bumped_revision)
@@ -255,9 +226,7 @@ def verify(repo: Path, revision: str, require_bumped: bool, scratch: Path, *, dr
     manifest.verify_version_inputs(bumped, go_version)
     run_go(copy, "mod", "download", env=env)
     verify_checkout(copy, bumped_revision)
-    parity = build_rust_reference(repo, scratch, rust_version)
-    refusal_gate(repo, tree, bumped, manifest_bytes, scratch, Path(parity["CAFLEET_RUST_REFERENCE"]), env)
-    run(repo, "mise", "//:go-parity", env={**env, **parity})
+    refusal_gate(repo, tree, bumped, manifest_bytes, scratch, env)
     full_go_checks(copy, env)
 
 
@@ -270,7 +239,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="cafleet-cutover-ci-", dir="/tmp") as temp:
             verify(Path.cwd(), revision, require_bumped == "true", Path(temp).resolve(),
                    draft=os.environ.get("CAFLEET_CI_DRAFT") == "true")
-    except (OSError, ValueError, subprocess.CalledProcessError, sqlite3.Error) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError, sqlite3.Error, tarfile.TarError) as exc:
         print(f"verify-ci: {exc}", file=sys.stderr)
         return 1
     return 0

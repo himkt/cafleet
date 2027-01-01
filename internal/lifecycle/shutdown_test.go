@@ -64,7 +64,7 @@ func TestRunnerExitStatusKeepsNativeOutcomeSeparateFromCleanup(t *testing.T) {
 	}
 }
 
-func TestShutdownOutcomeAndNativeCauseKeepRustJSONShape(t *testing.T) {
+func TestShutdownOutcomeAndNativeCauseKeepJSONShape(t *testing.T) {
 	code := shutdownTestCode(7)
 	signal := shutdownTestSignal(9)
 	assertShutdownJSON(t, code.Cause(), `{"kind":"native_exit","exit_code":7,"exit_signal":null}`)

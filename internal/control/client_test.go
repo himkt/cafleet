@@ -87,8 +87,8 @@ func TestControlClientConnectedStreamSurvivesPathReplacement(t *testing.T) {
 	defer reconnected.Close()
 	replacementPeer := acceptClientTestSocket(t, replacement)
 	defer replacementPeer.Close()
-	verifyClientTestExchange(t, client, peer, frameRustErrorBody)
-	verifyClientTestExchange(t, reconnected, replacementPeer, frameRustReplyBody)
+	verifyClientTestExchange(t, client, peer, frameErrorBody)
+	verifyClientTestExchange(t, reconnected, replacementPeer, frameReplyBody)
 }
 
 func TestControlClientStartingRetriesUntilEndpointIsReady(t *testing.T) {
@@ -138,7 +138,7 @@ func TestControlClientStartingRetriesUntilEndpointIsReady(t *testing.T) {
 			defer client.Close()
 			peer := acceptClientTestSocket(t, listener)
 			defer peer.Close()
-			verifyClientTestExchange(t, client, peer, frameRustErrorBody)
+			verifyClientTestExchange(t, client, peer, frameErrorBody)
 		})
 	}
 

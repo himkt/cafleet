@@ -1,15 +1,8 @@
 package screen
 
 import (
-	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
-	"time"
 )
 
 type screenOperation struct {
@@ -143,38 +136,26 @@ func TestScreenReplay(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var allTitles, pendingTitles []string
+			var allTitles []string
 			model, err := New(tc.rows, tc.cols, func(title []byte) {
 				text := string(title)
 				allTitles = append(allTitles, text)
-				pendingTitles = append(pendingTitles, text)
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			initial := model.Snapshot()
-			var trace, commands strings.Builder
-			fmt.Fprintf(&commands, "%d %d\n", tc.rows, tc.cols)
 			offset := 0
 			var offsets []int
-			record := func(frame Snapshot, end int) {
-				for _, title := range pendingTitles {
-					fmt.Fprintf(&trace, "title %x\n", title)
-				}
-				pendingTitles = pendingTitles[:0]
-				writeScreenFrame(t, &trace, frame, end)
-			}
-			record(initial, offset)
+			checkFrameSize(t, initial, offset)
 			for _, operation := range tc.operations {
 				if operation.command == "resize" {
-					fmt.Fprintf(&commands, "resize %d %d\n", operation.rows, operation.cols)
 					if err := model.Resize(operation.rows, operation.cols); err != nil {
 						t.Fatal(err)
 					}
-					record(model.Snapshot(), offset)
+					checkFrameSize(t, model.Snapshot(), offset)
 					continue
 				}
-				fmt.Fprintf(&commands, "%s %x\n", operation.command, operation.input)
 				lastEnd := 0
 				consumed := model.FeedObserved([]byte(operation.input), func(end int, frame Snapshot) bool {
 					if end <= lastEnd || end > len(operation.input) {
@@ -182,7 +163,7 @@ func TestScreenReplay(t *testing.T) {
 					}
 					lastEnd = end
 					offsets = append(offsets, offset+end)
-					record(frame, offset+end)
+					checkFrameSize(t, frame, offset+end)
 					return operation.command == "feed"
 				})
 				if consumed != lastEnd || (operation.command == "feed" && consumed != len(operation.input)) {
@@ -198,9 +179,6 @@ func TestScreenReplay(t *testing.T) {
 					}
 				}
 			}
-			t.Run("rust reference", func(t *testing.T) {
-				compareRustScreen(t, commands.String(), trace.String())
-			})
 		})
 	}
 }
@@ -220,86 +198,14 @@ func checkWideEdit(contents string, suffixCol int) func(*testing.T, Snapshot, []
 	}
 }
 
-func writeScreenFrame(t *testing.T, trace *strings.Builder, frame Snapshot, end int) {
+func checkFrameSize(t *testing.T, frame Snapshot, end int) {
 	t.Helper()
 	if len(frame.Cells) != int(frame.Rows) || len(frame.Wrapped) != int(frame.Rows) {
 		t.Fatalf("offset %d: %d rows, %d cell rows, %d wrap flags", end, frame.Rows, len(frame.Cells), len(frame.Wrapped))
 	}
-	fmt.Fprintf(trace, "frame %d %d %d %d %d %t %t %t %t %x\n",
-		end, frame.Rows, frame.Cols, frame.CursorRow, frame.CursorCol, frame.AlternateScreen,
-		frame.BracketedPaste, frame.HideCursor, frame.SynchronizedOutput, frame.Contents)
 	for row, cells := range frame.Cells {
 		if len(cells) != int(frame.Cols) {
 			t.Fatalf("offset %d: row %d has %d cells, want %d", end, row, len(cells), frame.Cols)
 		}
-		fmt.Fprintf(trace, "row %d %t", row, frame.Wrapped[row])
-		for _, cell := range cells {
-			fmt.Fprintf(trace, " %x:%s:%s:%s", cell.Contents, traceFlags(cell.Wide, cell.WideContinuation,
-				cell.Bold, cell.Dim, cell.Italic, cell.Underline, cell.Inverse), traceColor(t, cell.Foreground), traceColor(t, cell.Background))
-		}
-		trace.WriteByte('\n')
-	}
-}
-
-func traceFlags(flags ...bool) string {
-	digits := make([]byte, len(flags))
-	for i, set := range flags {
-		digits[i] = '0'
-		if set {
-			digits[i] = '1'
-		}
-	}
-	return string(digits)
-}
-
-func traceColor(t *testing.T, color Color) string {
-	t.Helper()
-	switch color.Kind {
-	case ColorDefault:
-		return "default"
-	case ColorIndexed:
-		return fmt.Sprintf("index:%d", color.Index)
-	case ColorRGB:
-		return fmt.Sprintf("rgb:%d:%d:%d", color.R, color.G, color.B)
-	default:
-		t.Fatalf("unknown screen color kind %d", color.Kind)
-		return ""
-	}
-}
-
-func compareRustScreen(t *testing.T, commands, actual string) {
-	t.Helper()
-	peer := os.Getenv("CAFLEET_RUST_SCREEN_TEST")
-	if peer == "" {
-		t.Skip("set CAFLEET_RUST_SCREEN_TEST to the Rust terminal libtest binary for differential replay")
-	}
-	if !filepath.IsAbs(peer) {
-		t.Fatalf("CAFLEET_RUST_SCREEN_TEST must be absolute: %q", peer)
-	}
-	dir := t.TempDir()
-	input := filepath.Join(dir, "operations")
-	output := filepath.Join(dir, "rust-trace")
-	if err := os.WriteFile(input, []byte(commands), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, peer, "screen::tests::go_screen_peer", "--exact", "--ignored")
-	cmd.Env = append(os.Environ(), "CAFLEET_SCREEN_TRACE_INPUT="+input, "CAFLEET_SCREEN_TRACE_OUTPUT="+output)
-	if log, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("Rust screen replay: %v\n%s", err, log)
-	}
-	expected, err := os.ReadFile(output)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gotLines, wantLines := strings.Split(actual, "\n"), strings.Split(string(expected), "\n")
-	for i := 0; i < min(len(gotLines), len(wantLines)); i++ {
-		if gotLines[i] != wantLines[i] {
-			t.Fatalf("trace line %d differs\nGo:   %s\nRust: %s", i+1, gotLines[i], wantLines[i])
-		}
-	}
-	if len(gotLines) != len(wantLines) {
-		t.Fatalf("Go trace has %d lines, Rust trace has %d", len(gotLines)-1, len(wantLines)-1)
 	}
 }

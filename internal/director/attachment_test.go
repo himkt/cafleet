@@ -149,7 +149,7 @@ func TestAttachmentSignalPeer(t *testing.T) {
 	}
 }
 
-func TestAttachmentSendsRustTupleAndReadsBoundedReply(t *testing.T) {
+func TestAttachmentSendsIdentityTupleAndReadsBoundedReply(t *testing.T) {
 	conn, _ := attachmentDatabase(t)
 	want, err := storage.ReadIdentity(conn)
 	if err != nil {
@@ -191,7 +191,7 @@ func TestAttachmentSendsRustTupleAndReadsBoundedReply(t *testing.T) {
 				}
 				var tuple []json.RawMessage
 				if err := json.Unmarshal(got.wire, &tuple); err != nil || len(tuple) != 2 || string(tuple[0]) != `"codex"` {
-					t.Fatalf("wire request = %q, %v; want the Rust agent and identity tuple", got.wire, err)
+					t.Fatalf("wire request = %q, %v; want the agent and identity tuple", got.wire, err)
 				}
 				identity, err := storage.DecodeIdentity(string(tuple[1]))
 				if err != nil || !identity.Same(want) {

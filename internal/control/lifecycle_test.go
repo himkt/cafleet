@@ -22,7 +22,7 @@ const (
 	lifecycleTestChild    = `{"pid":102,"start_identity":"child-test"}`
 )
 
-func TestLifecycleControlClientExchangesRustFrames(t *testing.T) {
+func TestLifecycleControlClientExchangesFramedRequests(t *testing.T) {
 	path := clientTestPath(t)
 	listener := openClientTestSocket(t, path, 0o600)
 	original, running := lifecycleTestIdentity(1), lifecycleTestIdentity(2)
@@ -129,7 +129,7 @@ func TestLifecycleControlRejectsMalformedTypedReplies(t *testing.T) {
 	prepared := `{"identity":` + id + `,"runner":` + lifecycleTestRunner + `}`
 	started := `{"identity":` + id + `,"runner":` + lifecycleTestRunner + `,"child":` + lifecycleTestChild + `}`
 	for _, tc := range []struct{ name, operation, reply, message string }{
-		{"runner error", "prepare", frameRustErrorBody, "runner control: failed"},
+		{"runner error", "prepare", frameErrorBody, "runner control: failed"},
 		{"result and error together", "prepare", `{"protocol_version":3,"result":` + prepared + `,"error":"failed"}`, ""},
 		{"missing runner generation", "prepare", lifecycleTestReply(`{"identity":` + id + `,"runner":{"pid":101}}`), ""},
 		{"duplicate runner generation", "prepare", lifecycleTestReply(strings.Replace(prepared, `"start_identity":"runner-test"`, `"start_identity":"runner-test","start_identity":"runner-test"`, 1)), ""},
@@ -137,7 +137,7 @@ func TestLifecycleControlRejectsMalformedTypedReplies(t *testing.T) {
 		{"extra prepared field", "prepare", lifecycleTestReply(`{"extra":false,` + prepared[1:]), ""},
 		{"missing child", "start", lifecycleTestReply(prepared), ""},
 		{"missing identity value", "start", lifecycleTestReply(strings.Replace(started, `"owner_epoch":2,`, "", 1)), ""},
-		{"shutdown runner error", "shutdown", frameRustErrorBody, "runner control: failed"},
+		{"shutdown runner error", "shutdown", frameErrorBody, "runner control: failed"},
 		{"missing explicit native exit", "shutdown", lifecycleTestReply(`{"cleanup_state":"complete","diagnostics":[]}`), ""},
 		{"multiple native exit variants", "shutdown", lifecycleTestReply(`{"native_exit":{"Code":7,"Signal":9},"cleanup_state":"incomplete","diagnostics":[]}`), ""},
 		{"noninteger native exit", "shutdown", lifecycleTestReply(`{"native_exit":{"Code":7.0},"cleanup_state":"complete","diagnostics":[]}`), ""},
@@ -171,7 +171,7 @@ func TestLifecycleControlRejectsMalformedTypedReplies(t *testing.T) {
 				t.Fatalf("reply error = %v, want rejection %q", err, tc.message)
 			}
 			if tc.operation == "shutdown" {
-				wantOutcomeError := tc.reply != frameRustErrorBody
+				wantOutcomeError := tc.reply != frameErrorBody
 				if errors.Is(err, ErrShutdownReply) != wantOutcomeError {
 					t.Fatalf("errors.Is(%v, ErrShutdownReply) = %t, want %t", err, !wantOutcomeError, wantOutcomeError)
 				}

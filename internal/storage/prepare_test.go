@@ -2,15 +2,12 @@ package storage
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/himkt/cafleet"
 	"github.com/ncruces/go-sqlite3"
@@ -38,59 +35,28 @@ func TestPrepareAppliesMissingAndEmptyDatabases(t *testing.T) {
 }
 
 func TestPrepareCreatesParentAfterResolvingSymlinkBeforeDotDot(t *testing.T) {
-	check := func(t *testing.T, initialize func(t *testing.T, scratch, path string)) {
-		t.Helper()
-		scratch := t.TempDir()
-		target := filepath.Join(scratch, "actual", "child")
-		if err := os.MkdirAll(target, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, filepath.Join(scratch, "link")); err != nil {
-			t.Fatal(err)
-		}
-		initialize(t, scratch, scratch+"/link/../new-parent/database.db")
-		wrong := filepath.Join(scratch, "new-parent")
-		if _, err := os.Lstat(wrong); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("lexical parent %q: stat error %v; want absent", wrong, err)
-		}
-		path := filepath.Join(scratch, "actual", "new-parent", "database.db")
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			t.Fatalf("resolved database %q: stat = %v, %v; want a regular file", path, info, err)
-		}
-		conn := openConn(t, path)
-		checkValue(t, conn, releaseQuery, cafleet.Version)
+	scratch := t.TempDir()
+	target := filepath.Join(scratch, "actual", "child")
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	t.Run("Go", func(t *testing.T) {
-		check(t, func(t *testing.T, _, path string) {
-			if applied, err := Prepare(path); err != nil || !applied {
-				t.Fatalf("Prepare(%q) = (%t, %v); want initialization", path, applied, err)
-			}
-		})
-	})
-	t.Run("Rust reference", func(t *testing.T) {
-		reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE")
-		if !ok {
-			t.Skip("mise //:go-parity supplies CAFLEET_RUST_REFERENCE")
-		}
-		if !filepath.IsAbs(reference) {
-			t.Fatalf("CAFLEET_RUST_REFERENCE must be absolute: %q", reference)
-		}
-		check(t, func(t *testing.T, scratch, path string) {
-			home := filepath.Join(scratch, "home")
-			if err := os.Mkdir(home, 0o700); err != nil {
-				t.Fatal(err)
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, reference, "setup", "--database-url", "sqlite:///"+path, "--coding-agent", "codex")
-			cmd.Dir = scratch
-			cmd.Env = []string{"HOME=" + home, "CODEX_HOME=" + filepath.Join(home, ".codex"), "TMPDIR=" + scratch}
-			if output, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("Rust setup for %q: %v\n%s", path, err, output)
-			}
-		})
-	})
+	if err := os.Symlink(target, filepath.Join(scratch, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if applied, err := Prepare(scratch + "/link/../new-parent/database.db"); err != nil || !applied {
+		t.Fatalf("Prepare = (%t, %v); want initialization", applied, err)
+	}
+	wrong := filepath.Join(scratch, "new-parent")
+	if _, err := os.Lstat(wrong); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lexical parent %q: stat error %v; want absent", wrong, err)
+	}
+	path := filepath.Join(scratch, "actual", "new-parent", "database.db")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("resolved database %q: stat = %v, %v; want a regular file", path, info, err)
+	}
+	conn := openConn(t, path)
+	checkValue(t, conn, releaseQuery, cafleet.Version)
 }
 
 func TestPrepareAcceptsCurrentDatabaseWithAnotherWriter(t *testing.T) {

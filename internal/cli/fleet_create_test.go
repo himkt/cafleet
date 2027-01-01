@@ -30,7 +30,7 @@ func TestFleetCreateCLIRejectsInvalidAgentBeforeDiscovery(t *testing.T) {
 }
 
 func TestFleetCreateRefusesCompleteAncestryWithoutLaunchWrapper(t *testing.T) {
-	fixture := brokerCLI{paritySandbox: newParitySandbox(t)}
+	fixture := brokerCLI{cliSandbox: newCLISandbox(t)}
 	_, conn := fixture.database(t, "registry")
 	const callerPID, shellPID = 30, 20
 	inputs := fleetCreateHost{
@@ -139,7 +139,7 @@ type fleetCreateFixture struct {
 
 func newFleetCreateFixture(t *testing.T, backend string) fleetCreateFixture {
 	t.Helper()
-	sandbox := brokerCLI{paritySandbox: newParitySandbox(t)}
+	sandbox := brokerCLI{cliSandbox: newCLISandbox(t)}
 	_, writer := sandbox.database(t, "registry")
 	observer, err := storage.Open(sandbox.path("registry"))
 	if err != nil {

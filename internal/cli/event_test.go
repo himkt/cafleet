@@ -140,7 +140,7 @@ func TestEventCLIShowRefusesCorruptHistoryAndOtherRelease(t *testing.T) {
 		}
 
 		execBrokerSQL(t, f.conn, "UPDATE cafleet_database SET cafleet_version='0.0.0' WHERE singleton_id=1;")
-		scratch := setupFixture{sandbox: fixture.paritySandbox}
+		scratch := setupFixture{sandbox: fixture.cliSandbox}
 		files := setupTree(t, scratch, false)
 		fixture.check(t, processObservation{Status: 1,
 			Stderr: fmt.Sprintf("Error: database format is incompatible at '%s'; choose an empty database path and run 'cafleet setup'.\n", f.path),

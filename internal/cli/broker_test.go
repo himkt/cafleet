@@ -2,11 +2,8 @@ package cli
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -165,28 +162,17 @@ VALUES(1,1,1,'runner_degraded','`+brokerCLICreatedAt+`','{}',1);`)
 }
 
 type brokerCLI struct {
-	paritySandbox
-	reference string
+	cliSandbox
 }
 
 func withBrokerCLI(t *testing.T, run func(*testing.T, brokerCLI)) {
 	t.Helper()
-	if reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE"); ok {
-		t.Run("Rust", func(t *testing.T) {
-			if !filepath.IsAbs(reference) {
-				t.Fatalf("CAFLEET_RUST_REFERENCE must be an absolute executable path: %q", reference)
-			}
-			run(t, brokerCLI{paritySandbox: newParitySandbox(t), reference: reference})
-		})
+	fixture := brokerCLI{cliSandbox: newCLISandbox(t)}
+	for _, entry := range fixture.environment() {
+		key, value, _ := strings.Cut(entry, "=")
+		t.Setenv(key, value)
 	}
-	t.Run("Go", func(t *testing.T) {
-		fixture := brokerCLI{paritySandbox: newParitySandbox(t)}
-		for _, entry := range fixture.environment() {
-			key, value, _ := strings.Cut(entry, "=")
-			t.Setenv(key, value)
-		}
-		run(t, fixture)
-	})
+	run(t, fixture)
 }
 
 func (f brokerCLI) path(name string) string {
@@ -222,23 +208,8 @@ func (f brokerCLI) check(t *testing.T, want processObservation, args ...string) 
 func (f brokerCLI) run(t *testing.T, args ...string) processObservation {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	if f.reference == "" {
-		status := Run(args, &stdout, &stderr)
-		return processObservation{Status: status, Stdout: stdout.String(), Stderr: stderr.String()}
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, f.reference, args...)
-	cmd.Dir, cmd.Env = f.root, f.environment()
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		var exited *exec.ExitError
-		if !errors.As(err, &exited) || exited.ExitCode() < 0 {
-			t.Fatalf("Rust CLI: %v, stdout %q, stderr %q", err, stdout.String(), stderr.String())
-		}
-		return processObservation{Status: exited.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
-	}
-	return processObservation{Stdout: stdout.String(), Stderr: stderr.String()}
+	status := Run(args, &stdout, &stderr)
+	return processObservation{Status: status, Stdout: stdout.String(), Stderr: stderr.String()}
 }
 
 func brokerSendArgs(url string) []string {

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestParseRFC3339PreservesRustInstantAndOffset(t *testing.T) {
+func TestParseRFC3339PreservesInstantAndOffset(t *testing.T) {
 	for _, tc := range []struct {
 		name, input string
 		offset      int
@@ -32,7 +32,7 @@ func TestParseRFC3339PreservesRustInstantAndOffset(t *testing.T) {
 	}
 }
 
-func TestParseRFC3339RejectsValuesOutsideRustGrammar(t *testing.T) {
+func TestParseRFC3339RejectsValuesOutsideSupportedGrammar(t *testing.T) {
 	for _, tc := range []struct{ name, input string }{
 		{"invalid calendar day", "2025-02-29T00:00:00Z"},
 		{"seconds above leap second", "2026-01-01T00:00:61Z"},

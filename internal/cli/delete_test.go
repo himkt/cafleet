@@ -132,7 +132,7 @@ func TestFleetDeleteCLIRendersSortedOrdinaryOutcomesAndEmptyReplay(t *testing.T)
 }
 
 func TestMemberDeleteCLIRefusesMovedPaneAndRendersCloseWithWarning(t *testing.T) {
-	fixture := brokerCLI{paritySandbox: newParitySandbox(t)}
+	fixture := brokerCLI{cliSandbox: newCLISandbox(t)}
 	for _, entry := range fixture.environment() {
 		key, value, _ := strings.Cut(entry, "=")
 		t.Setenv(key, value)

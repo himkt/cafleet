@@ -105,7 +105,7 @@ func TestInputCLIShowRendersHistoricalDeliveryProjections(t *testing.T) {
 			t.Run(tc.key, func(t *testing.T) {
 				tc.seed(t, conn)
 				id := fmt.Sprint(tc.id)
-				scratch := setupFixture{sandbox: fixture.paritySandbox}
+				scratch := setupFixture{sandbox: fixture.cliSandbox}
 				before := setupTree(t, scratch, false)
 				fixture.check(t, processObservation{Stdout: tc.text()}, "input", "--database-url", url, "show", id)
 				fixture.check(t, processObservation{Stdout: tc.json()}, "--database-url", fixture.url("missing"), "input", "show", id, "--database-url", url, "--json")
@@ -149,7 +149,7 @@ PRAGMA ignore_check_constraints=OFF;
 					storedFields: "NULL,NULL,NULL,NULL,NULL,NULL,NULL"}
 				row.seed(t, conn)
 				execBrokerSQL(t, conn, tc.corrupt)
-				scratch := setupFixture{sandbox: fixture.paritySandbox}
+				scratch := setupFixture{sandbox: fixture.cliSandbox}
 				before := setupTree(t, scratch, false)
 				fixture.check(t, processObservation{Status: 1, Stderr: invalidStored + tc.fieldAndReason + "\n"},
 					"input", "show", "71", "--database-url", url, "--json")

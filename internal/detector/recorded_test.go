@@ -151,7 +151,7 @@ func replayRecordedScreen(t *testing.T, capture recordedScreen) View {
 		view.CursorKnown = true
 		view.AlternateScreenKnown = true
 		view.Screen.CursorRow = *capture.CursorRow
-		// The Rust fixture repositions with CUP, which clamps a pending-wrap column.
+		// The fixture repositions with CUP, which clamps a pending-wrap column.
 		view.Screen.CursorCol = min(*capture.CursorCol, capture.Cols-1)
 		view.Screen.AlternateScreen = *capture.AlternateScreen
 	}

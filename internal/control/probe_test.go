@@ -14,7 +14,7 @@ import (
 	"github.com/himkt/cafleet/internal/storage"
 )
 
-func TestProbeHealthExchangesRustHealthFrames(t *testing.T) {
+func TestProbeHealthExchangesHealthFrames(t *testing.T) {
 	run, socket, _ := newHealthProbeFixture(t)
 	child := healthFixtureChild(t, &run)
 	listener := openClientTestSocket(t, socket, 0o600)

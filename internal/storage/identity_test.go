@@ -13,7 +13,7 @@ import (
 
 const identityFixture = "0123456789abcdef0123456789abcdef"
 
-func TestDecodeIdentityRequiresRustIdentityShape(t *testing.T) {
+func TestDecodeIdentityRequiresCanonicalFields(t *testing.T) {
 	for _, fixture := range []struct{ name, value string }{
 		{"array", `[]`},
 		{"relative path", `{"canonical_path":"fixture.db","instance_id":"` + identityFixture + `","device":1,"inode":2}`},

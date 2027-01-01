@@ -8,7 +8,7 @@ Use the Go version pinned in `mise.toml` for the root module declared in [`go.mo
 
 Use `mise //:build` to produce `target/release/cafleet`, including for the native screen recorder. Use `mise //:install` to install the built CLI. Reinstall when the installed executable should reflect source changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
 
-Run `mise //:test` for Go tests and select deterministic package tests for focused checks. Follow [Development](../../docs/docs/contributing.md#development) for the full Go validation workflow. Use disposable homes, configurations, databases, runtime directories and sessions for native acceptance. When validating the cutover against the frozen Rust release, pass absolute executable paths to `mise //:go-parity` as specified by the task.
+Run `mise //:test` for Go tests and select deterministic package tests for focused checks. Follow [Development](../../docs/docs/contributing.md#development) for the full Go validation workflow. Use disposable homes, configurations, databases, runtime directories and sessions for native acceptance.
 
 Keep screen modeling behind `internal/screen` and terminal input classification, PTYs and attached terminal operations behind `internal/terminal`. Keep process identity, child supervision and runner scheduling in their owning packages.
 

@@ -80,7 +80,7 @@ func newRunnerCLIFixture(t *testing.T) runnerCLIFixture {
 	if err := os.Mkdir(filepath.Join(root, "databases"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fixture := brokerCLI{paritySandbox: paritySandbox{root: root}}
+	fixture := brokerCLI{cliSandbox: cliSandbox{root: root}}
 	url, conn := fixture.database(t, "runner")
 	seedBrokerFleet(t, conn)
 	identity, err := storage.ReadIdentity(conn)
@@ -127,9 +127,8 @@ func newRunnerCLIFixture(t *testing.T) runnerCLIFixture {
 }
 
 func TestRunnerCLIRefusesUntrustedDescriptorsBeforeSideEffects(t *testing.T) {
-	withBrokerCLI(t, func(t *testing.T, target brokerCLI) {
+	withBrokerCLI(t, func(t *testing.T, _ brokerCLI) {
 		f := newRunnerCLIFixture(t)
-		f.reference = target.reference
 		initial, err := os.ReadFile(f.descriptorPath)
 		if err != nil {
 			t.Fatal(err)
@@ -138,7 +137,7 @@ func TestRunnerCLIRefusesUntrustedDescriptorsBeforeSideEffects(t *testing.T) {
 		malformed := filepath.Join(f.root, "unallocated.json")
 		writeSetupFile(t, copied, string(initial), 0o600)
 		writeSetupFile(t, malformed, `{"schema_version":1}`, 0o600)
-		scratch := setupFixture{sandbox: f.paritySandbox}
+		scratch := setupFixture{sandbox: f.cliSandbox}
 		for _, tc := range []struct{ name, path, want string }{
 			{"relative descriptor", "copied.json", "absolute runner descriptor path required"},
 			{"malformed descriptor", malformed, "malformed launch descriptor"},
@@ -164,7 +163,7 @@ func TestRunnerCLIRefusesUntrustedDescriptorsBeforeSideEffects(t *testing.T) {
 
 func TestRunnerCLIHandsValidatedDescriptorToInjectedServiceOnce(t *testing.T) {
 	f := newRunnerCLIFixture(t)
-	scratch := setupFixture{sandbox: f.paritySandbox}
+	scratch := setupFixture{sandbox: f.cliSandbox}
 	before := setupTree(t, scratch, false)
 	calls := 0
 	spec := memberRunnerCommandWith(func(conn *sqlite3.Conn, path string, descriptor artifact.LaunchDescriptor) (int, error) {

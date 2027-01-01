@@ -24,7 +24,7 @@ type statusTestFixture struct {
 	namespace artifact.Namespace
 }
 
-func TestProbeStatusUsesRustFramingAndValidatesDelivery(t *testing.T) {
+func TestProbeStatusUsesLengthPrefixedFramingAndValidatesDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		state, reason, message string
 		id                     int64

@@ -8,8 +8,8 @@ import (
 	"github.com/himkt/cafleet/internal/control"
 )
 
-func TestCodexSubmitCutoffsMatchRust(t *testing.T) {
-	const key, literal = "prompt:rust-cutoff", "cutoff witness"
+func TestCodexSubmitSettlingAndConfirmationDeadlines(t *testing.T) {
+	const key, literal = "prompt:cutoff", "cutoff witness"
 	for _, lane := range []struct {
 		name     string
 		deferred bool

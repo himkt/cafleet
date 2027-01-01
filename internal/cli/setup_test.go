@@ -18,7 +18,7 @@ import (
 
 type setupCase struct {
 	name string
-	args func(paritySandbox) []string
+	args func(cliSandbox) []string
 	want processObservation
 }
 
@@ -36,26 +36,26 @@ const setupUsage = "\n\nUsage: cafleet setup [OPTIONS]"
 const setupHelpHint = "\n\nFor more information, try '--help'.\n"
 
 var setupReadOnlyCases = []setupCase{
-	{"help", func(paritySandbox) []string { return []string{"setup", "--help"} }, processObservation{Stdout: setupHelp}},
-	{"short help", func(paritySandbox) []string { return []string{"setup", "-h"} }, processObservation{Stdout: setupHelp}},
-	{"setup version", func(paritySandbox) []string { return []string{"setup", "--version"} },
+	{"help", func(cliSandbox) []string { return []string{"setup", "--help"} }, processObservation{Stdout: setupHelp}},
+	{"short help", func(cliSandbox) []string { return []string{"setup", "-h"} }, processObservation{Stdout: setupHelp}},
+	{"setup version", func(cliSandbox) []string { return []string{"setup", "--version"} },
 		processObservation{Status: 2, Stderr: "error: unexpected argument '--version' found" + setupUsage + setupHelpHint}},
-	{"invalid backend", func(paritySandbox) []string { return []string{"setup", "--coding-agent", "bogus"} },
+	{"invalid backend", func(cliSandbox) []string { return []string{"setup", "--coding-agent", "bogus"} },
 		processObservation{Status: 2, Stderr: "error: invalid value 'bogus' for '--coding-agent <AGENT>...' (possible values: claude, codex, opencode)" + setupHelpHint}},
-	{"duplicate database flag", func(s paritySandbox) []string {
+	{"duplicate database flag", func(s cliSandbox) []string {
 		return []string{"setup", "--database-url", "sqlite:///" + s.setupDatabase("outer"), "--database-url", "sqlite:///" + s.setupDatabase("selected")}
 	}, processObservation{Status: 2, Stderr: "error: the argument '--database-url <URL>' cannot be used multiple times" + setupUsage + setupHelpHint}},
 }
 
-func (s paritySandbox) defaultSetupDatabase() string {
-	return filepath.Join(s.root, parityDatabaseDirectory, "cafleet_"+cafleet.Version+".db")
+func (s cliSandbox) defaultSetupDatabase() string {
+	return filepath.Join(s.root, cliDatabaseDirectory, "cafleet_"+cafleet.Version+".db")
 }
 
-func (s paritySandbox) setupDatabase(name string) string {
+func (s cliSandbox) setupDatabase(name string) string {
 	return filepath.Join(s.root, "databases", name+".db")
 }
 
-func selectedSetupArgs(s paritySandbox) []string {
+func selectedSetupArgs(s cliSandbox) []string {
 	return []string{
 		"--database-url", "sqlite:///" + s.setupDatabase("outer"),
 		"setup", "--coding-agent", "opencode", "codex", "--coding-agent", "codex",
@@ -63,7 +63,7 @@ func selectedSetupArgs(s paritySandbox) []string {
 	}
 }
 
-func allowedParitySetup(s paritySandbox, args []string) bool {
+func allowedSetupArgs(s cliSandbox, args []string) bool {
 	if slices.Equal(args, []string{"setup"}) || slices.Equal(args, selectedSetupArgs(s)) {
 		return true
 	}
@@ -76,21 +76,14 @@ func allowedParitySetup(s paritySandbox, args []string) bool {
 }
 
 type setupFixture struct {
-	sandbox paritySandbox
+	sandbox cliSandbox
 	exe     string
 }
 
-func setupFixtures(t *testing.T) []setupFixture {
+func newSetupFixture(t *testing.T) setupFixture {
 	t.Helper()
-	var fixtures []setupFixture
-	if reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE"); ok {
-		rustSandbox := newParitySandbox(t)
-		rustExe := copyParityExecutable(t, reference, filepath.Join(rustSandbox.root, "cafleet"))
-		fixtures = append(fixtures, setupFixture{rustSandbox, rustExe})
-	}
-	goSandbox := newParitySandbox(t)
-	fixtures = append(fixtures, setupFixture{goSandbox, goParityExecutable(t, goSandbox)})
-	return fixtures
+	sandbox := newCLISandbox(t)
+	return setupFixture{sandbox: sandbox, exe: copyCLIExecutable(t, sandbox)}
 }
 
 func (f setupFixture) path(relative string) string {
@@ -99,7 +92,7 @@ func (f setupFixture) path(relative string) string {
 
 func (f setupFixture) observe(t *testing.T, args ...string) processObservation {
 	t.Helper()
-	return observeParity(t, f.sandbox, f.exe, args...)
+	return observeCLI(t, f.sandbox, f.exe, args...)
 }
 
 type setupFile struct {
@@ -121,7 +114,7 @@ func setupTree(t *testing.T, f setupFixture, compareInstall bool) map[string]set
 		if err != nil {
 			return err
 		}
-		if compareInstall && (rel == parityDatabaseDirectory || rel == "databases") {
+		if compareInstall && (rel == cliDatabaseDirectory || rel == "databases") {
 			return fs.SkipDir
 		}
 		info, err := entry.Info()
@@ -135,18 +128,6 @@ func setupTree(t *testing.T, f setupFixture, compareInstall bool) map[string]set
 				return err
 			}
 			record.data = string(data)
-			if compareInstall {
-				switch filepath.Base(rel) {
-				case "lookup-hook.json", "settings.json", "hooks.json":
-					quoted, err := json.Marshal(setupShellWord(f.exe))
-					if err != nil {
-						return err
-					}
-					record.data = strings.ReplaceAll(record.data, string(quoted[1:len(quoted)-1]), "<executable>")
-				case "cafleet.executable":
-					record.data = strings.ReplaceAll(record.data, f.exe, "<executable>")
-				}
-			}
 		}
 		tree[rel] = record
 		return nil
@@ -303,7 +284,7 @@ func setupDatabaseState(t *testing.T, path string) ([]string, string) {
 	return catalog, identity[0]
 }
 
-func assertSetupOutput(t *testing.T, f setupFixture, result processObservation, db, prefix string, agents ...string) string {
+func assertSetupOutput(t *testing.T, result processObservation, db, prefix string, agents ...string) {
 	t.Helper()
 	if result.Status != 0 || result.Stderr != "" {
 		t.Fatalf("setup failed: %v", result)
@@ -325,111 +306,84 @@ func assertSetupOutput(t *testing.T, f setupFixture, result processObservation, 
 	if !slices.Equal(order, agents) {
 		t.Errorf("setup installation order = %v, want %v", order, agents)
 	}
-	return strings.ReplaceAll(result.Stdout, f.sandbox.root, "<scratch>")
 }
 
 func TestSetupDefaultAndRerun(t *testing.T) {
 	const claudeConfig = "{\"operator\":\"preserve this formatting\"}\n"
 	const operatorSkill = "# Operator skill\n"
-	var baseline []string
-	var baselineTree map[string]setupFile
-	for i, f := range setupFixtures(t) {
-		writeSetupFile(t, f.path("claude/settings.json"), claudeConfig, 0o640)
-		writeSetupFile(t, f.path("codex/skills/operator/SKILL.md"), operatorSkill, 0o640)
-		db := f.sandbox.defaultSetupDatabase()
-		agents := []string{"claude", "codex", "opencode"}
-		first := assertSetupOutput(t, f, f.observe(t, "setup"), db, "Initialized database at", agents...)
-		assertSetupAssets(t, f, agents...)
-		assertSetupFile(t, f.path("claude/settings.json"), claudeConfig, 0o640)
-		assertSetupFile(t, f.path("codex/hooks.json"), setupHook(t, f, "codex"), 0o600)
-		catalog, identity := setupDatabaseState(t, db)
-		firstTree := setupTree(t, f, true)
+	f := newSetupFixture(t)
+	writeSetupFile(t, f.path("claude/settings.json"), claudeConfig, 0o640)
+	writeSetupFile(t, f.path("codex/skills/operator/SKILL.md"), operatorSkill, 0o640)
+	db := f.sandbox.defaultSetupDatabase()
+	agents := []string{"claude", "codex", "opencode"}
+	assertSetupOutput(t, f.observe(t, "setup"), db, "Initialized database at", agents...)
+	assertSetupAssets(t, f, agents...)
+	assertSetupFile(t, f.path("claude/settings.json"), claudeConfig, 0o640)
+	assertSetupFile(t, f.path("codex/hooks.json"), setupHook(t, f, "codex"), 0o600)
+	catalog, identity := setupDatabaseState(t, db)
+	firstTree := setupTree(t, f, true)
 
-		stale := f.path("codex/skills/cafleet/stale-file")
-		writeSetupFile(t, stale, "old CAFleet asset", 0o600)
-		second := assertSetupOutput(t, f, f.observe(t, "setup"), db, "Database already initialized at", agents...)
-		nextCatalog, nextIdentity := setupDatabaseState(t, db)
-		if nextIdentity != identity || !slices.Equal(nextCatalog, catalog) {
-			t.Error("setup rerun changed the database identity or schema")
-		}
-		assertSetupFile(t, f.path("codex/skills/operator/SKILL.md"), operatorSkill, 0o640)
-		assertSetupTree(t, setupTree(t, f, true), firstTree)
-		observation := append([]string{first, second}, catalog...)
-		if i == 0 {
-			baseline, baselineTree = observation, firstTree
-		} else {
-			if !slices.Equal(observation, baseline) {
-				t.Error("Go and Rust setup stdout or SQLite schema differ")
-			}
-			assertSetupTree(t, firstTree, baselineTree)
-		}
+	stale := f.path("codex/skills/cafleet/stale-file")
+	writeSetupFile(t, stale, "old CAFleet asset", 0o600)
+	assertSetupOutput(t, f.observe(t, "setup"), db, "Database already initialized at", agents...)
+	nextCatalog, nextIdentity := setupDatabaseState(t, db)
+	if nextIdentity != identity || !slices.Equal(nextCatalog, catalog) {
+		t.Error("setup rerun changed the database identity or schema")
 	}
+	assertSetupFile(t, f.path("codex/skills/operator/SKILL.md"), operatorSkill, 0o640)
+	assertSetupTree(t, setupTree(t, f, true), firstTree)
 }
 
 func TestSetupChoosesDeepestDatabaseAndSelectedBackends(t *testing.T) {
-	var baselineTree map[string]setupFile
-	var baseline []string
-	for i, f := range setupFixtures(t) {
-		s := f.sandbox
-		db := s.setupDatabase("selected")
-		output := assertSetupOutput(t, f, f.observe(t, selectedSetupArgs(s)...), db, "Initialized database at", "codex", "opencode")
-		assertSetupAssets(t, f, "codex", "opencode")
-		assertSetupFile(t, f.path("codex/hooks.json"), setupHook(t, f, "codex"), 0o600)
-		claude, err := os.ReadDir(f.path("claude"))
-		if err != nil || len(claude) != 0 {
-			t.Errorf("unselected Claude configuration contents = %v, error %v", claude, err)
-		}
-		for _, path := range []string{s.defaultSetupDatabase(), s.setupDatabase("outer")} {
-			if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("unselected database %q: want absent, got %v", path, err)
-			}
-		}
-		catalog, _ := setupDatabaseState(t, db)
-		tree, observation := setupTree(t, f, true), append([]string{output}, catalog...)
-		if i == 0 {
-			baselineTree, baseline = tree, observation
-		} else {
-			if !slices.Equal(observation, baseline) {
-				t.Error("Go and Rust selected setup stdout or SQLite schema differ")
-			}
-			assertSetupTree(t, tree, baselineTree)
+	f := newSetupFixture(t)
+	s := f.sandbox
+	db := s.setupDatabase("selected")
+	assertSetupOutput(t, f.observe(t, selectedSetupArgs(s)...), db, "Initialized database at", "codex", "opencode")
+	assertSetupAssets(t, f, "codex", "opencode")
+	assertSetupFile(t, f.path("codex/hooks.json"), setupHook(t, f, "codex"), 0o600)
+	claude, err := os.ReadDir(f.path("claude"))
+	if err != nil || len(claude) != 0 {
+		t.Errorf("unselected Claude configuration contents = %v, error %v", claude, err)
+	}
+	for _, path := range []string{s.defaultSetupDatabase(), s.setupDatabase("outer")} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("unselected database %q: want absent, got %v", path, err)
 		}
 	}
+	setupDatabaseState(t, db)
 }
 
 func TestSetupHelpAndParseFailuresHaveNoEffects(t *testing.T) {
 	for _, tc := range setupReadOnlyCases {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, f := range setupFixtures(t) {
-				before := setupTree(t, f, false)
-				if result := f.observe(t, tc.args(f.sandbox)...); result != tc.want {
-					t.Errorf("setup: %v, want %v", result, tc.want)
-				}
-				assertSetupTree(t, setupTree(t, f, false), before)
+			f := newSetupFixture(t)
+			before := setupTree(t, f, false)
+			if result := f.observe(t, tc.args(f.sandbox)...); result != tc.want {
+				t.Errorf("setup: %v, want %v", result, tc.want)
 			}
+			assertSetupTree(t, setupTree(t, f, false), before)
 		})
 	}
 }
 
 func TestSetupRefusesIncompatibleReleaseWithoutEffects(t *testing.T) {
-	for _, f := range setupFixtures(t) {
-		path := f.sandbox.defaultSetupDatabase()
-		db, err := sqlite3.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		seed := db.Exec(cafleet.SchemaSQL + "\nINSERT INTO cafleet_database VALUES (1, '0.0.0');")
-		if err := errors.Join(seed, db.Close()); err != nil {
-			t.Fatal(err)
-		}
-		before := setupTree(t, f, false)
-		want := processObservation{
-			Status: 1,
-			Stderr: fmt.Sprintf("Error: database format is incompatible at '%s'; choose an empty database path and run 'cafleet setup'.\n", path),
-		}
-		if result := f.observe(t, "setup"); result != want {
-			t.Errorf("setup on incompatible database: %v, want %v", result, want)
-		}
-		assertSetupTree(t, setupTree(t, f, false), before)
+	f := newSetupFixture(t)
+	path := f.sandbox.defaultSetupDatabase()
+	db, err := sqlite3.Open(path)
+	if err != nil {
+		t.Fatal(err)
 	}
+	seed := db.Exec(cafleet.SchemaSQL + "\nINSERT INTO cafleet_database VALUES (1, '0.0.0');")
+	if err := errors.Join(seed, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	before := setupTree(t, f, false)
+	want := processObservation{
+		Status: 1,
+		Stderr: fmt.Sprintf("Error: database format is incompatible at '%s'; choose an empty database path and run 'cafleet setup'.\n", path),
+	}
+	if result := f.observe(t, "setup"); result != want {
+		t.Errorf("setup on incompatible database: %v, want %v", result, want)
+	}
+	assertSetupTree(t, setupTree(t, f, false), before)
 }

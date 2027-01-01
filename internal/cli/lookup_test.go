@@ -100,7 +100,7 @@ func TestLookupCLIProjectsAuthorizedHookResponses(t *testing.T) {
 		{"claude", "incomplete response", `"unterminated`, "{}\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := brokerCLI{paritySandbox: newParitySandbox(t)}
+			fixture := brokerCLI{cliSandbox: newCLISandbox(t)}
 			dir, listener := openLookupCLIPeer(t, tc.backend)
 			peer := serveLookupCLIPeer(t, listener, tc.response)
 			got := runLookupCLI(t, fixture, dir, lookupCLIRequest(tc.backend), "internal-lookup", tc.backend)
@@ -177,17 +177,12 @@ func serveLookupCLIPeer(t *testing.T, listener *net.UnixListener, response strin
 
 func runLookupCLI(t *testing.T, fixture brokerCLI, dir, request string, args ...string) processObservation {
 	t.Helper()
-	executable := fixture.reference
-	environment := append(fixture.environment(), "HOME=unusable-relative-home")
-	if executable == "" {
-		var err error
-		executable, err = os.Executable()
-		if err != nil {
-			t.Fatal(err)
-		}
-		args = append([]string{"-test.run=^TestLookupCLIPrivateChild$", "--"}, args...)
-		environment = append(environment, "CAFLEET_TEST_LOOKUP_CLI_CHILD=1")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
+	args = append([]string{"-test.run=^TestLookupCLIPrivateChild$", "--"}, args...)
+	environment := append(fixture.environment(), "HOME=unusable-relative-home", "CAFLEET_TEST_LOOKUP_CLI_CHILD=1")
 	if dir != "" {
 		environment = append(environment, "CAFLEET_LOOKUP_DIR="+dir, "CAFLEET_LOOKUP_EXE="+executable)
 	}

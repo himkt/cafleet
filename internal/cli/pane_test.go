@@ -2,13 +2,10 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -211,30 +208,11 @@ func (p paneCLIFixture) run(t *testing.T, mode string, args ...string) processOb
 	if err := os.WriteFile(p.log, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"PATH=" + p.bin, "CAFLEET_TEST_PANE_ARGV=" + p.log, "CAFLEET_TEST_PANE_MODE=" + mode}
+	t.Setenv("PATH", p.bin)
+	t.Setenv("CAFLEET_TEST_PANE_ARGV", p.log)
+	t.Setenv("CAFLEET_TEST_PANE_MODE", mode)
 	args = append([]string{"--database-url", p.database, "member"}, args...)
-	if p.reference == "" {
-		for _, entry := range env {
-			key, value, _ := strings.Cut(entry, "=")
-			t.Setenv(key, value)
-		}
-		return p.brokerCLI.run(t, args...)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, p.reference, args...)
-	cmd.Dir, cmd.Env = p.root, append(p.environment(), env...)
-	var out, errOut bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &out, &errOut
-	status := 0
-	if err := cmd.Run(); err != nil {
-		var exited *exec.ExitError
-		if !errors.As(err, &exited) || exited.ExitCode() < 0 {
-			t.Fatalf("Rust pane command: %v, stdout %q, stderr %q", err, out.String(), errOut.String())
-		}
-		status = exited.ExitCode()
-	}
-	return processObservation{Status: status, Stdout: out.String(), Stderr: errOut.String()}
+	return p.brokerCLI.run(t, args...)
 }
 
 func (p paneCLIFixture) check(t *testing.T, mode string, want processObservation, args ...string) {

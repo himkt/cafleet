@@ -16,7 +16,7 @@ import (
 
 const pathsTestInstance = "0123456789abcdef0123456789abcdef"
 
-func TestRuntimePathsMatchRustNames(t *testing.T) {
+func TestRuntimePathsMatchCanonicalNames(t *testing.T) {
 	for _, tc := range []struct {
 		device uint64
 		name   string

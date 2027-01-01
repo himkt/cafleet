@@ -60,7 +60,7 @@ func TestInputCLIReconcileRendersDurableSettledReplay(t *testing.T) {
 					jsonTail:     fmt.Sprintf(`"disposition":%q,"evidence_ref":%q,"delivery":{"status":%q,"method":"profile","reason":null},"deferred_at":null,"defer_reason":null,"stop_cause":%s`, tc.stored, inputCLIEvidence, tc.status, stop),
 				}
 				row.seed(t, conn)
-				scratch := setupFixture{sandbox: fixture.paritySandbox}
+				scratch := setupFixture{sandbox: fixture.cliSandbox}
 				before := setupTree(t, scratch, false)
 				args := []string{"input", "reconcile", fmt.Sprint(tc.id), "--from-member-id=1", "--disposition", tc.flag, "--evidence-ref", "ignored retry\nreference"}
 				fixture.check(t, processObservation{Stdout: row.text()}, append([]string{"--database-url", url}, args...)...)
@@ -78,7 +78,7 @@ func TestInputCLIReconcileRejectsAuthorityAndConflictingDisposition(t *testing.T
 		row := inputShowCLICase{id: 74, key: key, kind: "exec", state: "settled",
 			storedFields: "'submitted','audit:original','profile',NULL,NULL,NULL,NULL"}
 		row.seed(t, conn)
-		scratch := setupFixture{sandbox: fixture.paritySandbox}
+		scratch := setupFixture{sandbox: fixture.cliSandbox}
 		before := setupTree(t, scratch, false)
 		for _, tc := range []struct{ name, id, director, disposition, stderr string }{
 			{"ordinary member cannot reconcile", "74", "2", "submitted", "Error: 'cafleet input reconcile' is a Director-only command and member 2 is not the root Director of fleet 1; send the request to your Director.\n"},
@@ -100,7 +100,7 @@ func TestInputCLIReconcileChecksLiveEvidenceWithoutChangingReceipt(t *testing.T)
 		const key = "stopped input"
 		row := inputShowCLICase{id: 74, key: key, kind: "exec", state: "uncertain", storedFields: "NULL,NULL,'profile',NULL,NULL,NULL,'write_failed'"}
 		row.seed(t, conn)
-		scratch := setupFixture{sandbox: fixture.paritySandbox}
+		scratch := setupFixture{sandbox: fixture.cliSandbox}
 		before := setupTree(t, scratch, false)
 		context := fmt.Sprintf("\nrun_id=31 input_id=74 operation_key=%q\n", key)
 		const evidenceError = "Error: a nonblank evidence reference of 1-2048 UTF-8 bytes without control characters is required"

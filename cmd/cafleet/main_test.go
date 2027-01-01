@@ -67,14 +67,7 @@ func TestVersionWithClosedStdoutPipe(t *testing.T) {
 	if err := os.WriteFile(candidate, binary, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if reference, ok := os.LookupEnv("CAFLEET_RUST_REFERENCE"); ok {
-		t.Run("Rust", func(t *testing.T) {
-			assertClosedPipeExit(t, root, reference)
-		})
-	}
-	t.Run("Go", func(t *testing.T) {
-		assertClosedPipeExit(t, root, candidate)
-	})
+	assertClosedPipeExit(t, root, candidate)
 }
 
 func assertClosedPipeExit(t *testing.T, root, executable string) {

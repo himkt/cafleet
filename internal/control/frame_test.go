@@ -10,15 +10,15 @@ import (
 )
 
 const (
-	frameRustErrorBody = `{"protocol_version":3,"error":"failed"}`
-	frameRustErrorWire = "\x00\x00\x00\x27" + frameRustErrorBody
-	frameRustReplyBody = `{"protocol_version":3,"result":{"kind":"submission","submission":{"status":"uncertain","input_id":13,"stage":"partial","output_seq":null,"reason":"short write","delivery":{"status":"uncertain","method":"profile","reason":null}}}}`
+	frameErrorBody = `{"protocol_version":3,"error":"failed"}`
+	frameErrorWire = "\x00\x00\x00\x27" + frameErrorBody
+	frameReplyBody = `{"protocol_version":3,"result":{"kind":"submission","submission":{"status":"uncertain","input_id":13,"stage":"partial","output_seq":null,"reason":"short write","delivery":{"status":"uncertain","method":"profile","reason":null}}}}`
 )
 
 func TestControlDecoderPreservesFirstHeaderObservationAndFrameBytes(t *testing.T) {
 	var decoder Decoder
 	start := time.Now()
-	first, second, third := []byte(frameRustErrorWire), controlFixtureWire(frameRustReplyBody), []byte(frameRustErrorWire)
+	first, second, third := []byte(frameErrorWire), controlFixtureWire(frameReplyBody), []byte(frameErrorWire)
 	if frames, err := decoder.Feed(first[:2], start); err != nil || len(frames) != 0 {
 		t.Fatalf("partial header emitted %v, error %v", frames, err)
 	}
@@ -29,15 +29,15 @@ func TestControlDecoderPreservesFirstHeaderObservationAndFrameBytes(t *testing.T
 		t.Fatalf("coalesced reads emitted %d frames, error %v", len(frames), err)
 	}
 	clear(batch)
-	assertControlFrame(t, frames[0], frameRustErrorBody, start)
-	assertControlFrame(t, frames[1], frameRustReplyBody, next)
+	assertControlFrame(t, frames[0], frameErrorBody, start)
+	assertControlFrame(t, frames[1], frameReplyBody, next)
 	assertControlError(t, decoder.Finish(), "truncated control frame")
 	tail, err := decoder.Feed(third[1:], next.Add(10*time.Millisecond))
 	if err != nil || len(tail) != 1 {
 		t.Fatalf("finished header emitted %d frames, error %v", len(tail), err)
 	}
-	assertControlFrame(t, tail[0], frameRustErrorBody, next)
-	assertControlFrame(t, frames[1], frameRustReplyBody, next)
+	assertControlFrame(t, tail[0], frameErrorBody, next)
+	assertControlFrame(t, frames[1], frameReplyBody, next)
 	if err := decoder.Finish(); err != nil {
 		t.Fatalf("EOF after complete frames: %v", err)
 	}
@@ -83,10 +83,10 @@ func TestControlFrameUsesInclusiveUTF8ByteLimit(t *testing.T) {
 	}
 }
 
-func TestControlCodecPreservesRustEnvelopeAndRejectsAmbiguousJSON(t *testing.T) {
-	encoded, err := EncodeFrame([]byte(frameRustErrorBody))
-	if err != nil || string(encoded) != frameRustErrorWire {
-		t.Fatalf("Rust error reply encoded as %q, error %v", encoded, err)
+func TestControlCodecPreservesEnvelopeAndRejectsAmbiguousJSON(t *testing.T) {
+	encoded, err := EncodeFrame([]byte(frameErrorBody))
+	if err != nil || string(encoded) != frameErrorWire {
+		t.Fatalf("error reply encoded as %q, error %v", encoded, err)
 	}
 	const large = `{"protocol_version":3,"identity":{"owner_epoch":18446744073709551615},"value":null}`
 	fields, err := DecodeBody([]byte(large))
@@ -127,12 +127,12 @@ func TestControlCodecPreservesRustEnvelopeAndRejectsAmbiguousJSON(t *testing.T) 
 
 func TestControlReadReplyDistinguishesEOFAndRejectsUnexpectedBytes(t *testing.T) {
 	for _, tc := range []struct{ name, wire, errorText string }{
-		{"complete", frameRustErrorWire, ""},
+		{"complete", frameErrorWire, ""},
 		{"clean EOF before reply", "", "control endpoint disconnected before reply"},
-		{"header EOF", frameRustErrorWire[:2], "truncated control frame"},
-		{"body EOF", frameRustErrorWire[:len(frameRustErrorWire)-1], "truncated control frame"},
-		{"complete trailing frame", frameRustErrorWire + frameRustErrorWire, "unexpected multiple control replies"},
-		{"partial trailing frame", frameRustErrorWire + frameRustErrorWire[:2], "truncated control frame"},
+		{"header EOF", frameErrorWire[:2], "truncated control frame"},
+		{"body EOF", frameErrorWire[:len(frameErrorWire)-1], "truncated control frame"},
+		{"complete trailing frame", frameErrorWire + frameErrorWire, "unexpected multiple control replies"},
+		{"partial trailing frame", frameErrorWire + frameErrorWire[:2], "truncated control frame"},
 		{"malformed payload", string(controlFixtureWire(`{"protocol_version":3} []`)), "malformed or duplicate control JSON fields"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,7 +153,7 @@ func TestControlReadReplyDistinguishesEOFAndRejectsUnexpectedBytes(t *testing.T)
 				}
 				return
 			}
-			if err != nil || string(frame.Body) != frameRustErrorBody || frame.AdmittedAt.IsZero() {
+			if err != nil || string(frame.Body) != frameErrorBody || frame.AdmittedAt.IsZero() {
 				t.Fatalf("valid reply returned %+v, error %v", frame, err)
 			}
 		})
@@ -167,7 +167,7 @@ func TestControlReadReplyKeepsOriginalDeadline(t *testing.T) {
 		wire   string
 	}{
 		{"already expired", -time.Millisecond, ""},
-		{"stalled after fragmented header", 100 * time.Millisecond, frameRustErrorWire[:2]},
+		{"stalled after fragmented header", 100 * time.Millisecond, frameErrorWire[:2]},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader, writer := net.Pipe()

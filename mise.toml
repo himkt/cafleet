@@ -134,35 +134,6 @@ enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = "sh .github/release/build-cli.sh"
 
-[tasks.go-parity]
-description = "Compare the internal Go dispatcher and protocol tests with the frozen Rust reference"
-depends = ["//:go-generate"]
-enable_tools = ["core:go"]
-env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
-run = '''
-set -eu
-umask 077
-for peer in "${CAFLEET_RUST_REFERENCE:?Set the frozen Rust CLI path}" \
-            "${CAFLEET_RUST_CLOCK_TEST:?Set the frozen Rust CLI libtest path}" \
-            "${CAFLEET_RUST_SCREEN_TEST:?Set the frozen Rust terminal libtest path}"; do
-  case "$peer" in
-    /*) ;;
-    *) printf 'Expected an absolute Rust executable path: %s\n' "$peer" >&2; exit 1 ;;
-  esac
-  if [ ! -f "$peer" ] || [ ! -x "$peer" ]; then
-    printf 'Expected a frozen Rust executable: %s\n' "$peer" >&2
-    exit 1
-  fi
-done
-scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
-scratch=$(realpath "$scratch")
-export CAFLEET_RUST_OBSERVATION="$scratch/rust-observation.json"
-RUST_TEST_THREADS=1 "$CAFLEET_RUST_CLOCK_TEST" db::tests::go_port_observation --ignored --exact
-test -s "$CAFLEET_RUST_OBSERVATION"
-go test -count=1 ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
-'''
-
 [tasks.rust-test]
 description = "Test the standalone Rust terminal library with default and pty features"
 enable_tools = ["core:rust"]
