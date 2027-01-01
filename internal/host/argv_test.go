@@ -116,7 +116,7 @@ func TestHostArgvHelper(t *testing.T) {
 
 func argvTestStart(t *testing.T, args ...string) (*exec.Cmd, io.WriteCloser) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	t.Cleanup(cancel)
 	cmd := reexecHostTest(t, ctx, "TestHostArgvHelper", "CAFLEET_TEST_HOST_ARGV=1", "CAFLEET_TEST_ARGV_ENV_ONLY=this is not an argument")
 	cmd.Args[0] = "private argv fixture"
