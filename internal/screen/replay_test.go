@@ -49,6 +49,20 @@ func TestScreenReplay(t *testing.T) {
 			},
 		},
 		{
+			name: "heart emoji promotion with fragmented VS16", rows: 2, cols: 6,
+			operations: []screenOperation{
+				feed("A\u2764"), feed("\xef\xb8"), feed("\x8f"), feed("B"),
+			},
+			check: func(t *testing.T, frame Snapshot, _ []string, _ []int) {
+				row := frame.Cells[0]
+				if frame.CursorRow != 0 || frame.CursorCol != 4 ||
+					row[1].Contents != "\u2764\ufe0f" || !row[1].Wide ||
+					!row[2].WideContinuation || row[3].Contents != "B" {
+					t.Errorf("cursor = (%d, %d), cells = %+v; want wide heart, continuation, and B at columns 1–3", frame.CursorRow, frame.CursorCol, row[1:4])
+				}
+			},
+		},
+		{
 			name: "wide-cell insert and indexed styles", rows: 2, cols: 6,
 			operations: []screenOperation{
 				feed("\x1b[1;3;4;7;31;44m界\x1b[0;32mZ"),

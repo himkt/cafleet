@@ -59,11 +59,15 @@ func newPreviewFixture(t *testing.T) previewFixture {
 		t.Fatal("fixture requires database device and inode")
 	}
 	instanceRow := previewRow(t, runner, "SELECT instance_id FROM runtime_database_identity WHERE singleton_id=1", 1)
+	instanceID, ok := instanceRow[0].(string)
+	if !ok || len(instanceID) != 32 {
+		t.Fatalf("fixture requires the persisted SQLite instance ID, got %v", instanceRow[0])
+	}
 	identity, err := json.Marshal(map[string]any{
 		"canonical_path": canonical,
 		"device":         uint64(file.Dev),
 		"inode":          file.Ino,
-		"instance_id":    instanceRow[0],
+		"instance_id":    instanceID,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +125,7 @@ func previewRow(t *testing.T, conn *sqlite3.Conn, sql string, columns int) []any
 		t.Fatalf("expected one row for %q: %v", sql, stmt.Err())
 	}
 	row := make([]any, columns)
-	if err := stmt.Columns(row); err != nil {
+	if err := stmt.Columns(row...); err != nil {
 		t.Fatal(err)
 	}
 	if stmt.Step() || stmt.Err() != nil {

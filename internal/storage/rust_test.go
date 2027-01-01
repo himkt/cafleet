@@ -25,7 +25,8 @@ func TestRustGoLockContention(t *testing.T) {
 	conn, path := initializedFile(t)
 	execSQL(t, conn, `INSERT INTO fleets(fleet_id, name, created_at) VALUES(1, 'probe', 'fixture');
 INSERT INTO members(member_id, fleet_id, name, status, registered_at) VALUES
-    (1, 1, 'sender', 'active', 'fixture'), (2, 1, 'recipient', 'active', 'fixture')`)
+    (1, 1, 'sender', 'active', 'fixture'), (2, 1, 'recipient', 'active', 'fixture');
+UPDATE fleets SET director_member_id=1 WHERE fleet_id=1`)
 	rustSend := func(message string) (*exec.Cmd, context.CancelFunc) {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		cmd := exec.CommandContext(ctx, reference, "--database-url", "sqlite:///"+path,
@@ -75,6 +76,12 @@ INSERT INTO members(member_id, fleet_id, name, status, registered_at) VALUES
 		}()
 		deadline := time.Now().Add(3 * time.Second)
 		for {
+			select {
+			case err := <-done:
+				done = nil
+				t.Fatalf("Rust send exited before Go observed its write lock: %v, output %q", err, output.String())
+			default:
+			}
 			err := observer.Exec("BEGIN IMMEDIATE")
 			if errors.Is(err, sqlite3.BUSY) {
 				break

@@ -11,10 +11,13 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/creack/pty"
 )
 
 const (
@@ -38,7 +41,8 @@ func TestRunPTYKeepsFinalOutput(t *testing.T) {
 
 func TestRunPTYFinishesWithAnOpenSlaveInDescendant(t *testing.T) {
 	hold, release := ptyTestPipe(t)
-	cmd := ptyChildCommand(t, "descendant", hold)
+	report, events := ptyTestPipe(t)
+	cmd := ptyChildCommand(t, "descendant", hold, events)
 	var display ptyTestCapture
 	result := awaitPTYProbe(t, startPTYProbe(t, cmd, &display))
 	if result.err != nil || result.code != ptyChildExit || display.output() != ptyFinalOutput {
@@ -52,6 +56,24 @@ func TestRunPTYFinishesWithAnOpenSlaveInDescendant(t *testing.T) {
 	}
 	if _, err := release.Write([]byte{1}); err != nil {
 		t.Fatalf("release held slave in descendant: %v", err)
+	}
+	if err := events.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := report.SetReadDeadline(time.Now().Add(ptyProbeTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(report, status[:]); err != nil {
+		t.Fatalf("read descendant release status: %v", err)
+	}
+	switch status[0] {
+	case 'H':
+		t.Log("slave holder observed SIGHUP before release")
+	case 'R':
+		t.Log("slave holder observed release with no pending SIGHUP")
+	default:
+		t.Fatalf("unknown slave holder release status %q", status[0])
 	}
 }
 
@@ -237,22 +259,16 @@ func TestPTYProbeChild(t *testing.T) {
 	switch mode := os.Args[len(os.Args)-1]; mode {
 	case "final":
 	case "descendant":
-		hold := os.NewFile(3, "hold")
-		child := ptyChildCommand(t, "holder", hold)
-		child.Stdout = os.Stdout
-		child.Stderr = os.Stderr
-		child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := child.Start(); err != nil {
-			t.Fatal(err)
-		}
+		startPTYSlaveHolder(t)
+	case "holder":
+		holdPTYSlave(t)
+		os.Exit(0)
 	case "burst":
 		writePTYProbeBytes(t, os.Stdout, ptyBurst())
 		report := os.NewFile(3, "burst progress")
 		writePTYProbeBytes(t, report, []byte{1})
-	case "wait", "holder":
-		if mode == "wait" {
-			writePTYProbeBytes(t, os.Stdout, []byte("ready"))
-		}
+	case "wait":
+		writePTYProbeBytes(t, os.Stdout, []byte("ready"))
 		hold := os.NewFile(3, "hold")
 		var release [1]byte
 		if _, err := io.ReadFull(hold, release[:]); err != nil && err != io.EOF {
@@ -265,6 +281,56 @@ func TestPTYProbeChild(t *testing.T) {
 	writePTYProbeBytes(t, os.Stdout, []byte("stdout: ready\n"))
 	writePTYProbeBytes(t, os.Stderr, []byte("stderr: final!"))
 	os.Exit(ptyChildExit)
+}
+
+func startPTYSlaveHolder(t *testing.T) {
+	t.Helper()
+	ready, started := ptyTestPipe(t)
+	hold := os.NewFile(3, "hold")
+	events := os.NewFile(4, "holder events")
+	child := ptyChildCommand(t, "holder", hold, events, started)
+	child.Stdout = os.Stdout
+	child.Stderr = os.Stderr
+	child.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := started.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ready.SetReadDeadline(time.Now().Add(ptyProbeTimeout)); err != nil {
+		t.Fatal(err)
+	}
+	var marker [1]byte
+	if _, err := io.ReadFull(ready, marker[:]); err != nil || marker[0] != 1 {
+		t.Fatalf("slave holder did not confirm its terminal: marker = %v, error = %v", marker, err)
+	}
+}
+
+func holdPTYSlave(t *testing.T) {
+	t.Helper()
+	hangups := make(chan os.Signal, 1)
+	signal.Notify(hangups, syscall.SIGHUP)
+	defer signal.Stop(hangups)
+	if _, err := pty.GetsizeFull(os.Stdout); err != nil {
+		t.Fatalf("query inherited slave terminal size: %v", err)
+	}
+	writePTYProbeBytes(t, os.NewFile(5, "holder ready"), []byte{1})
+
+	hold := os.NewFile(3, "hold")
+	var release [1]byte
+	if _, err := io.ReadFull(hold, release[:]); err == io.EOF {
+		return
+	} else if err != nil || release[0] != 1 {
+		t.Fatalf("read slave holder release: marker = %v, error = %v", release, err)
+	}
+	status := byte('R')
+	select {
+	case <-hangups:
+		status = 'H'
+	default:
+	}
+	writePTYProbeBytes(t, os.NewFile(4, "holder events"), []byte{status})
 }
 
 func writePTYProbeBytes(t *testing.T, target *os.File, data []byte) {

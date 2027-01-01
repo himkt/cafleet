@@ -25,6 +25,8 @@ func TestAnswerAdmissionChecksDurableEpisode(t *testing.T) {
 		{"interaction closed", "UPDATE member_interactions SET closed_at='2026-10-26T17:01:00Z',close_reason='not_visible'"},
 		{"opening rule changed", "UPDATE member_runtime_events SET payload_json=json_set(payload_json,'$.evidence.rule_id','other-rule')"},
 		{"Director inactive", "UPDATE members SET status='deregistered' WHERE member_id=1"},
+		{"owner epoch advanced", "UPDATE member_runs SET owner_epoch=2"},
+		{"database identity changed", "UPDATE runtime_database_identity SET instance_id=CASE WHEN instance_id=printf('%032x',0) THEN printf('%032x',1) ELSE printf('%032x',0) END"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newAnswerFixture(t)
@@ -459,6 +461,9 @@ func (f *answerFixture) forbidWriteWithDrain(drain Drain) (Reply, error) {
 
 func (f *answerFixture) assertNoReceipts() {
 	f.t.Helper()
+	if !f.conn.GetAutocommit() {
+		f.t.Fatal("answer processing left the runner connection in a transaction")
+	}
 	if count := authorityValue(f.t, f.conn, "SELECT count(*) FROM member_input_operations"); count != "0" {
 		f.t.Fatalf("native answer created %s ordinary input receipts", count)
 	}
@@ -471,11 +476,12 @@ func (f *answerFixture) assertOriginalLink() {
 	f.t.Helper()
 	f.assertNoReceipts()
 	const sql = `SELECT r.owner_epoch || ':' || i.episode_seq || ':' || e.event_id || ':' || m.message_id || ':' || m.status_state
+		|| ':' || m.from_member_id || ':' || m.to_member_id || ':' || json_extract(e.payload_json,'$.evidence.rule_id')
 		FROM member_runtime_events e JOIN member_interactions i USING(interaction_id)
 		JOIN member_runs r ON r.run_id=e.run_id JOIN messages m USING(message_id)
 		WHERE i.closed_at IS NULL AND e.kind='interaction_opened' AND r.status='running'`
-	if got := authorityValue(f.t, f.conn, sql); got != "1:1:3:4:sent" {
-		f.t.Fatalf("opening event link = %q, want 1:1:3:4:sent", got)
+	if got := authorityValue(f.t, f.conn, sql); got != "1:1:3:4:sent:2:1:permission" {
+		f.t.Fatalf("opening event link = %q, want 1:1:3:4:sent:2:1:permission", got)
 	}
 }
 
