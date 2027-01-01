@@ -322,6 +322,139 @@ mod tests {
     use crate::Size;
 
     #[test]
+    #[ignore = "explicit differential screen replay entry"]
+    fn go_screen_peer() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::ops::ControlFlow;
+
+        let input = std::env::var_os("CAFLEET_SCREEN_TRACE_INPUT").expect("trace input path");
+        let output =
+            std::env::var_os("CAFLEET_SCREEN_TRACE_OUTPUT").expect("new trace output path");
+        let input = std::fs::read_to_string(input).expect("read trace operations");
+        let titles = Arc::new(Mutex::new(Vec::new()));
+        let captured_titles = Arc::clone(&titles);
+        let mut operations = input.lines();
+        let initial_size = trace_size(operations.next().expect("initial trace dimensions"));
+        let mut model = ScreenModel::with_title_handler(initial_size, move |title| {
+            captured_titles.lock().unwrap().push(title.to_vec());
+        })
+        .unwrap();
+        let mut offset = 0;
+        let mut trace = String::new();
+        let mut record = |view: super::ScreenView<'_>, end| {
+            for title in titles.lock().unwrap().drain(..) {
+                writeln!(trace, "title {}", trace_hex(&title)).unwrap();
+            }
+            trace_frame(&mut trace, view, end);
+        };
+        record(model.view(), offset);
+        for operation in operations {
+            let (command, payload) = operation
+                .split_once(' ')
+                .expect("trace command and payload");
+            match command {
+                "resize" => {
+                    model.resize(trace_size(payload)).unwrap();
+                    record(model.view(), offset);
+                }
+                "feed" | "stop" => {
+                    let bytes = trace_bytes(payload);
+                    let result = model.feed_observed(&bytes, |view, end| {
+                        record(view, offset + end);
+                        if command == "stop" {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+                    offset += match result {
+                        ControlFlow::Continue(()) => bytes.len(),
+                        ControlFlow::Break((end, ())) => end,
+                    };
+                }
+                _ => panic!("unknown trace command {command:?}"),
+            }
+        }
+        let mut file = std::fs::File::create_new(output).expect("create trace output");
+        file.write_all(trace.as_bytes())
+            .expect("write trace output");
+    }
+
+    fn trace_size(dimensions: &str) -> Size {
+        let (rows, cols) = dimensions.split_once(' ').expect("trace rows and columns");
+        Size {
+            rows: rows.parse().expect("trace rows"),
+            cols: cols.parse().expect("trace columns"),
+        }
+    }
+
+    fn trace_bytes(hex: &str) -> Vec<u8> {
+        assert!(hex.len().is_multiple_of(2), "complete hex bytes");
+        (0..hex.len())
+            .step_by(2)
+            .map(|start| u8::from_str_radix(&hex[start..start + 2], 16).expect("hex trace byte"))
+            .collect()
+    }
+
+    fn trace_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+
+        let mut hex = String::with_capacity(2 * bytes.len());
+        for byte in bytes {
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
+
+    fn trace_color(color: super::Color) -> String {
+        match color {
+            super::Color::Default => "default".into(),
+            super::Color::Indexed(index) => format!("index:{index}"),
+            super::Color::Rgb(r, g, b) => format!("rgb:{r}:{g}:{b}"),
+        }
+    }
+
+    fn trace_frame(trace: &mut String, view: super::ScreenView<'_>, offset: usize) {
+        use std::fmt::Write as _;
+
+        let Size { rows, cols } = view.size();
+        let (row, col) = view.cursor_position();
+        writeln!(
+            trace,
+            "frame {offset} {rows} {cols} {row} {col} {} {} {} {} {}",
+            view.alternate_screen(),
+            view.bracketed_paste(),
+            view.hide_cursor(),
+            view.synchronized_output(),
+            trace_hex(view.contents().as_bytes()),
+        )
+        .unwrap();
+        for row in 0..rows {
+            write!(trace, "row {row} {}", view.row_wrapped(row)).unwrap();
+            for col in 0..cols {
+                let cell = view.cell(row, col).expect("in-bounds trace cell");
+                write!(
+                    trace,
+                    " {}:{}{}{}{}{}{}{}:{}:{}",
+                    trace_hex(cell.contents().as_bytes()),
+                    u8::from(cell.is_wide()),
+                    u8::from(cell.is_wide_continuation()),
+                    u8::from(cell.bold()),
+                    u8::from(cell.dim()),
+                    u8::from(cell.italic()),
+                    u8::from(cell.underline()),
+                    u8::from(cell.inverse()),
+                    trace_color(cell.fgcolor()),
+                    trace_color(cell.bgcolor()),
+                )
+                .unwrap();
+            }
+            trace.push('\n');
+        }
+    }
+
+    #[test]
     fn fragmented_utf8_and_csi_resume_at_every_byte_boundary() {
         let bytes = "\x1b[2;3H界e\u{301} ✓".as_bytes();
         for split in 0..=bytes.len() {

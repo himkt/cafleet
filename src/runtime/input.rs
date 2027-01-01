@@ -6018,7 +6018,10 @@ mod tests {
                         .unwrap()
                         .as_nanos()
                 };
-                assert!(matches!(receive(elapsed), Err(CafleetError::DeadlineExceeded)));
+                assert!(matches!(
+                    receive(elapsed),
+                    Err(CafleetError::DeadlineExceeded)
+                ));
                 fs::write(
                     dir.join("received.txt"),
                     format!("{}\n{}\nexpired\n", budget(ordinary), budget(long)),
