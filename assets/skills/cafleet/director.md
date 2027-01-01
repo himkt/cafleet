@@ -8,7 +8,7 @@ Resolve your executing [backend](coding-agents.md) and [CAFleet core](SKILL.md),
 
 ## Supervision
 
-Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. If the launch has no skill context, include the [fetch instruction](#fetch-instruction) in the initial chat prompt and identify the launch database. Register one fleet at a time from the running chat.
+Start a [Director frontend](cli.md#launch) through `cafleet launch` in a verified tmux or herdr pane. Use the same database for setup, launch, fleet creation and subsequent commands. Register one fleet at a time from the running chat.
 
 ### Spawn Protocol
 
@@ -23,19 +23,11 @@ Verify the executable, database, backend and placement against the launch. When 
 
 ### Director wake
 
-Use the [fetch instruction](#fetch-instruction) with your Director ID and follow [Receive](SKILL.md#receive) and [runtime events](#runtime-events) before acting on a bound event. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
+Apply [Receive](SKILL.md#receive) with your Director ID. Keep a host-owned record of pending work and any required decisions. Broker traffic supplies neither a user answer nor host goal control.
 
 A bound Director receives messages even after the last member exits. Use known-ID lookup on the original database for a missing reply. Check [message delivery](cli.md#message-delivery) for pending accounting or a fence, and follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies) to recover. A new launch binds to the fleet it creates. For overdue work follow [Stall Response](#stall-response).
 
 Let verified chat repaint after a resize. For `waiting_for_clear`, review the full editor before submitting manually. To discard a staged notice, replace it with a request to retrieve the original by ID and submit that request. If the header is gone, request identification using [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies). Clearing alone holds the slot. After a qualifying submit, fresh verified empty chat releases the editor once accounting commits. Waiting explicit input precedes the next message.
-
-#### Fetch instruction
-
-Include this instruction in Member and Director launches without skill context.
-
-```text
-On | fetch, use the native hook’s attached ordinary message. If missing or ambiguous, run cafleet message show N --json alone under native host permissions. Use the literal first number after cafleet # as N. Append --database-url URL for a nondefault launch database. Match message_id to N, from_member_id to the number after from #, and to_member_id to your registered member or Director ID. Verify authority independently. For null event_id, act once on message.text. Members route bound events to the Director, who follows the installed CAFleet Receive and Director Runtime events sections before acting.
-```
 
 #### Authorization-Scope Guard (CRITICAL)
 
@@ -60,10 +52,6 @@ After two delivered re-engagements without progress and captures showing an unre
 Relay member questions through {decision_surface} and send the user's answer verbatim via `message send`. Capture proves what the pane shows. Authorization comes from the operator or verified host policy. Interpret free-form replies by intent and record revisions in the workflow's coordination format.
 
 ## Member Create
-
-Use the literal prompt procedure below for generic fleets and when managed startup is unavailable. For a supported, enabled managed startup, [prepare a plan](cli.md#managed-startup) bound to the current workflow revision, role and exact prompt evidence. Verify the resolved backend, model, effort, policy and rendered instructions against the assignment before spawning. Keep runtime IDs and other variable bindings with the current assignment and use the installed references for recovery.
-
-For managed session reuse, submit the observed token budget through `reuse-plan`. Reuse the returned member only at the verified task and workflow revisions. Start a fresh session when the result selects `fresh` and preserve the independent review gate.
 
 Use [member create](cli.md#member-create) with literal fleet ID, `--name`, selected backend/model/effort and the literal assignment in `--file PATH`. Model and effort apply at launch. A failed binary, preset or configuration preflight exits 1 before registration. Use a positional prompt for compact unaudited spawns under [BASE rules](#member-create--scratch-and-audit-files).
 
@@ -94,7 +82,7 @@ BASE: [INSERT absolute BASE path]
 ‹IMPORTANT / ROLE-CONSTRAINT LINES›
 Host prerequisites: [INSERT required host rules or equivalent session instructions and their source]. Route essential missing rules before dependent work.
 
-Run READY COMMAND first. Run commands separately. Append --database-url URL for a nondefault database. On | fetch, use the native hook’s attached message or run cafleet message show N --json (N after cafleet #). Apply Receive checks and event rules before acting.
+Run the generated READY COMMAND as your first operational broker command. Run each command separately. If DATABASE URL is other than default, append --database-url with its canonical value to subsequent CAFleet commands.
 
 If the role file or heading is unavailable, complete the handshake, send role-unavailable path=<absolute-path> heading=<title> and hold work until the Director resolves it.
 
@@ -280,8 +268,6 @@ On `runner_degraded` with `cause.kind=event_rejected` (`rejected_kind`, `rejecte
 When `member show` keeps reporting `degraded` with an open `gap_open_since`, or doctor reports `error` on `member.<id>.runtime`, the runner holds all generated input; follow that row's hint, replacing the member when it does not recover.
 
 ## Recovery
-
-For a managed session, verify the current workflow revision and owner generation before consuming unapplied events or resuming a pending decision. Recover committed operations by their original request IDs. Inspect uncertain delivery, input and permission receipts against native observations before retrying. If an enabled capability must be rolled back, disable it with its current capability generation, then drain or reconcile in-flight operations. Continue through the generic paths after clearance and retain the original evidence and receipts.
 
 Establish loss or an unusable session from [stall evidence](#stall-response). [`member show --json`](cli.md#member-show) reads stored runtime state and probes the runner.
 

@@ -488,7 +488,20 @@ mod tests {
             fs::read_to_string(record).unwrap(),
             format!("{}\n", exe.display())
         );
-        install(CodingAgent::Codex);
+        for (agent, name) in [
+            (CodingAgent::Codex, "hooks.json"),
+            (CodingAgent::Claude, "settings.json"),
+        ] {
+            install(agent);
+            let path = base.join(name);
+            let fragment = base.join("skills/cafleet/lookup-hook.json");
+            let config = fs::read_to_string(&fragment).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), config);
+            assert!(config.contains(&format!("internal-lookup {}", agent.name())));
+            fs::write(&path, b"{ }\n").unwrap();
+            install(agent);
+            assert_eq!(fs::read(&path).unwrap(), b"{ }\n");
+        }
         for (source, path) in [
             ("codex/cafleet.rules", "rules/cafleet.rules"),
             ("opencode/cafleet.md", "agents/cafleet.md"),
@@ -564,60 +577,20 @@ registerHooks({
     if (specifier === "@opencode/plugin") {
       return { url: "data:text/javascript,export const Plugin={define:plugin=>plugin}", shortCircuit: true }
     }
-    if (specifier === "node:child_process") {
-      const shim = `
-        import { PassThrough } from "node:stream"
-
-        export function execFile(file, args, options, callback) {
-          if (args[0] === "internal-lookup") {
-            const stdin = new PassThrough()
-            let input = ""
-            stdin.setEncoding("utf8")
-            stdin.on("data", chunk => { input += chunk })
-            stdin.once("end", () => {
-              try {
-                const {error, stdout} = globalThis.cafleetLookupFixture(file, args, input)
-                callback(error, stdout, "")
-              } catch (cause) {
-                callback(cause, "", "")
-              }
-            })
-            return {stdin}
-          }
-          queueMicrotask(() => {
-            try {
-              const reply = globalThis.cafleetGoalFixture(file, args)
-              if (reply.error) callback(new Error("CLI refused the request"), JSON.stringify(reply), "")
-              else callback(null, JSON.stringify(reply), "")
-            } catch (cause) {
-              callback(cause, "", "")
-            }
-          })
-        }
-      `
-      return { url: "data:text/javascript," + encodeURIComponent(shim), shortCircuit: true }
-    }
     return next(specifier, context)
   },
 })
 const installed = pathToFileURL(process.argv[1])
 const verifier = new URL("./verify", installed)
-writeFileSync(verifier, "", { mode: 0o700 })
+writeFileSync(verifier, `#!/bin/sh
+case "$# $*" in
+  "4 member show 17 --json") echo '{"kind":"director"}' ;;
+  "6 --database-url sqlite:goal.db member show 17 --json") echo '{"kind":"director"}' ;;
+  "4 member show 18 --json") echo '{"kind":"member"}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 })
 writeFileSync(new URL("./cafleet.executable", installed), fileURLToPath(verifier) + "\n")
-globalThis.cafleetGoalFixture = (file, args) => {
-  assert.equal(file, fileURLToPath(verifier))
-  if (args[2] === "agent" && globalThis.cafleetWakeFixture) {
-    return globalThis.cafleetWakeFixture(args)
-  }
-  if (args.join(" ") === "member show 17 --json" ||
-      args.join(" ") === "--database-url sqlite:goal.db member show 17 --json" ||
-      args.join(" ") === "--database-url sqlite:///director-wake.db member show 17 --json" ||
-      args.join(" ") === "--database-url sqlite:///director-wake.db member show 19 --json") {
-    return {kind: "director"}
-  }
-  assert.deepEqual(args, ["member", "show", "18", "--json"])
-  return {kind: "member"}
-}
 const { default: plugin } = await import(installed.href)
 
 async function host(storage = new Map()) {
@@ -688,12 +661,6 @@ async function host(storage = new Map()) {
     } },
   })
 
-  async function inContextMessages(messages) {
-    const input = {sessionID, messages}
-    await contextHook(input)
-    return input.messages
-  }
-
   return {
     storage, entries, items, faults,
     schemas: [...tools.values()].map(({ name, input }) => [name, input]),
@@ -710,413 +677,14 @@ async function host(storage = new Map()) {
     deliver() { return this.emit("session.inbox.delivered", { inboxID: items.at(-1).id }) },
     command: text => command.execute({ sessionID, prompt: { text } }),
     goal: () => storage.get(goalKey),
-    inContextMessages,
     async inContext(item) {
       const message = { id: item.id, metadata: item.metadata, role: "user", content: [{ type: "text", text: item.text }] }
-      return (await inContextMessages([message])).length
+      const input = { sessionID, messages: [message] }
+      await contextHook(input)
+      return input.messages.length
     },
   }
 }
-
-const notification = "[cafleet #51 from #2] resume your work if something was running | fetch"
-
-function textPart(text) {
-  return {type: "text", text}
-}
-
-function notificationMessage() {
-  return {id: "lookup-turn", role: "user", content: [textPart(notification)]}
-}
-
-async function lookupHost(t, {stdout, error = null, enabled = true}) {
-  const executable = fileURLToPath(verifier)
-  const previous = process.env.CAFLEET_LOOKUP_EXE
-  if (enabled) {
-    process.env.CAFLEET_LOOKUP_EXE = executable
-  } else {
-    delete process.env.CAFLEET_LOOKUP_EXE
-  }
-  const requests = []
-  globalThis.cafleetLookupFixture = (file, args, input) => {
-    requests.push({file, args, input: JSON.parse(input)})
-    return {error, stdout}
-  }
-  t.after(() => {
-    delete globalThis.cafleetLookupFixture
-    if (previous === undefined) delete process.env.CAFLEET_LOOKUP_EXE
-    else process.env.CAFLEET_LOOKUP_EXE = previous
-  })
-  return {...await host(), executable, requests}
-}
-
-test("OpenCode attaches lookup output as a separate text part on the latest notification", async t => {
-  const context = "original\tα\r\n漢字  "
-  const h = await lookupHost(t, {stdout: JSON.stringify({context})})
-  const previous = {id: "earlier-turn", role: "user", content: [textPart("earlier prompt")]}
-  const latest = notificationMessage()
-  const expected = [previous, {...latest, content: [textPart(notification), textPart(context)]}]
-
-  const enriched = await h.inContextMessages(structuredClone([previous, latest]))
-  assert.deepEqual(enriched, expected)
-  assert.deepEqual(await h.inContextMessages(enriched), expected)
-  assert.deepEqual(h.requests, [{
-    file: h.executable,
-    args: ["internal-lookup", "opencode"],
-    input: {prompt: notification, session_id: "goal-session", turn_id: "lookup-turn"},
-  }])
-})
-
-test("OpenCode leaves ineligible user prompts untouched without running a lookup", async t => {
-  const h = await lookupHost(t, {stdout: JSON.stringify({context: "unexpected"})})
-  const latest = notificationMessage()
-  const plain = {id: "other-turn", role: "user", content: [textPart("normal prompt")]}
-  const cases = [
-    ["older notification", [latest, plain]],
-    ["multiple text parts", [{...latest, content: [textPart(notification), textPart("extra")]}]],
-    ["mixed parts", [{...latest, content: [textPart(notification), {type: "image", url: "fixture"}]}]],
-    ["extra text in the same part", [{...latest, content: [textPart(notification + "\nextra")]}]],
-    ["edited whitespace", [{...latest, content: [textPart(notification + " ")]}]],
-    ["missing turn ID", [{role: latest.role, content: latest.content}]],
-  ]
-  for (const [name, messages] of cases) {
-    assert.deepEqual(await h.inContextMessages(structuredClone(messages)), messages, name)
-    assert.deepEqual(h.requests, [], name)
-  }
-})
-
-for (const [name, options] of [
-  ["empty lookup reply", {stdout: "{}"}],
-  ["malformed lookup reply", {stdout: "{"}],
-  ["failed lookup", {stdout: "", error: Error("lookup unavailable")}],
-  ["lookup disabled", {stdout: "{}", enabled: false}],
-]) {
-  test(`OpenCode preserves the fetch reference after ${name}`, async t => {
-    const h = await lookupHost(t, options)
-    const messages = [notificationMessage()]
-    assert.deepEqual(await h.inContextMessages(structuredClone(messages)), messages)
-    assert.equal(h.requests.length, options.enabled === false ? 0 : 1)
-  })
-}
-
-function wakeRpc(args, state) {
-  const expanded = args.includes("--json")
-  const [selector, database, agent, operation, arg, params, key, requestID] = args.filter(flag => flag !== "--json")
-  assert.deepEqual([selector, database, agent, arg, key], [
-    "--database-url", "sqlite:///director-wake.db", "agent", "--params", "--request-id",
-  ])
-  assert.ok(requestID)
-  const input = JSON.parse(params)
-  state.requests.push({operation, input})
-  let data, error
-  switch (operation) {
-    case "wake-status":
-      if (state.mode === "unbound") {
-        error = {code: "forbidden", message: "forbidden: peer is outside the selected database's registered native sessions"}
-      } else if (state.mode === "unsupported") {
-        error = {code: "unsupported", message: "unsupported: private owner endpoint unavailable"}
-      } else {
-        data = {enabled: state.mode === "enabled", generation: state.generation,
-                active: state.active, held: state.held, pending: state.pending}
-        if (input.delivery) {
-          data.acknowledged = state.acknowledged.some(delivery =>
-            delivery.wake_id === input.delivery.wake_id &&
-            delivery.goal_generation === input.delivery.goal_generation)
-        }
-      }
-      break
-    case "wake-goal":
-      assert.equal(input.expected_generation, state.generation)
-      state.active = input.active
-      state.generation += 1
-      if (input.start) state.pending = true
-      data = {generation: state.generation}
-      break
-    case "wake-poll":
-      assert.equal(input.goal_generation, state.generation)
-      data = {wake: state.pending ? {wake_id: 1, sequences: [17]} : null}
-      break
-    case "wake-submit":
-      assert.equal(input.goal_generation, state.generation)
-      state.held = true
-      data = {submitted: true}
-      break
-    case "wake-ack":
-      assert.equal(input.wake_id, 1)
-      if (state.beforeAck === "pause") {
-        state.generation += 1
-        state.active = false
-      } else if (state.beforeAck === "external settlement") {
-        state.pending = state.held = false
-        state.acknowledged.push({wake_id: input.wake_id, goal_generation: input.goal_generation})
-      }
-      if (input.native_confirmation && (!state.held || (state.mode === "enabled" &&
-          (!state.active || input.goal_generation !== state.generation)))) {
-        error = {code: "conflict", message: "conflict: native wake confirmation is no longer current"}
-        break
-      }
-      state.pending = state.held = false
-      state.acknowledged.push(input)
-      data = {acknowledged: true}
-      break
-    default:
-      throw new Error("unexpected wake operation " + operation)
-  }
-  if (error) return {status: "error", error}
-  if (operation === "wake-status" && expanded) {
-    return {status: "ok", operation, data, provenance: {
-      fleet_id: 1, member_id: 17, run_id: null, owner_generation: 1, operator: false,
-    }}
-  }
-  return {status: "ok", data}
-}
-
-async function directorWakeHost(t, mode, fixture = mode) {
-  const signal = fileURLToPath(new URL("./wake-signal-" + fixture, installed))
-  const environment = {
-    CAFLEET_WAKE_DATABASE_URL: "sqlite:///director-wake.db",
-    CAFLEET_WAKE_SIGNAL: signal,
-  }
-  const state = {mode, generation: 0, active: false, held: false, pending: false,
-                 acknowledged: [], requests: []}
-  globalThis.cafleetWakeFixture = args => wakeRpc(args, state)
-  const original = Object.fromEntries(Object.keys(environment).map(key => [key, process.env[key]]))
-  Object.assign(process.env, environment)
-  t.after(() => {
-    delete globalThis.cafleetWakeFixture
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
-    }
-  })
-  writeFileSync(signal, "")
-  const h = await host()
-  return {
-    ...h,
-    tool(name, input = {}) {
-      return h.tool(name, {database_url: environment.CAFLEET_WAKE_DATABASE_URL, ...input})
-    },
-    state: () => state,
-    disable() { state.mode = "disabled" },
-    acknowledgeExternally(delivery) {
-      state.pending = state.held = false
-      state.acknowledged.push(delivery)
-    },
-  }
-}
-
-for (const mode of ["unbound", "unsupported", "disabled"]) {
-  test(`director goal uses the generic lifecycle when managed wake is ${mode}`, async t => {
-    const diagnostic = t.mock.method(console, "warn", () => {})
-    const h = await directorWakeHost(t, mode)
-    await h.command("retain the generic goal")
-    assert.equal(h.items.length, 1)
-    assert.equal(h.items[0].metadata.cafleetWake, undefined)
-    assert.deepEqual(h.state().requests.map(({operation}) => operation), ["wake-status"])
-    assert.equal(diagnostic.mock.callCount(), 1)
-  })
-}
-
-function wakeReceipt(wake) {
-  const receipts = [...wake.text.matchAll(/\bwake_receipt=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/g)]
-  assert.equal(receipts.length, 1)
-  return receipts[0][1]
-}
-
-function wakeAcknowledgments(h) {
-  return h.state().requests.filter(({operation}) => operation === "wake-ack").map(({input}) => input)
-}
-
-function nativeConfirmation(wake) {
-  return {...wake.metadata.cafleetWake, native_confirmation: true}
-}
-
-test("only managed progress and completion expose an optional wake receipt", async t => {
-  t.mock.method(console, "warn", () => {})
-  const generic = await host()
-  const h = await directorWakeHost(t, "enabled")
-  assert.deepEqual(h.schemas.map(([name]) => name), generic.schemas.map(([name]) => name))
-  for (const [name, schema] of generic.schemas) {
-    const {properties, ...shape} = new Map(h.schemas).get(name)
-    const {wake_receipt: receipt, ...directorProperties} = properties
-    assert.deepEqual({ ...shape, properties: directorProperties }, schema, name)
-    if (name === "cafleet_goal_status") {
-      assert.equal(receipt, undefined, name)
-    } else {
-      assert.equal(receipt.type, "string", name)
-    }
-  }
-})
-
-test("authenticated Director queues one actionable wake and falls back after a settled disable", async t => {
-  t.mock.method(console, "warn", () => {})
-  const h = await directorWakeHost(t, "enabled", "keyed-success")
-  await h.command("finish the Director goal")
-  assert.equal(h.items.length, 1)
-  const wake = h.items[0]
-  const receipt = wakeReceipt(wake)
-  assert.deepEqual(wake.metadata.cafleetWake, {wake_id: 1, goal_generation: 1})
-  assert.equal(await h.inContext(wake), 1)
-  await h.emit("session.execution.succeeded", {messageID: "unrelated"})
-  assert.equal(h.state().held, true, "unrelated completion keeps the wake held")
-  assert.equal(h.items.length, 1)
-  assert.equal(await h.inContext(wake), 1)
-  await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.equal(h.state().held, false)
-  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-  const settled = h.goal()
-  assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
-  assert.deepEqual(h.goal(), settled)
-  await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-  assert.equal(h.items.length, 1, "idle success does not queue a managed turn")
-  h.disable()
-  await h.emit("session.execution.succeeded")
-  assert.equal(h.items.length, 2)
-  assert.equal(h.items[1].metadata.cafleetWake, undefined)
-})
-
-test("a disabled Director wake stays held until its matching native completion", async t => {
-  const diagnostic = t.mock.method(console, "warn", () => {})
-  const h = await directorWakeHost(t, "enabled", "drain")
-  await h.command("finish the submitted Director wake")
-  const wake = h.items[0]
-  h.disable()
-  assert.equal(await h.inContext(wake), 1)
-  await h.emit("session.execution.succeeded", {messageID: "unrelated"})
-  assert.equal(h.state().held, true)
-  assert.equal(h.items.length, 1)
-  assert.match(diagnostic.mock.calls[0].arguments[0], /submission awaiting reconciliation/)
-  assert.equal(await h.inContext(wake), 1)
-  await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.equal(h.state().held, false)
-  assert.equal(h.items.length, 2)
-  assert.equal(h.items[1].metadata.cafleetWake, undefined)
-  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-  await h.emit("session.execution.succeeded", {messageID: wake.id})
-  assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-})
-
-for (const tool of ["cafleet_goal_progress", "cafleet_goal_complete"]) {
-  test(`${tool} preserves a managed wake until its current attached receipt is supplied`, async t => {
-    t.mock.method(console, "warn", () => {})
-    const h = await directorWakeHost(t, "enabled", tool)
-    await h.command("check receipt binding")
-    const wake = h.items[0]
-    const receipt = wakeReceipt(wake)
-    const wrong = receipt.replace(/^./, digit => digit === "0" ? "1" : "0")
-    const goal = h.goal()
-    assert.equal(JSON.stringify(wake.metadata).includes(receipt), false)
-    assert.equal(JSON.stringify([...h.entries]).includes(receipt), false)
-    assert.equal(JSON.stringify(await h.tool("cafleet_goal_status")).includes(receipt), false)
-    const cases = [
-      { name: "unattached", input: {wake_receipt: receipt}, attach: false },
-      { name: "missing", input: {}, attach: true },
-      { name: "wrong", input: {wake_receipt: wrong}, attach: true },
-      { name: "wrong Director", input: {director_id: 19, wake_receipt: receipt}, attach: true },
-    ]
-    for (const {name, input, attach} of cases) {
-      if (attach) assert.equal(await h.inContext(wake), 1, name)
-      assert.equal((await h.tool(tool, input)).ok, false, name)
-      assert.deepEqual(h.goal(), goal, name)
-      assert.equal(h.state().held, true, name)
-      assert.deepEqual(wakeAcknowledgments(h), [], name)
-    }
-
-    const completes = tool === "cafleet_goal_complete"
-    if (completes) h.disable()
-    for (const event of [{}, {messageID: "unrelated"}]) {
-      assert.equal(await h.inContext(wake), 1)
-      await h.emit("session.execution.succeeded", event)
-      assert.equal(h.state().held, true)
-      assert.deepEqual(wakeAcknowledgments(h), [])
-    }
-    assert.equal(await h.inContext(wake), 1)
-    assert.deepEqual(await h.tool(tool, {wake_receipt: receipt}), {ok: true})
-    const settled = h.goal()
-    assert.equal(settled.status, completes ? "complete" : "active")
-    assert.equal(h.state().held, false)
-    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-
-    assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
-    assert.deepEqual(h.goal(), settled)
-    await h.emit("session.execution.succeeded", {messageID: wake.id})
-    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-  })
-}
-
-for (const path of ["keyed success", "receipt tool"]) {
-  test(`${path} preserves the goal when confirmation races with ${path === "keyed success" ? "pause" : "external settlement"}`, async t => {
-    t.mock.method(console, "warn", () => {})
-    const h = await directorWakeHost(t, "enabled", path.replace(" ", "-race-"))
-    await h.command("check acknowledgment fencing")
-    const wake = h.items[0]
-    const goal = h.goal()
-    const delivery = wake.metadata.cafleetWake
-    assert.equal(await h.inContext(wake), 1)
-    const keyed = path === "keyed success"
-    h.state().beforeAck = keyed ? "pause" : "external settlement"
-    const before = h.state().requests.length
-    if (keyed) {
-      await h.emit("session.execution.succeeded", {messageID: wake.id})
-    } else {
-      const reply = await h.tool("cafleet_goal_complete", {wake_receipt: wakeReceipt(wake)})
-      assert.equal(reply.ok, false)
-    }
-    assert.deepEqual(h.state().requests.slice(before, before + 2), [
-      {operation: "wake-status", input: {delivery}},
-      {operation: "wake-ack", input: nativeConfirmation(wake)},
-    ])
-    assert.deepEqual(wakeAcknowledgments(h), [nativeConfirmation(wake)])
-    assert.deepEqual(h.state().acknowledged, keyed ? [] : [delivery])
-    assert.equal(h.state().held, keyed)
-    assert.equal(h.state().generation, delivery.goal_generation + Number(keyed))
-    assert.deepEqual(h.goal(), goal)
-    assert.equal(h.items.length, 1)
-  })
-}
-
-test("a CLI generation change fences an attached receipt and filters the queued wake from context", async t => {
-  t.mock.method(console, "warn", () => {})
-  const h = await directorWakeHost(t, "enabled", "stale-generation")
-  await h.command("check CLI generation fencing")
-  const wake = h.items[0]
-  const receipt = wakeReceipt(wake)
-  const goal = h.goal()
-  assert.equal(await h.inContext(wake), 1)
-  h.state().generation += 1
-  assert.equal((await h.tool("cafleet_goal_complete", {wake_receipt: receipt})).ok, false)
-  assert.deepEqual(h.goal(), goal)
-  assert.equal(await h.inContext(wake), 0)
-  assert.equal(h.state().held, true)
-  assert.deepEqual(wakeAcknowledgments(h), [])
-})
-
-test("a disabled Director wake falls back after matching external acknowledgment", async t => {
-  t.mock.method(console, "warn", () => {})
-  const h = await directorWakeHost(t, "enabled", "external-ack")
-  await h.command("finish the externally acknowledged Director wake")
-  const wake = h.items[0]
-  const delivery = wake.metadata.cafleetWake
-  h.disable()
-  h.acknowledgeExternally({ ...delivery, goal_generation: delivery.goal_generation + 1 })
-  assert.equal(h.state().held, false)
-
-  for (const event of [{messageID: "unrelated"}, {}]) {
-    assert.equal(await h.inContext(wake), 1)
-    await h.emit("session.execution.succeeded", event)
-    assert.equal(h.items.length, 1)
-  }
-
-  const beforeAcknowledgment = h.state().requests.length
-  h.acknowledgeExternally(delivery)
-  await h.emit("session.execution.succeeded")
-  assert.equal(h.items.length, 2)
-  assert.equal(h.items[1].metadata.cafleetWake, undefined)
-  assert.deepEqual(h.state().requests.filter(({operation}) => operation === "wake-ack"), [])
-  const reconciliation = h.state().requests.slice(beforeAcknowledgment)
-    .find(({operation, input}) => operation === "wake-status" && input.delivery)
-  assert.deepEqual(reconciliation?.input, {delivery})
-})
 
 function checkPersisted(diagnostic, goal) {
   const serialized = goal === undefined ? "null" : JSON.stringify(goal)

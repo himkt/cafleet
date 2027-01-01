@@ -9,7 +9,6 @@ use clap::Subcommand;
 use clap::builder::PossibleValuesParser;
 use clap::builder::TypedValueParser;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 
 fn choice_id(value: &str) -> Result<String, String> {
     if crate::coding_agent::terminal::valid_choice_id(value) {
@@ -220,23 +219,6 @@ fn permission_with_host(
             director_member_id,
             json,
         } => {
-            let fleet_id = conn
-                .query_row(
-                    "SELECT r.fleet_id FROM member_interactions i
-                 JOIN member_runs r USING(run_id) WHERE i.interaction_id=?1",
-                    [interaction_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            let _permit = fleet_id
-                .map(|fleet_id| {
-                    crate::pane_lock::OwnerLock::try_acquire_shared(
-                        &settings.database_url,
-                        fleet_id,
-                    )?
-                    .ok_or_else(|| crate::agent::fail("busy", "Director ownership is changing"))
-                })
-                .transpose()?;
             let (inspection, missing_evidence) = crate::runtime::inspect_permission(
                 conn,
                 settings,
@@ -248,33 +230,6 @@ fn permission_with_host(
                 deadline,
             )
             .map_err(CafleetError::from)?;
-            if crate::agent::handover::managed(conn, inspection.fleet_id)? {
-                let generation = crate::agent::handover::generation(conn, inspection.fleet_id)?;
-                let commands = managed_permission_commands(&inspection, settings, generation);
-                return emit(
-                    json,
-                    || {
-                        let mut output = crate::output::json::permission_inspection(
-                            &inspection,
-                            &missing_evidence,
-                        );
-                        output["request"]["owner_generation"] = serde_json::json!(generation);
-                        output["request"]["response_commands"] = serde_json::json!(commands);
-                        output
-                    },
-                    || {
-                        let mut output = crate::output::format_permission_inspection(
-                            &inspection,
-                            &missing_evidence,
-                        );
-                        for command in &commands {
-                            output.push('\n');
-                            output.push_str(command);
-                        }
-                        output
-                    },
-                );
-            }
             emit(
                 json,
                 || crate::output::json::permission_inspection(&inspection, &missing_evidence),
@@ -334,38 +289,6 @@ fn permission_with_host(
             )))
         }
     }
-}
-
-pub(crate) fn managed_permission_commands(
-    inspection: &crate::runtime::PermissionInspection,
-    settings: &crate::config::Settings,
-    generation: i64,
-) -> Vec<String> {
-    let Some(token) = &inspection.request_token else {
-        return Vec::new();
-    };
-    let database = super::database_option(Some(&settings.database_url));
-    let prefix = format!(
-        "cafleet permission respond {} --event-id {} --from-member-id {} --expected-run-id {} --expected-owner-epoch {} --request-token {} --owner-generation {}{}",
-        inspection.interaction_id,
-        inspection.event_id,
-        inspection.director_member_id,
-        inspection.run_id,
-        inspection.owner_epoch,
-        token,
-        generation,
-        database,
-    );
-    inspection
-        .supported_decisions
-        .iter()
-        .map(|decision| format!("{prefix} --decision {}", decision.as_str()))
-        .chain(
-            inspection.supported_choices.iter().map(|choice| {
-                format!("{prefix} --choice {}", super::shell_word(&choice.choice_id))
-            }),
-        )
-        .collect()
 }
 
 pub(crate) fn permission_error(command: &PermissionCommand, source: CafleetError) -> CafleetError {

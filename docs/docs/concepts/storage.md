@@ -48,8 +48,6 @@ Setup writes each backend's embedded skills and any preset or plugin, and `cafle
 
 Deregistration and fleet deletion retain message history while active query paths filter the registry state. Input ownership uses stable lockfiles beside the canonical database file ([pane input lock](https://github.com/himkt/cafleet/blob/main/SPEC.md#deliver-terminal-input)); keep them in place while processes may use the database.
 
-Managed evidence uses fleet-private storage tied to the original database instance. Use `evidence-read` to verify the original bytes and current access grant. Use `evidence-export` for authorized originals that must remain available after fleet deletion. Fleet teardown retires private workflow state and spawn plans, fences access to private evidence, and resumes interrupted evidence cleanup on recovery. Broker history remains available through `message show`. See the [fleet-private evidence reference](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/cli.md#fleet-private-evidence).
-
 ## Member runtime artifacts
 
 Member runners keep a private runtime namespace beside the canonical database, separate for each database file and instance; replacing the database file at the same pathname fences old runners. The [runner boundary contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#runner-ownership-and-recovery) owns paths, permissions, validation and runtime-record recovery.

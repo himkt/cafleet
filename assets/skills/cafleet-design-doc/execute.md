@@ -10,8 +10,6 @@ Own correctness against the specification, arbitration, Git operations, user com
 2. Read the complete design, annotations and `FIXME(agent)` findings. Determine implementation order and protected behavior, and route consequential ambiguity before work. To resume, reconcile checked tasks, their timestamps and Progress, then start at the next incomplete task. Revisit a completed task when it appears incorrect.
 3. On the default branch, propose a feature branch and create it with user approval. Keep an existing feature branch.
 
-In managed Execute, keep each stable task ID with its checkbox when editing its title or position. When a missing or duplicate ID makes ownership ambiguous, the Director reads the complete document and [maps the existing tasks](../cafleet/cli.md#checkbox-task-mapping) to the intended checkboxes against the observed document revision. Recover the projection before advancing dependent work. Verify the resulting task view before assigning or accepting a task.
-
 ### Team composition
 
 Assign source to a [Programmer](#programmer) and tests, including inline regions, to a [Tester](#tester). Documentation/configuration-only work needs a Programmer and Director-reviewed checks. Add a [Verifier](#verifier) for external behavior or explicit live acceptance and a fresh [Reviewer](#reviewer) after implementation and applicable verification pass.
@@ -52,8 +50,6 @@ The Director and Reviewer read the file or fetched records and block on unreadab
 ### Review loop
 
 After all tasks, Success Criteria, required checks and manual acceptance pass, send the fresh Reviewer `ready (doc)` with [review inputs](#reviewer). Resolve design findings yourself. Route source findings to the Programmer and test findings to the Tester or, if absent, the Programmer. Arbitrate from evidence, commit fixes with marker removals, rerun affected checks and repeat until approval without a round cap. Honor user halts immediately and retain pending work.
-
-In managed Execute, [bind each routed correction](../cafleet/cli.md#review-findings-and-corrections) to its original open finding, current implementation revision and assigned owner. The assignee resolves the marker and submits the exact fix evidence for that correction. The Director verifies the changed scope and reruns required checks. Send revised evidence for independent re-review and obtain fresh user approval for the current revision before finalization.
 
 ### User approval, publication and finalization
 
@@ -118,7 +114,7 @@ On `ready (doc)` or `ready (<step pointer>)`, read the criteria, relevant implem
 
 ## Reviewer
 
-Follow [member startup](SKILL.md#member-startup) and [review scope and evidence](SKILL.md#review-scope-and-evidence). Start independently from fresh context. On the first `ready (doc)`, read the design and the full `git diff <base-branch>...HEAD` using `BASE BRANCH` from your prompt. In a managed workflow, use the bound cumulative snapshot and inspect exact Git evidence where needed. Apply [Verification](#verification) to `VERIFICATION EVIDENCE` and verify claims with host validation and other read-only checks.
+Follow [member startup](SKILL.md#member-startup). Work independently from fresh context. On `ready (doc)`, read the design and the full `git diff <base-branch>...HEAD` using `BASE BRANCH` from your prompt. Apply [Verification](#verification) to `VERIFICATION EVIDENCE` and verify claims with host validation and other read-only checks.
 
 Review specification and task compliance, code quality under host rules and test adequacy against regressions. Limit edits to markers at source lines for code findings or design headings for specification findings. Report each pass using [Reviewer outcomes](SKILL.md#reviewer-outcomes).
 

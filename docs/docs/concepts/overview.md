@@ -41,8 +41,6 @@ The [subcommand summary](https://github.com/himkt/cafleet/blob/main/assets/skill
 
 Develop a feature through a reviewed design and an implementation. Give your coding agent one plain request per stage. The `cafleet-design-doc` skill dispatches the requested workflow, and each assigned teammate starts from the role section named in its prompt and loads both `cafleet` and `cafleet-design-doc` using its [backend's skill mechanism](coding-agents.md). Read durable coordination with `message show` and inspect the team’s visible panes with `member capture`; the Director receives replies and checks evidence for as long as the fleet exists.
 
-Use the generic workflow by default. A managed workflow requires explicit opt-in, a verified runtime binding and the supported capabilities for the requested operations. The same approval and review gates apply. A new reviewer starts with the full applicable document or cumulative change. In managed Execute, the same reviewer can use a complete coverage record to recheck affected dependencies and unresolved findings against a new implementation snapshot. Use a full review for a changed document or requirements, or when coverage or dependencies are uncertain.
-
 ### Prompts
 
 Each prompt triggers one `cafleet-design-doc` workflow:

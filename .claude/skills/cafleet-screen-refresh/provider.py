@@ -157,7 +157,7 @@ def request_tools(payload):
     return tools
 
 
-def serve(directory, journal, operation, observe=None):
+def serve(directory, journal, operation):
     issued = set()
 
     class Handler(BaseHTTPRequestHandler):
@@ -194,8 +194,6 @@ def serve(directory, journal, operation, observe=None):
                              {"function_call_output", "custom_tool_call_output"})]
             else:
                 observed = content
-            if observe is not None:
-                observe(payload)
             journal("provider", path=self.path, model=model, content=observed)
             tool = None
             for marker in ("SCREEN_QUESTION", "SCREEN_ALLOW", "SCREEN_DENY"):

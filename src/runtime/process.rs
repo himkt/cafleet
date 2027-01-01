@@ -50,7 +50,7 @@ impl ProcessIdentity {
         Ok(self.matches()? && !stopped(self.pid)?)
     }
 
-    pub(crate) fn parent_pid(&self) -> Result<Option<i64>> {
+    pub(super) fn parent_pid(&self) -> Result<Option<i64>> {
         if !self.is_alive()? {
             return Ok(None);
         }

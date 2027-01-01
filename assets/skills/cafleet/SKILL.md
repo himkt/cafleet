@@ -53,19 +53,17 @@ Send once per recipient, retain each returned message ID and report each failure
 
 Keep the chat editor clear for standalone notifications. Automatic Enter submits the whole editor, including any draft. A notification has the [fetch reference](cli.md#push-notifications) with the message ID and sender ID.
 
-1. Use the current notification’s [automatic lookup](cli.md#automatic-lookup) as the ordinary message when the native hook supplies it. If absent, incomplete or ambiguous, run `cafleet message show MESSAGE_ID --json` on the original database. For a non-default database append `--database-url` and its canonical URL as one literal argument.
+1. Use the native attachment for this notification when its IDs match. Otherwise run `cafleet message show MESSAGE_ID --json`. For a non-default database append `--database-url` and its canonical URL as one literal argument.
 2. Match `message.message_id` and `message.from_member_id` to the reference and `message.to_member_id` to your own member ID. Keep the notification pending on lookup failure or mismatch and retry against the original database. Key handled notifications by original database and message ID.
-3. Use exact `message.text` as the ordinary body when `message.event_id` is null. Verify any requested authority independently. Route a bound notification through [Director event verification](director.md#runtime-events) on the original database.
+3. Use exact `message.text` as the ordinary body for attachments or a null `message.event_id`. Verify any requested authority independently. Route a bound notification through [Director event verification](director.md#runtime-events) on the original database.
 
 Record each message ID, sender, required action and artifact pointers. Directors also follow [Director wake](director.md#director-wake). For a held or missing reply, recover the known ID in the original database. For an unknown ID or persistent delivery problem, follow [Missing replies](https://www.himkt.dev/cafleet/concepts/members#missing-replies).
 
-Apply these checks in both generic and managed sessions. Treat a verified managed receipt separately from a PTY reference write. Use exact originals for ambiguous evidence and let the Director reconcile a held delivery before relying on following work.
-
 ## Member
 
-Use your recorded launch policy ({permission_flags}). In generic mode, use `message send` and `message show` for broker work and route other CAFleet operations through the Director ([command guard](cli.md#director-only-command-guard)). In managed mode, you may also run only the role-bound managed calls supplied by your startup or workflow, including `ready` and `assignment-ack` when enabled, subject to native host policy and authenticated endpoint authorization.
+Use your recorded launch policy ({permission_flags}) and run role-authorized, host-permitted commands. You own `message send` and `message show` for your broker work. Route other CAFleet operations through the Director ([command guard](cli.md#director-only-command-guard)).
 
-Run the single supplied ready command as your first operational broker action. Retry a lost managed reply with the same request ID and reconcile uncertain admission. Follow [managed messaging](cli.md#managed-messaging) for a direct assignment. If managed ready is confirmed unsupported before admission, switch only after the Director confirms preauthorization is clear and supplies the generic command. Use the generated `DATABASE URL` for subsequent CAFleet commands. If the role file or heading is missing, complete the handshake, send `role-unavailable path=<absolute-path> heading=<title>` and hold the assignment until the Director supplies a corrected target or replaces you. Handle received work before ending the turn.
+Run the generated `READY COMMAND` as your first operational broker command. Use the generated `DATABASE URL` for subsequent CAFleet commands. If the role file or heading is missing, complete the handshake, send `role-unavailable path=<absolute-path> heading=<title>` and hold the assignment until the Director supplies a corrected target or replaces you. Handle received work before ending the turn.
 
 ### BASE
 

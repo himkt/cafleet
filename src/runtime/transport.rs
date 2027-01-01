@@ -103,10 +103,8 @@ pub(crate) struct TransportLimits {
     pub(crate) bytes_per_tick: usize,
 }
 pub(crate) struct Transport {
-    pub(super) lookup: Option<crate::agent::lookup::Channel>,
     terminal: TerminalState,
     size: TerminalSize,
-    capture: Option<crate::agent::inspect::CaptureRecorder>,
     limits: TransportLimits,
     input: VecDeque<u8>,
     display: VecDeque<u8>,
@@ -124,6 +122,7 @@ pub(crate) struct Transport {
     editor_input_generation: u64,
     human_generation: u64,
     pointer_generation: u64,
+    pub(super) lookup: Option<super::lookup::Lookup>,
     input_classifier: InputClassifier,
     last_prefix_byte: Option<Instant>,
     manual_submit: ManualSubmit,
@@ -223,7 +222,6 @@ impl Transport {
         Ok(Self {
             terminal: TerminalState::new(size)?,
             size,
-            capture: None,
             limits,
             input: VecDeque::new(),
             display: VecDeque::new(),
@@ -271,6 +269,9 @@ impl Transport {
             human_bytes: self.drain_outer(human)?,
             ..TransportProgress::default()
         };
+        if let Some(lookup) = &mut self.lookup {
+            lookup.poll(self.clock.now());
+        }
         progress.forwarded_bytes = self.forward_input(pty, usize::MAX)?;
         if let Some(remainder) = self.observation_remainder.take() {
             self.observe_tick_child(&remainder, observer)?;
@@ -381,29 +382,11 @@ impl Transport {
         if self.child_eof {
             return Ok(None);
         }
-        let capacity =
-            (self.limits.display_bytes - self.display.len()).min(self.limits.bytes_per_tick);
-        Ok(self.read_pty_output(pty, capacity)?.available())
-    }
-    fn read_pty_output(&mut self, pty: &mut impl PtyIo, capacity: usize) -> Result<AvailableRead> {
-        let result = read_classified(pty, capacity).map_err(io_error)?;
-        if let AvailableRead::Data(bytes) = &result {
-            self.record_output(bytes);
-        }
-        Ok(result)
-    }
-    pub(super) fn enable_output_capture(
-        &mut self,
-        recorder: crate::agent::inspect::CaptureRecorder,
-    ) {
-        self.capture = Some(recorder);
-    }
-    fn record_output(&mut self, bytes: &[u8]) {
-        if let Some(capture) = &mut self.capture
-            && !capture.observe(self.size.rows, self.size.cols, bytes)
-        {
-            self.capture = None;
-        }
+        read_available(
+            pty,
+            (self.limits.display_bytes - self.display.len()).min(self.limits.bytes_per_tick),
+        )
+        .map_err(io_error)
     }
     pub(super) fn drain_exited_child(
         &mut self,
@@ -457,7 +440,6 @@ impl Transport {
         self.terminal.resize_at(size, sequence).inspect_err(|_| {
             self.observation_fence = ObservationFence::ParserFailed;
         })?;
-        self.record_output(&[]);
         Ok(())
     }
     pub(super) fn invalidate_input_drain(&mut self) {
@@ -617,8 +599,8 @@ impl Transport {
 
     fn count_input(&mut self, classified: InputCounts) {
         if classified.affects_editor() {
-            if let Some(channel) = &self.lookup {
-                channel.cancel();
+            if let Some(lookup) = &mut self.lookup {
+                lookup.cancel();
             }
             self.manual_output_boundary = Some(self.screen_seq());
             self.editor_input_generation = self
@@ -823,8 +805,8 @@ impl Transport {
         let write_deadline = guard.begin_write(self, bytes, completion_deadline)?;
         self.invalidate_input_drain();
         check_deadline(self.clock.now(), write_deadline)?;
-        if let Some(channel) = &self.lookup {
-            channel.cancel();
+        if let Some(lookup) = &mut self.lookup {
+            lookup.cancel();
         }
         guard.mark_io_possible();
         let result = pty.try_write(bytes);
@@ -1156,7 +1138,7 @@ impl Transport {
             }
             return Ok(AvailableRead::Data(bytes));
         }
-        self.read_pty_output(pty, capacity)
+        read_classified(pty, capacity).map_err(io_error)
     }
 
     fn observe_drain_child(

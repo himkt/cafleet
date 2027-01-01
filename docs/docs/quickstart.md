@@ -30,6 +30,8 @@ Configure the backends you use below. Before unattended member startup, open
 the backend in the intended working directory and approve the folder if its
 native trust prompt asks ([Working-directory trust](concepts/coding-agents.md#working-directory-trust)).
 
+Setup installs automatic message lookup for supported native versions. For Codex and Claude Code it creates the prompt hook configuration only when the file is absent. If you already have a configuration, merge the `UserPromptSubmit` entry from `skills/cafleet/lookup-hook.json` under the agent's configuration directory into your existing hooks. Review the executable path before trusting a hook. Sessions without an active hook can still retrieve messages by ID. Set `CAFLEET_LOOKUP=0` before launching a session to use manual lookup.
+
 ### Claude Code
 
 Add this recommended `auto` profile to `~/.claude/settings.json`. Auto mode
@@ -61,8 +63,6 @@ a member's pane; drop them to let it dispatch without a prompt. Add an allow
 entry, such as `Bash(npm test *)`, for every project command members run.
 
 ### Codex
-
-Setup installs automatic message lookup for supported native versions. For Codex and Claude Code it creates the prompt hook configuration only when the file is absent. If you already have a configuration, merge the `UserPromptSubmit` entry from `skills/cafleet/lookup-hook.json` under the agent's configuration directory into your existing hooks. Review the executable path before trusting a hook. Sessions without an active hook can still retrieve messages by ID.
 
 Restart Codex after setup to load the installed broker rules. Keep custom grants in a separate file and apply the [command rules](concepts/coding-agents.md#command-rules-and-sandbox-access).
 

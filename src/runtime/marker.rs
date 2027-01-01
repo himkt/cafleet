@@ -412,13 +412,14 @@ impl SubmissionController {
                 return Ok(DeliveryReport::held("draining"));
             }
             if matches!(write, Ok(ProgrammaticWrite::Complete { .. }))
-                && let Some(channel) = &io.transport.lookup
+                && let Some(channel) = &mut io.transport.lookup
                 && let Some(Staged {
                     message_id,
                     phase: SlotPhase::AwaitingEnter { literal, .. },
                     ..
                 }) = &self.staged
-                && let Err(cause) = channel.submitted(&tx, turn.recipient, *message_id, literal)
+                && let Err(cause) =
+                    channel.submitted(&tx, turn.recipient, *message_id, literal, io.clock.now())
             {
                 eprintln!("Native lookup unavailable: {cause}");
             }

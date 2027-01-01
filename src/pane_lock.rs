@@ -55,14 +55,6 @@ fn database_lock_path(
 /// Opens (creating `0600` and its directory on demand) and tries the lock at `path`; `None`
 /// means another holder has it.
 fn open_and_try_lock(path: &Path, label: &str) -> Result<Option<File>, CafleetError> {
-    open_and_try_lock_mode(path, label, false)
-}
-
-fn open_and_try_lock_mode(
-    path: &Path,
-    label: &str,
-    shared: bool,
-) -> Result<Option<File>, CafleetError> {
     let directory = path
         .parent()
         .expect("a database lock has its database-adjacent directory");
@@ -85,12 +77,7 @@ fn open_and_try_lock_mode(
                 path.display()
             ))
         })?;
-    let acquired = if shared {
-        check_lock_result(file.try_lock_shared(), path, label)?
-    } else {
-        try_lock(&file, path, label)?
-    };
-    Ok(acquired.then_some(file))
+    Ok(try_lock(&file, path, label)?.then_some(file))
 }
 
 pub(crate) fn lock_path(
@@ -118,41 +105,6 @@ pub(crate) fn layout_lock_path(database_url: &str, fleet_id: i64) -> Result<Path
 /// the lock.
 pub(crate) struct LayoutLock {
     _file: File,
-}
-
-pub(crate) struct OwnerLock {
-    _file: File,
-}
-
-impl OwnerLock {
-    pub(crate) fn try_acquire(
-        database_url: &str,
-        fleet_id: i64,
-    ) -> Result<Option<Self>, CafleetError> {
-        Self::try_acquire_mode(database_url, fleet_id, false)
-    }
-
-    pub(crate) fn try_acquire_shared(
-        database_url: &str,
-        fleet_id: i64,
-    ) -> Result<Option<Self>, CafleetError> {
-        Self::try_acquire_mode(database_url, fleet_id, true)
-    }
-
-    fn try_acquire_mode(
-        database_url: &str,
-        fleet_id: i64,
-        shared: bool,
-    ) -> Result<Option<Self>, CafleetError> {
-        let path = database_lock_path(
-            database_url,
-            ".owner-locks",
-            "Director owner",
-            fleet_id.to_string().as_bytes(),
-        )?;
-        Ok(open_and_try_lock_mode(&path, "Director owner", shared)?
-            .map(|file| Self { _file: file }))
-    }
 }
 
 impl LayoutLock {
@@ -249,15 +201,7 @@ const PANE_INPUT: &str = "pane input";
 
 /// `false` means another holder has the lock.
 fn try_lock(file: &File, path: &Path, label: &str) -> Result<bool, CafleetError> {
-    check_lock_result(file.try_lock(), path, label)
-}
-
-fn check_lock_result(
-    result: Result<(), TryLockError>,
-    path: &Path,
-    label: &str,
-) -> Result<bool, CafleetError> {
-    match result {
+    match file.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(error)) => Err(CafleetError::App(format!(

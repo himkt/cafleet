@@ -11,8 +11,6 @@ Own user decisions, Git and lifecycle under the [Director guide](../cafleet/dire
 5. **Present to the user.** Present the reviewed document, its location and pending decisions through {decision_surface}. Capture approval as its own decision. Route feedback as [markers](SKILL.md#commentrole-marker) and obtain Reviewer approval for every revision before presenting it.
 6. **Finalize and clean up.** After user approval, send exactly `ready (doc) — user approved; finalize`. Verify the result and apply host Git and publication rules. If the user aborts, leave the design unapproved. In either case follow [Shutdown](../cafleet/director.md#shutdown) for the authorized fleet.
 
-For managed Create, record the exact findings original and use its current open finding ID when assigning a correction to the Drafter. Preserve the applicable Resume marker or user revision reference for corrections routed through those entry paths. Follow the [managed correction procedure](../cafleet/cli.md#review-findings-and-corrections) and obtain a fresh full review of the corrected document.
-
 ### Spawn delta
 
 Apply [Dispatch](SKILL.md#dispatch) with TEAM NAME `design document creation` and role file `cafleet-design-doc/create.md`.
@@ -58,6 +56,6 @@ Read the existing document, skip clarification and drafting, and wait for a rout
 
 ## Reviewer
 
-Follow [member startup](SKILL.md#member-startup) and [review scope and evidence](SKILL.md#review-scope-and-evidence). On the first `ready (doc)`, read the entire document before marking findings. Catch systemic and local issues in the first pass. Check template compliance, scannability and ordering, completeness, technical accuracy, consistency with the specification, compatibility and failure handling, measurable criteria and actionable tasks. Flag unresolved placeholders, ambiguous instructions and unclear sequencing.
+Follow [member startup](SKILL.md#member-startup). On each `ready (doc)`, read the entire document before marking findings. Catch systemic and local issues in the first pass. Check template compliance, scannability and ordering, completeness, technical accuracy, consistency with the specification, compatibility and failure handling, measurable criteria and actionable tasks. Flag unresolved placeholders, ambiguous instructions and unclear sequencing.
 
 Limit edits to inline markers in the design document. Re-review each routed revision and report each pass using [Reviewer outcomes](SKILL.md#reviewer-outcomes).

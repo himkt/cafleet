@@ -5,7 +5,7 @@ use super::preview::{
     Continuation, Delivery, DeliveryController, MessageDeliveryState, MessagePty, Preview,
     PreviewOwner, preview_database,
 };
-use super::service::{SignalGuards, WakeSignal};
+use super::service::SignalGuards;
 use super::*;
 use crate::coding_agent::detector::ComposerSource;
 use crate::coding_agent::terminal::DirectorPty;
@@ -88,20 +88,6 @@ pub(crate) fn run(
     MuxBackend::detect(&caller_env()?)?;
     let cwd = std::env::current_dir().map_err(io_error)?;
     let executable = system::resolve_launch_executable(command, &cwd)?;
-    let open_code = std::path::Path::new(command)
-        .file_name()
-        .is_some_and(|name| name == "opencode")
-        || system::resolve_launch_executable(CodingAgent::Opencode.name(), &cwd).is_ok_and(
-            |candidate| {
-                candidate
-                    .metadata()
-                    .ok()
-                    .zip(executable.metadata().ok())
-                    .is_some_and(|(candidate, actual)| {
-                        (candidate.dev(), candidate.ino()) == (actual.dev(), actual.ino())
-                    })
-            },
-        );
     let executable_arg = executable
         .to_str()
         .ok_or_else(|| error("native executable path is not UTF-8"))?;
@@ -111,10 +97,6 @@ pub(crate) fn run(
     let clock = Arc::new(SystemClock);
     let initial_size = terminal.size().map_err(io_error)?.into();
     let mut relay = Relay::prepare(initial_size, clock, terminal)?;
-    relay.operator = crate::agent::identity::launch_operator()
-        .inspect_err(|cause| eprintln!("Private operator binding unavailable: {cause}"))
-        .ok()
-        .flatten();
     let mut signals = SignalGuards::new(relay.terminate.clone(), relay.resize.clone())?;
     let requested = Arc::new(AtomicBool::new(false));
     signals.register(nix::libc::SIGURG, requested.clone())?;
@@ -131,50 +113,11 @@ pub(crate) fn run(
             environment: Vec::new(),
             size,
         };
-        if let Ok(settings) = Settings::new(database_url.clone())
-            && let Err(cause) = crate::agent::lookup::configure(&mut spec, &settings.database_url)
-        {
-            eprintln!("Native lookup unavailable: {cause}");
-        }
-        let mut wake = if open_code {
-            prepare_wake(&mut spec, database_url.clone(), relay.clock.now())
-                .inspect_err(|cause| eprintln!("Private Director wake signal unavailable: {cause}"))
-                .ok()
-        } else {
-            None
-        };
+        relay.transport.lookup = super::lookup::Lookup::prepare(&mut spec);
         let child = relay.pty.spawn_launch(&spec)?;
-        relay.serve_pty(
-            child,
-            &spec.argv,
-            requested,
-            database_url,
-            table,
-            wake.as_mut().map(|(_, signal)| signal),
-        )
+        relay.serve_pty(child, &spec.argv, requested, database_url, table)
     })();
     CafleetError::merge_cleanup(result, relay.shutdown())
-}
-
-fn prepare_wake(
-    spec: &mut SpawnSpec,
-    selected_database: Option<String>,
-    now: Instant,
-) -> Result<(tempfile::TempDir, WakeSignal)> {
-    let settings = Settings::new(selected_database)?;
-    let database = spec
-        .cwd
-        .join(crate::db::database_path(&settings.database_url)?);
-    let database = database
-        .to_str()
-        .ok_or_else(|| error("Director wake database path is not UTF-8"))?;
-    let directory = tempfile::Builder::new()
-        .prefix("cafleet-director-wake-")
-        .tempdir()
-        .map_err(io_error)?;
-    let signal = WakeSignal::open(directory.path().join("signal"), now)?;
-    signal.configure(spec, format!("sqlite:///{database}"))?;
-    Ok((directory, signal))
 }
 
 impl Relay {
@@ -185,10 +128,8 @@ impl Relay {
         requested: Arc<AtomicBool>,
         database_url: Option<String>,
         table: &dyn ProcessTable,
-        mut wake: Option<&mut WakeSignal>,
     ) -> Result<i32> {
         let mut delivery = None;
-        let mut last_wake_error = None;
         let result = self.serve(&mut delivery, |io, now, delivery| {
             if requested.swap(false, Ordering::AcqRel) {
                 let request = super::director_session::receive_request(|agent, database| {
@@ -208,34 +149,10 @@ impl Relay {
             if let Some((director, conn)) = delivery {
                 director.advance(io, conn, now)?;
                 director.service_status(io.clock.now());
-                if let Some(signal) = wake.as_deref_mut()
-                    && director.binding_available
-                    && director.agent_endpoint.is_some()
-                    && let Some(binding) = &director.binding
-                {
-                    let result = signal.scan(conn, now, |conn| {
-                        if !crate::agent::enabled(conn, binding.fleet_id, "wake")? {
-                            return Ok(None);
-                        }
-                        crate::agent::wake::latest_pending(
-                            conn,
-                            binding.fleet_id,
-                            binding.director_id,
-                        )
-                    });
-                    let reason = result.err().map(|error| error.to_string());
-                    if reason != last_wake_error
-                        && let Some(reason) = &reason
-                    {
-                        eprintln!("Private Director wake scan failed: {reason}");
-                    }
-                    last_wake_error = reason;
-                }
             }
             Ok(())
         });
         if let Some((mut director, conn)) = delivery {
-            drop(director.agent_endpoint.take());
             drop(director.status.take());
             let evidence = director.delivery.director_retirement(&director.session);
             if let Err(cause) = director.session.remove_with_preview(&conn, evidence) {
@@ -318,20 +235,10 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             context,
             child,
         )?;
-        if let Some(operator) = &self.operator
-            && let Err(cause) = session.record_operator(&conn, operator)
-        {
-            eprintln!("Private operator binding unavailable: {cause}");
+        if let Some(lookup) = &mut self.transport.lookup {
+            lookup.bind(agent.name(), Some(version), child);
         }
-        let lookup = crate::agent::lookup::Channel::new(agent.name(), version, None);
-        let endpoint = crate::agent::identity::Endpoint::start(
-            &settings.database_url,
-            &database,
-            lookup.clone(),
-        )
-        .inspect_err(|cause| eprintln!("Private Director agent endpoint unavailable: {cause}"))
-        .ok();
-        let mut director = Director::new(
+        let director = Director::new(
             session,
             settings,
             agent,
@@ -339,10 +246,6 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             pty_capability,
             self.clock.now(),
         );
-        if endpoint.is_some() {
-            self.transport.lookup = lookup;
-        }
-        director.agent_endpoint = endpoint;
         let plan = agent.composer_plan(ComposerOperation::Prompt);
         self.transport.set_preview_submit(plan.submit());
         *delivery = Some((director, conn));
@@ -368,7 +271,6 @@ struct Relay<T = AttachedTerminal, P = PtySession> {
     terminate: Arc<AtomicBool>,
     resize: Arc<AtomicBool>,
     observer: RelayObserver,
-    operator: Option<ProcessIdentity>,
 }
 
 #[derive(Default)]
@@ -510,7 +412,6 @@ impl<T: RelayTerminal, P: PtyIo> Relay<T, P> {
             terminate: Arc::default(),
             resize: Arc::default(),
             observer: RelayObserver::default(),
-            operator: None,
         })
     }
     fn stopping(&self) -> bool {
@@ -567,7 +468,6 @@ struct Director {
     last_binding: Option<Binding>,
     binding_available: bool,
     status: Option<StatusEndpoint>,
-    agent_endpoint: Option<crate::agent::identity::Endpoint>,
     marker: SubmissionController,
     delivery: DeliveryController,
     next_sample: Instant,
@@ -594,7 +494,6 @@ impl Director {
             last_binding: None,
             binding_available: false,
             status: None,
-            agent_endpoint: None,
             marker: SubmissionController::new(),
             delivery: DeliveryController::default(),
             next_sample: now,
@@ -810,16 +709,7 @@ impl Director {
         let observer = &mut io.observer;
         let source = ComposerSource::Director(self.pty_capability);
         let owner = PreviewOwner::Director(session.clone(), binding.clone());
-        let Some(_permit) = crate::pane_lock::OwnerLock::try_acquire_shared(
-            &self.settings.database_url,
-            binding.fleet_id,
-        )?
-        else {
-            self.reason = "draining";
-            return Ok(());
-        };
         let can_write = self.binding.as_ref() == Some(binding);
-        let draining = crate::agent::handover::draining(conn, binding.fleet_id)?;
         let report = Delivery {
             recipient: binding.director_id,
             owner: &owner,
@@ -827,7 +717,7 @@ impl Director {
             plan: &plan,
             framing: self.pty_capability.literal_framing(),
             allow_enter: can_write && !self.delivery.fenced(),
-            allow_stage: can_write && !draining,
+            allow_stage: can_write,
             deadline,
             resize_pending: &|| resize.load(Ordering::Acquire),
         }

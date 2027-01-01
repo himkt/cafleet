@@ -244,7 +244,7 @@ pub(crate) fn shutdown(
     outcome
 }
 
-pub(crate) struct PendingMemberSpec<'a> {
+pub(crate) struct PendingMemberSpec {
     pub(crate) fleet_id: i64,
     pub(crate) name: String,
     pub(crate) placement: NewPlacement,
@@ -252,7 +252,6 @@ pub(crate) struct PendingMemberSpec<'a> {
     pub(crate) window_name: String,
     /// The fleet's `last_window_ordinal` as read under the layout lock, for a new-window slot.
     pub(crate) advances_window_ordinal_from: Option<i64>,
-    pub(crate) managed: Option<(&'a crate::agent::plan::LaunchPlan, &'a str)>,
 }
 pub(crate) struct RunSettings {
     pub(crate) database_identity_json: Value,
@@ -266,12 +265,11 @@ pub(crate) struct PendingRegistration {
     pub(crate) member: RegisteredMember,
     pub(crate) run: RunRecord,
     pub(crate) paths: RuntimePaths,
-    pub(crate) managed_prompt: Option<String>,
 }
 
 fn register_pending_run(
     conn: &mut Connection,
-    member: &PendingMemberSpec<'_>,
+    member: &PendingMemberSpec,
     settings: &RunSettings,
     deadline: Instant,
 ) -> (Option<PendingRegistration>, Result<()>) {
@@ -324,16 +322,11 @@ fn register_pending_run(
             run.run_id == next,
             "atomic run allocation changed its reserved ID",
         )?;
-        let managed_prompt = member
-            .managed
-            .map(|(plan, database_url)| crate::agent::plan::consume(&tx, plan, &run, database_url))
-            .transpose()?;
         tx.commit()?;
         committed = Some(PendingRegistration {
             member: registered,
             run,
             paths,
-            managed_prompt,
         });
         Ok(())
     });
@@ -443,34 +436,13 @@ fn pending_failure(
     deadlines: ShutdownDeadlines,
     diagnostics: &[String],
     clock: &dyn crate::time::Clock,
-    failure: Option<&str>,
-) -> Result<Option<CafleetError>> {
+) -> Result<()> {
     with_database_deadline(conn, deadlines.storage_deadline(), |conn| {
         ensure_same_database(conn, &run.database_identity_json)?;
-        let mut tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let cancellation = if let Some(failure) = failure {
-            let savepoint = tx.savepoint()?;
-            match crate::agent::plan::cancel_assignment(&savepoint, run, failure) {
-                Ok(()) => {
-                    savepoint.commit()?;
-                    None
-                }
-                Err(error) => {
-                    savepoint.finish()?;
-                    Some(error)
-                }
-            }
-        } else {
-            None
-        };
-        let mut diagnostics = diagnostics.to_vec();
-        if let Some(error) = &cancellation {
-            diagnostics.push(storage::diagnostic_text(&error.message()));
-        }
-        tx.execute("UPDATE member_runs SET status='failed',ended_at=COALESCE(ended_at,?1),cleanup_state=?2,cleanup_diagnostics_json=?3 WHERE run_id=?4 AND launch_nonce=?5",params![clock.wall_stamp(),if diagnostics.is_empty(){"complete"}else{"incomplete"},serde_json::to_string(&diagnostics).map_err(io_error)?,run.run_id,run.launch_nonce])?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("UPDATE member_runs SET status='failed',ended_at=COALESCE(ended_at,?1),cleanup_state=?2,cleanup_diagnostics_json=?3 WHERE run_id=?4 AND launch_nonce=?5",params![clock.wall_stamp(),if diagnostics.is_empty(){"complete"}else{"incomplete"},serde_json::to_string(diagnostics).map_err(io_error)?,run.run_id,run.launch_nonce])?;
         broker::members::deregister_member_rows(&tx, run.member_id)?;
-        tx.commit()?;
-        Ok(cancellation)
+        tx.commit().map_err(crate::error::CafleetError::from)
     })
 }
 fn remove_pending_descriptor(conn: &Connection, run: &RunRecord) -> Result<()> {
@@ -483,7 +455,6 @@ struct PendingGuard<'a> {
     conn: &'a mut Connection,
     run: RunRecord,
     armed: bool,
-    managed: bool,
     clock: std::sync::Arc<dyn crate::time::Clock>,
 }
 impl PendingGuard<'_> {
@@ -521,27 +492,20 @@ impl PendingGuard<'_> {
             | Some(PaneCleanup::Attempted { error: None, .. })
             | None => {}
         }
-        let failure_description = storage::diagnostic_text(&failure.message());
-        match pending_failure(
+        if let Err(cause) = pending_failure(
             self.conn,
             &current,
             deadlines,
             &diagnostics,
             self.clock.as_ref(),
-            self.managed.then_some(failure_description.as_str()),
         ) {
-            Ok(None) => failure,
-            Ok(Some(cause)) => failure.with_cleanup(format!(
-                "canceling assignment for failed run {} requires reconciliation: {}",
-                current.run_id,
-                cause.message()
-            )),
-            Err(cause) => failure.with_cleanup(format!(
+            return failure.with_cleanup(format!(
                 "rolling back pending run {} failed: {}",
                 current.run_id,
                 cause.message()
-            )),
+            ));
         }
+        failure
     }
 }
 impl Drop for PendingGuard<'_> {
@@ -560,7 +524,7 @@ impl Drop for PendingGuard<'_> {
 }
 pub(crate) fn create_registered(
     conn: &mut Connection,
-    member: &PendingMemberSpec<'_>,
+    member: &PendingMemberSpec,
     settings: &RunSettings,
     prepare: impl FnOnce(&mut Connection, &PendingRegistration) -> Result<(RunArtifacts, SpawnSpec)>,
     host: &mut impl LaunchHost,
@@ -574,7 +538,6 @@ pub(crate) fn create_registered(
         conn,
         run: pending.run.clone(),
         armed: true,
-        managed: pending.managed_prompt.is_some(),
         clock: host.clock(),
     };
     let preparation = registration
@@ -1059,7 +1022,7 @@ mod tests {
         }
     }
 
-    fn overflow<'a>(fixture: &Fixture) -> (PendingMemberSpec<'a>, RunSettings) {
+    fn overflow(fixture: &Fixture) -> (PendingMemberSpec, RunSettings) {
         let mut slot = placement(None);
         slot.coding_agent = "codex".into();
         slot.window_ordinal = 1;
@@ -1069,7 +1032,6 @@ mod tests {
             placement: slot,
             window_name: "overflow".into(),
             advances_window_ordinal_from: Some(0),
-            managed: None,
         };
         let settings = RunSettings {
             database_identity_json: fixture.run.database_identity_json.clone(),
@@ -1080,513 +1042,6 @@ mod tests {
             native_version: None,
         };
         (member, settings)
-    }
-
-    #[test]
-    fn managed_registration_binds_exact_assignment_and_releases_failed_task() {
-        use crate::agent::{Actor, evidence, execute, plan, workflow};
-        use crate::digest::sha256_hex;
-
-        let document = b"# Launch\n\n**Status**: Approved\n\n**Progress**: 0/1 tasks complete\n\n## Implementation\n\n### Step 1: Launch\n\n- [ ] Launch. <!-- completed: -->\n";
-        let assignment = "Implement this literal: $(false) {member_id}\n日本語";
-        let database_url = "sqlite:///synthetic/ready fixture.db";
-        let cases = [
-            ("generic fallback", false, false),
-            ("managed ready", true, false),
-            ("prepare refusal", true, true),
-        ];
-        for (name, messaging, refuse_prepare) in cases {
-            let mut fixture = Fixture::new();
-            let actor = Actor {
-                fleet_id: fixture.run.fleet_id,
-                member_id: fixture.run.director_member_id,
-                director_id: fixture.run.director_member_id,
-                generation: 1,
-                run_id: None,
-                operator: false,
-            };
-            let path = fixture._dir.path().join("launch.md");
-            std::fs::write(&path, document).unwrap();
-            for name in ["spawn-plan", "workflow", "messaging"] {
-                if name == "messaging" && !messaging {
-                    continue;
-                }
-                execute(
-                    &mut fixture.conn,
-                    &actor,
-                    "capability",
-                    &json!({
-                        "version": 1, "request_id": name, "fleet_id": actor.fleet_id,
-                        "params": {"name": name, "state": "enabled", "expected_generation": 0}
-                    }),
-                )
-                .unwrap();
-            }
-            let tx = fixture
-                .conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            let opened = workflow::handle(
-                &tx,
-                &actor,
-                "workflow-open",
-                &json!({
-                    "kind": "execute", "entry_mode": "execute", "path": path,
-                    "document_condition": {"digest": sha256_hex(document)},
-                    "review_base": "0123456789abcdef0123456789abcdef01234567",
-                }),
-                "open",
-            )
-            .unwrap();
-            let workflow_id = opened["workflow_id"].as_i64().unwrap();
-            let current = workflow::handle(
-                &tx,
-                &actor,
-                "workflow-view",
-                &json!({"workflow_id": workflow_id}),
-                "view",
-            )
-            .unwrap();
-            let revision = current["revision"].as_i64().unwrap();
-            let task = &current["tasks"][0];
-            let task_id = task["task_id"].as_i64().unwrap();
-            let task_revision = task["revision"].as_i64().unwrap();
-            let prompt =
-                evidence::publish(&tx, &actor, "prompt", "director", b"Read the assignment.")
-                    .unwrap();
-            let original =
-                evidence::publish(&tx, &actor, "assignment", "director", assignment.as_bytes())
-                    .unwrap();
-            let planned = plan::handle(
-                &tx,
-                &actor,
-                "spawn-plan",
-                &json!({
-                    "workflow_id": workflow_id, "expected_revision": revision, "role": "tester",
-                    "prompt_evidence_id": prompt, "assignment_evidence_id": original,
-                    "backend": "codex", "task_id": task_id, "expected_task_revision": task_revision,
-                }),
-                "plan",
-            )
-            .unwrap();
-            let plan_id = planned["plan_id"].as_i64().unwrap();
-            tx.commit().unwrap();
-            let prepared = plan::test_support::load(&fixture.conn, actor.clone(), plan_id).unwrap();
-            let (mut member, settings) = overflow(&fixture);
-            member.managed = Some((&prepared, database_url));
-            if refuse_prepare {
-                let mut host = Host::new(&fixture, Launch::FastExit);
-                let deadline = host.clock().now() + Duration::from_secs(5);
-                let diagnostic = "test managed preparation refusal";
-                let failure = create_registered(
-                    &mut fixture.conn,
-                    &member,
-                    &settings,
-                    |_, pending| {
-                        assert!(pending.managed_prompt.is_some(), "{name}");
-                        Err(error(diagnostic))
-                    },
-                    &mut host,
-                    deadline,
-                )
-                .err()
-                .expect("managed preparation must fail");
-                assert_eq!(failure.message(), diagnostic, "{name}");
-                assert!(host.calls.is_empty(), "{name}: {:?}", host.calls);
-                let run = failed_run(&fixture.conn, name, CleanupState::Complete);
-                let admitted_run: i64 = fixture
-                    .conn
-                    .query_row(
-                        "SELECT run_id FROM agent_spawn_admissions WHERE plan_id=?1",
-                        [plan_id],
-                        |row| row.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(admitted_run, run.run_id, "{name}");
-                let restored: (i64, String, Option<i64>) = fixture
-                    .conn
-                    .query_row(
-                        "SELECT revision,state,member_id FROM agent_tasks WHERE task_id=?1",
-                        [task_id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .unwrap();
-                assert_eq!(
-                    restored,
-                    (task_revision + 2, "pending".into(), None),
-                    "{name}"
-                );
-                let recipient = Actor {
-                    member_id: run.member_id,
-                    run_id: Some(run.run_id),
-                    ..actor.clone()
-                };
-                assert!(
-                    evidence::read(&fixture.conn, &recipient, &original).is_err(),
-                    "{name}"
-                );
-                assert!(
-                    plan::test_support::load(&fixture.conn, actor, plan_id).is_err(),
-                    "{name}"
-                );
-                continue;
-            }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let (pending, result) =
-                register_pending_run(&mut fixture.conn, &member, &settings, deadline);
-            result.unwrap();
-            let pending = pending.unwrap();
-            let startup = pending.managed_prompt.unwrap();
-            let run = pending.run;
-            assert!(startup.contains("ROLE: tester\n"));
-            assert!(startup.contains(&format!("TASK REVISION: {}\n", task_revision + 1)));
-            for binding in [
-                format!("FLEET ID: {}", actor.fleet_id),
-                format!("DIRECTOR MEMBER ID: {}", actor.member_id),
-                format!("YOUR MEMBER ID: {}", run.member_id),
-                format!("DATABASE URL: {database_url}"),
-            ] {
-                assert!(
-                    startup.lines().any(|line| line == binding),
-                    "{name}: {binding}"
-                );
-            }
-            let generic_commands: Vec<_> = startup
-                .lines()
-                .filter(|line| line.contains("cafleet message send --from-member-id"))
-                .collect();
-            let managed_commands: Vec<_> = startup
-                .lines()
-                .filter(|line| line.contains("cafleet agent ready"))
-                .collect();
-            let ready_params = json!({
-                "workflow_id": workflow_id,
-                "assignment_revision": task_revision + 1,
-            });
-            if messaging {
-                let expected = format!(
-                    "MANAGED READY COMMAND: cafleet agent ready --params '{ready_params}' \
-                     --request-id ready-{} --database-url '{database_url}'",
-                    run.run_id
-                );
-                assert_eq!(managed_commands, [expected.as_str()], "{name}");
-                assert!(generic_commands.is_empty(), "{name}: {generic_commands:?}");
-            } else {
-                let expected = format!(
-                    "READY COMMAND: cafleet message send --from-member-id {} --to-member-id {} \
-                     \"ready\" --database-url '{database_url}'",
-                    run.member_id, actor.member_id
-                );
-                assert_eq!(generic_commands, [expected.as_str()], "{name}");
-                assert!(managed_commands.is_empty(), "{name}: {managed_commands:?}");
-            }
-            assert_eq!(startup.contains("READY MODE: generic"), !messaging);
-            assert!(startup.ends_with("Read the assignment."));
-            let recipient = Actor {
-                member_id: run.member_id,
-                run_id: Some(run.run_id),
-                ..actor.clone()
-            };
-            assert_eq!(
-                evidence::read(&fixture.conn, &recipient, &original).unwrap(),
-                assignment.as_bytes()
-            );
-            let (head, digest): (i64, String) = fixture.conn.query_row(
-                "SELECT assignment_message_id,startup_digest FROM agent_spawn_admissions WHERE plan_id=?1",
-                [plan_id], |row| Ok((row.get(0)?, row.get(1)?)),
-            ).unwrap();
-            assert_eq!(digest, sha256_hex(startup.as_bytes()));
-            let message = broker::messaging::oldest_queued_message(&fixture.conn, run.member_id)
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                (message.message_id, message.text.as_str()),
-                (head, assignment)
-            );
-            assert_eq!(
-                broker::messaging::awaiting_managed_ready(&fixture.conn, head).unwrap(),
-                messaging
-            );
-            assert!(plan::test_support::load(&fixture.conn, actor.clone(), plan_id).is_err());
-
-            let reuse = json!({
-                    "workflow_id": workflow_id, "expected_revision": revision + 1,
-                    "task_id": task_id, "expected_task_revision": task_revision + 1,
-                    "role": "tester", "backend": "codex", "required_input_tokens": 100,
-                    "observation": {"run_id": run.run_id, "remaining_tokens": 100}
-            });
-            let dispatch = |conn: &mut Connection, operation, request_id, params: &Value| {
-                execute(
-                    conn,
-                    &actor,
-                    operation,
-                    &json!({
-                        "version": 1, "request_id": request_id, "fleet_id": actor.fleet_id,
-                        "params": params,
-                    }),
-                )
-            };
-            let select = |conn: &mut Connection, params: &Value| {
-                dispatch(conn, "reuse-plan", "check-reuse", params).unwrap()
-            };
-            let view_reuse = |conn: &mut Connection, params: &Value| {
-                dispatch(
-                    conn,
-                    "workflow-view",
-                    "check-reuse-view",
-                    &json!({
-                        "workflow_id": workflow_id,
-                        "task_id": task_id,
-                        "reuse": {
-                            "member_id": run.member_id,
-                            "role": params["role"],
-                            "backend": params["backend"],
-                            "revision": params["expected_revision"],
-                            "remaining_context": params["observation"]["remaining_tokens"],
-                            "required_context": params["required_input_tokens"],
-                            "independent_first_review": false,
-                        }
-                    }),
-                )
-                .unwrap()["session_reuse"]["eligible"]
-                    .as_bool()
-                    .expect("workflow-view reports session reuse eligibility")
-            };
-            let snapshot =
-                |conn: &Connection| crate::db::test_support::table_snapshot(conn, |_| true);
-            let before_pending = snapshot(&fixture.conn);
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["reason"],
-                "no_eligible_session"
-            );
-            assert!(
-                !view_reuse(&mut fixture.conn, &reuse),
-                "{name}: pending run"
-            );
-            assert_eq!(snapshot(&fixture.conn), before_pending);
-            fixture.run = run.clone();
-            let (_artifacts, lock, _owner) = fixture.running_owner();
-            drop(lock);
-            let before_running = snapshot(&fixture.conn);
-            let selected = select(&mut fixture.conn, &reuse);
-            assert_eq!(selected["selection"], "reuse");
-            assert_eq!(selected["member_id"], run.member_id);
-            assert_eq!(selected["run_id"], run.run_id);
-            assert!(
-                view_reuse(&mut fixture.conn, &reuse),
-                "{name}: current task"
-            );
-            for (scenario, role, remaining_tokens, reason) in [
-                ("low context", "tester", 99, "insufficient_context"),
-                ("stale role", "programmer", 100, "no_eligible_session"),
-                ("first review", "reviewer", 100, "independent_review"),
-            ] {
-                let mut request = reuse.clone();
-                request["observation"]["remaining_tokens"] = json!(remaining_tokens);
-                request["role"] = json!(role);
-                let selected = select(&mut fixture.conn, &request);
-                assert_eq!(selected["selection"], "fresh", "{name}: {scenario}");
-                assert_eq!(selected["reason"], reason, "{name}: {scenario}");
-                assert!(
-                    !view_reuse(&mut fixture.conn, &request),
-                    "{name}: {scenario}"
-                );
-            }
-            assert_eq!(snapshot(&fixture.conn), before_running);
-
-            let (audit, audit_digest): (String, String) = fixture
-                .conn
-                .query_row(
-                    "SELECT audit,audit_digest FROM agent_spawn_plans WHERE plan_id=?1",
-                    [plan_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            let mut stale_audit: Value = serde_json::from_str(&audit).unwrap();
-            stale_audit["prefix_digest"] = json!(sha256_hex(b"previous instruction policy"));
-            let stale_audit = stale_audit.to_string();
-            let set_audit = |conn: &Connection, audit: &str, digest: &str| {
-                assert_eq!(
-                    conn.execute(
-                        "UPDATE agent_spawn_plans SET audit=?1,audit_digest=?2 WHERE plan_id=?3",
-                        rusqlite::params![audit, digest, plan_id],
-                    )
-                    .unwrap(),
-                    1
-                );
-            };
-            set_audit(
-                &fixture.conn,
-                &stale_audit,
-                &sha256_hex(stale_audit.as_bytes()),
-            );
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["selection"],
-                "fresh",
-                "{name}: stale instruction policy"
-            );
-            assert!(
-                !view_reuse(&mut fixture.conn, &reuse),
-                "{name}: stale instruction policy"
-            );
-            set_audit(&fixture.conn, &audit, &audit_digest);
-            assert_eq!(snapshot(&fixture.conn), before_running);
-
-            for (state, generation) in [("disabled", 1), ("enabled", 2)] {
-                let changed = dispatch(
-                    &mut fixture.conn,
-                    "capability",
-                    state,
-                    &json!({"name": "spawn-plan", "state": state, "expected_generation": generation}),
-                )
-                .unwrap();
-                assert_eq!(changed["generation"], generation + 1, "{name}: {state}");
-            }
-            assert_eq!(
-                select(&mut fixture.conn, &reuse)["selection"],
-                "fresh",
-                "{name}: re-enabled spawn-plan"
-            );
-            assert!(
-                !view_reuse(&mut fixture.conn, &reuse),
-                "{name}: re-enabled spawn-plan"
-            );
-
-            let ready = json!({
-                "version": 1, "request_id": format!("ready-{}", run.run_id), "fleet_id": actor.fleet_id,
-                "params": ready_params
-            });
-            if messaging {
-                let direct = execute(&mut fixture.conn, &recipient, "ready", &ready).unwrap();
-                assert_eq!(direct["assignment_message_id"], head);
-                assert_eq!(direct["assignment_text"], assignment);
-            } else {
-                let error = execute(&mut fixture.conn, &recipient, "ready", &ready).unwrap_err();
-                assert!(error.message().starts_with("unsupported"), "{error}");
-                broker::send_message(&mut fixture.conn, run.member_id, actor.member_id, "ready")
-                    .unwrap();
-                assert!(!broker::messaging::awaiting_managed_ready(&fixture.conn, head).unwrap());
-            }
-        }
-    }
-
-    #[test]
-    fn create_reviewer_can_reuse_workflow_session_after_full_review() {
-        use crate::agent::{Actor, evidence, execute, plan};
-        use crate::digest::sha256_hex;
-
-        let mut fixture = Fixture::new();
-        let director = Actor {
-            fleet_id: fixture.run.fleet_id,
-            member_id: fixture.run.director_member_id,
-            director_id: fixture.run.director_member_id,
-            generation: 1,
-            run_id: None,
-            operator: false,
-        };
-        let dispatch = |conn: &mut Connection, actor: &Actor, operation: &str, key, params| {
-            execute(
-                conn,
-                actor,
-                operation,
-                &json!({
-                    "version": 1, "request_id": key, "fleet_id": actor.fleet_id, "params": params,
-                }),
-            )
-            .unwrap()
-        };
-        for name in ["spawn-plan", "workflow"] {
-            dispatch(
-                &mut fixture.conn,
-                &director,
-                "capability",
-                name,
-                json!({"name": name, "state": "enabled", "expected_generation": 0}),
-            );
-        }
-        let path = fixture._dir.path().join("review.md");
-        let document = b"# Example\n\n**Status**: Approved\n\n## Overview\n\nExisting wording.\n";
-        std::fs::write(&path, document).unwrap();
-        let digest = sha256_hex(document);
-        let opened = dispatch(
-            &mut fixture.conn,
-            &director,
-            "workflow-open",
-            "open-review",
-            json!({
-                "kind": "create", "entry_mode": "review_only", "user_choice": "review_only",
-                "path": path, "document_condition": {"digest": digest},
-            }),
-        );
-        let workflow_id = opened["workflow_id"].as_i64().unwrap();
-        let prompt =
-            evidence::publish(&fixture.conn, &director, "prompt", "director", b"Review.").unwrap();
-        let planned = dispatch(
-            &mut fixture.conn,
-            &director,
-            "spawn-plan",
-            "plan-reviewer",
-            json!({
-                "workflow_id": workflow_id, "expected_revision": opened["revision"],
-                "role": "reviewer", "backend": "codex", "prompt_evidence_id": prompt,
-            }),
-        );
-        let plan_id = planned["plan_id"].as_i64().unwrap();
-        let prepared = plan::test_support::load(&fixture.conn, director.clone(), plan_id).unwrap();
-        let (mut member, settings) = overflow(&fixture);
-        member.managed = Some((&prepared, "sqlite:///synthetic/review.db"));
-        let (pending, result) = register_pending_run(
-            &mut fixture.conn,
-            &member,
-            &settings,
-            Instant::now() + Duration::from_secs(5),
-        );
-        result.unwrap();
-        fixture.run = pending.unwrap().run;
-        let (_artifacts, lock, _owner) = fixture.running_owner();
-        drop(lock);
-        let reviewer = Actor {
-            member_id: fixture.run.member_id,
-            run_id: Some(fixture.run.run_id),
-            ..director
-        };
-        let view = |conn: &mut Connection, revision: &Value, independent_first_review| {
-            dispatch(
-                conn,
-                &reviewer,
-                "workflow-view",
-                "reviewer-reuse",
-                json!({
-                    "workflow_id": workflow_id,
-                    "reuse": {
-                        "member_id": reviewer.member_id, "role": "reviewer", "backend": "codex",
-                        "revision": revision, "remaining_context": 100, "required_context": 100,
-                        "independent_first_review": independent_first_review,
-                    },
-                }),
-            )
-        };
-        let before = view(&mut fixture.conn, &opened["revision"], false);
-        assert_eq!(before["tasks"], json!([]));
-        assert_eq!(before["session_reuse"]["eligible"], false);
-
-        let reviewed = dispatch(
-            &mut fixture.conn,
-            &reviewer,
-            "workflow-transition",
-            "record-full-review",
-            json!({
-                "workflow_id": workflow_id, "target_id": workflow_id, "action": "record-review",
-                "expected_workflow_revision": before["revision"],
-                "expected_document_revision": digest,
-                "payload": {"coverage": "full", "outcome": "approved"},
-            }),
-        );
-        let continuation = view(&mut fixture.conn, &reviewed["revision"], false);
-        assert_eq!(continuation["tasks"], json!([]));
-        assert_eq!(continuation["session_reuse"]["eligible"], true);
-        let independent = view(&mut fixture.conn, &reviewed["revision"], true);
-        assert_eq!(independent["session_reuse"]["eligible"], false);
     }
 
     #[test]

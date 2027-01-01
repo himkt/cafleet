@@ -395,11 +395,6 @@ fn select_head(tx: &rusqlite::Transaction<'_>, recipient: i64) -> Result<HeadSel
     let Some(message) = broker::oldest_queued_message(tx, recipient)? else {
         return Ok(HeadSelection::Empty);
     };
-    if broker::messaging::awaiting_managed_ready(tx, message.message_id)? {
-        return Ok(HeadSelection::Held(DeliveryReport::held(
-            "awaiting_managed_ready",
-        )));
-    }
     Ok(
         match broker::runtime::verified_message_event_id(tx, &message) {
             Ok(event_id) => HeadSelection::Verified { message, event_id },
