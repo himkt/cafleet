@@ -110,6 +110,76 @@ func TestBoundPermissionRechecksOpeningMessageLinkBeforeFirstWrite(t *testing.T)
 	t.Fatal("detached opening produced neither an error nor a zero-byte rejection")
 }
 
+func TestBoundPermissionRejectsOriginalTokenAfterFocusReturns(t *testing.T) {
+	f := newBoundPermissionFixture(t)
+	starting := f.run
+	starting.Status = "starting"
+	starting.ChildPID, starting.ChildStartIdentity, starting.StartedAt = nil, nil, nil
+	ordered, err := NewObservationController(starting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ordered.Started(f.run); err != nil {
+		t.Fatal(err)
+	}
+	f.ordered = ordered
+	observe := func() EpisodeUpdate {
+		t.Helper()
+		turn := f.turn(t)
+		update, err := ordered.Observe(ObservationFrame{View: turn.Observation.View, OutputSeq: turn.Proof.OutputSequence},
+			ObservationMoment{Monotonic: f.now, ObservedAt: observationWriteStart})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return update
+	}
+	f.native.input.queue(boundPermissionOpening())
+	candidate := observe()
+	if candidate.NextDeadline == nil {
+		t.Fatalf("permission opening did not start an observation candidate: %+v", candidate)
+	}
+	f.now = *candidate.NextDeadline
+	opening := observe()
+	if len(opening.Transitions) != 1 || opening.Transitions[0].Kind != "interaction_opened" {
+		t.Fatalf("expected one permission opening: %+v", opening)
+	}
+	transition, err := Materialize(opening.Transitions[0], 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event, _, err := broker.PersistTransition(f.reader, f.run.Owner(), transition, broker.PersistenceLive)
+	if err != nil || event.InteractionID == nil || event.MessageID == nil {
+		t.Fatalf("ordered permission opening = %+v, %v", event, err)
+	}
+	request := f.inspect(t, event)
+	current := ordered.CurrentRequest()
+	if current == nil {
+		t.Fatal("inspection did not observe a permission request")
+	}
+	original := *current
+	for _, focus := range []string{"deny-once", "allow-once"} {
+		f.focus(focus)
+		update := observe()
+		changed := ordered.CurrentRequest()
+		matched := ordered.answers["opencode-shell-deny-once"]
+		if len(update.Transitions) != 0 || changed == nil || changed.EpisodeSeq != original.EpisodeSeq ||
+			changed.Generation <= current.Generation || matched.FocusedChoiceID == nil || *matched.FocusedChoiceID != focus {
+			t.Fatalf("focus %s did not change the request within the same episode: request %+v, match %+v, update %+v", focus, changed, matched, update)
+		}
+		current = changed
+	}
+	reply, err := f.coordinator.Receive(request, f.turn(t).Observation, f.deadline)
+	if err != nil {
+		if !strings.Contains(err.Error(), "token identity changed") {
+			t.Fatalf("original token failed for an unexpected reason: %v", err)
+		}
+	} else if reply == nil || reply.PermissionResponse == nil || reply.PermissionResponse.Status != "rejected" || reply.PermissionResponse.Stage != "zero_bytes" {
+		t.Fatalf("original token was not rejected at zero bytes: %+v", reply)
+	}
+	f.assertWaiting(t, "")
+	f.assertNoOrdinaryInput(t)
+}
+
 type boundPermissionObserver struct{ transportTestObserver }
 
 func (*boundPermissionObserver) InputHealth() control.ObservationHealth {
@@ -121,6 +191,7 @@ type boundPermissionFixture struct {
 	run           broker.RunRecord
 	coordinator   *InputCoordinator
 	transport     *Transport
+	ordered       *ObservationController
 	now, deadline time.Time
 	outer         transportTestReader
 	native        transportTestNative
@@ -211,6 +282,11 @@ func (f *boundPermissionFixture) openAndInspect(t *testing.T) control.InputReque
 	if err != nil || event.InteractionID == nil || event.MessageID == nil {
 		t.Fatalf("bound opening event = %+v, %v", event, err)
 	}
+	return f.inspect(t, event)
+}
+
+func (f *boundPermissionFixture) inspect(t *testing.T, event broker.RuntimeEventRecord) control.InputRequest {
+	t.Helper()
 	request := control.InputRequest{Identity: artifact.ControlIdentityFromRun(f.run), Kind: "permission_inspect",
 		InteractionID: *event.InteractionID, EventID: event.EventID, ExpiresAtMonoNS: 9_000_000_000}
 	inspection := f.reply(t, request)
@@ -279,7 +355,7 @@ func (f *boundPermissionFixture) turn(t *testing.T) CoordinatorTurn {
 	}
 	view := f.transport.Snapshot().Screen
 	return CoordinatorTurn{Proof: drain.Proof, Outer: &f.outer, Native: &f.native,
-		Observation: CoordinatorObservation{View: detector.View{Screen: view, PaintedCols: view.Cols, CursorKnown: true, AlternateScreenKnown: true}}}
+		Observation: CoordinatorObservation{View: detector.View{Screen: view, PaintedCols: view.Cols, CursorKnown: true, AlternateScreenKnown: true}, Ordered: f.ordered}}
 }
 
 func (f *boundPermissionFixture) reply(t *testing.T, wire control.InputRequest) *control.InputReply {
