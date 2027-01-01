@@ -151,6 +151,13 @@ func TestAttachedTerminalRestoresAliasedStreamsOnUnwind(t *testing.T) {
 	})
 	alias := os.NewFile(uintptr(aliasFD), "private terminal alias")
 	defer alias.Close()
+	if written, err := alias.Write([]byte{'p'}); err != nil || written != 1 {
+		t.Fatalf("priming terminal alias: wrote %d bytes, error %v", written, err)
+	}
+	var primed [1]byte
+	if _, err := io.ReadFull(master, primed[:]); err != nil || primed[0] != 'p' {
+		t.Fatalf("draining terminal priming byte: got %q, error %v", primed, err)
+	}
 	before := attachedTestAttributes(t, input)
 	flags := attachedTestFlags(t, input)
 	forced := errors.New("fixture unwind")

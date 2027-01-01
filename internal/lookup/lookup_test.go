@@ -462,7 +462,7 @@ type lookupNative struct {
 
 func startLookupNative(t *testing.T, env []string) lookupNative {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	cmd := exec.CommandContext(ctx, lookupTestExecutable(t), "-test.run=^TestLookupPeerProcess$")
 	cmd.Env = append(append(os.Environ(), env...), lookupTestMode+"=native")
 	stdin, err := cmd.StdinPipe()
