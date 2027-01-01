@@ -174,7 +174,7 @@ func TestOwnedTransactionRollsBackCallbackAndCommitFailures(t *testing.T) {
 			before := readEventViewDB(t, path)
 			callbackErr := errors.New("fixture callback failure")
 			if boundary == "commit" {
-				conn.CommitHook(func() bool { return true })
+				conn.CommitHook(func() bool { return false })
 				defer conn.CommitHook(nil)
 			}
 			const health = "2026-10-26T10:02:00Z"
