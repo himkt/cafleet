@@ -7,8 +7,3 @@ message = "chore: bump version {current_version} to {new_version}"
 filename = "VERSION"
 search = "{current_version}"
 replace = "{new_version}"
-
-[[tool.bumpversion.files]]
-filename = "cmd/cafleet/version.go"
-search = "const versionMajor, versionMinor, versionPatch = {current_major}, {current_minor}, {current_patch}"
-replace = "const versionMajor, versionMinor, versionPatch = {new_major}, {new_minor}, {new_patch}"

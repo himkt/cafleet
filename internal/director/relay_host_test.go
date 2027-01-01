@@ -164,12 +164,18 @@ func TestDirectorTransportPreservesFastChildExitAfterPTYEOF(t *testing.T) {
 	if err := native.CloseSlave(); err != nil {
 		t.Fatal(err)
 	}
-	deadline, _ := ctx.Deadline()
-	if err := native.WaitReadable(deadline); err != nil {
-		t.Fatalf("wait for private child PTY hangup: %v", err)
-	}
-	if n, err := native.TryRead(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
-		t.Fatalf("expected native PTY EOF before releasing Wait, got %d bytes and %v", n, err)
+	for {
+		n, err := native.TryRead(make([]byte, 1))
+		if n == 0 && errors.Is(err, io.EOF) {
+			break
+		}
+		if n != 0 || !(errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR)) {
+			t.Fatalf("expected native PTY EOF before releasing Wait, got %d bytes and %v", n, err)
+		}
+		if ctx.Err() != nil {
+			t.Fatal(ctx.Err())
+		}
+		time.Sleep(time.Millisecond)
 	}
 	scheduleWait := sync.OnceFunc(func() {
 		time.AfterFunc(20*time.Millisecond, releaseWait)

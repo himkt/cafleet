@@ -128,7 +128,7 @@ func TestAttachmentSignalPeer(t *testing.T) {
 			t.Fatal("peer did not receive an attachment request")
 		case <-wakeup:
 			called := false
-			handled, err := receiveRequest(ctx, root, func(agent string, database storage.Identity) error {
+			handled, err := receiveBoundedRequest(ctx, root, 0, func(agent string, database storage.Identity) error {
 				called = true
 				if agent != "codex" || !database.Same(want) {
 					t.Errorf("request agent %q and database %+v differ from the fixture", agent, database)
@@ -294,7 +294,7 @@ func TestAttachmentReceiverRequiresPrivateRendezvous(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			handled, err := receiveRequest(ctx, root, unexpectedAttachment(t))
+			handled, err := receiveBoundedRequest(ctx, root, 0, unexpectedAttachment(t))
 			if handled || (err != nil) != tc.wantFail {
 				t.Fatalf("receiver = %t, %v; want no request and metadata error=%t", handled, err, tc.wantFail)
 			}
@@ -354,7 +354,7 @@ func TestAttachmentReceiverRejectsIncompleteRequestsBeforeCallback(t *testing.T)
 			}()
 			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
-			handled, err := receiveRequest(ctx, root, unexpectedAttachment(t))
+			handled, err := receiveBoundedRequest(ctx, root, 0, unexpectedAttachment(t))
 			close(finished)
 			if peerErr := <-done; peerErr != nil {
 				t.Fatal(peerErr)

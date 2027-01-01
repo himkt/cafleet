@@ -18,14 +18,6 @@ const (
 	memberRunnerUsage      = memberRunnerPath + " [OPTIONS] " + memberRunnerDescriptor
 )
 
-func memberRunnerCommandWith(service func(*sqlite3.Conn, string, artifact.LaunchDescriptor) (int, error)) commandSpec {
-	spec := memberRunnerCommand()
-	spec.run = func(ctx commandContext, args []string) error {
-		return runMemberRunner(ctx, args, service)
-	}
-	return spec
-}
-
 func memberRunnerCommand() commandSpec {
 	return commandSpec{
 		usage:   memberRunnerUsage,

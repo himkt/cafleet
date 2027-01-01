@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/himkt/cafleet/internal/clock"
 )
 
 const inputWirePrompt = `"kind":"submit_prompt","operation_key":"fixture:prompt","literal":"private literal 世界"`
@@ -243,51 +240,6 @@ func TestInputPermissionReplyWireBindsOwnerAndSelectedAnswer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := DecodeInputReply([]byte(strings.Replace(inspection, tc.old, tc.replacement, 1)), inspect)
 			expectPrivateInputWireError(t, err)
-		})
-	}
-}
-
-func TestInputDispatchUsesFirstHeaderTimeAndRejectsExpiryBeforeEffects(t *testing.T) {
-	const cutoff = 5 * time.Second
-	start := time.Now()
-	for _, tc := range []struct {
-		name       string
-		tailDelay  time.Duration
-		hostNS     uint64
-		wantOffset time.Duration
-	}{
-		{"fresh request is capped from the first header byte", 4 * time.Second, 10_000_000_000, cutoff},
-		{"earlier host expiration limits the live dispatch", time.Second, 49_000_000_000, 2 * time.Second},
-		{"slow body reaches the admission cap", cutoff, 10_000_000_000, 0},
-		{"host expiration is reached first", time.Second, 50_000_000_000, 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			wire := inputWireFrame(inputWireRequest(inputWirePrompt))
-			var decoder Decoder
-			if frames, err := decoder.Feed(wire[:1], start); err != nil || len(frames) != 0 {
-				t.Fatalf("admit partial header: %d frames, %v", len(frames), err)
-			}
-			received := start.Add(tc.tailDelay)
-			frames, err := decoder.Feed(wire[1:], received)
-			if err != nil || len(frames) != 1 {
-				t.Fatalf("admit complete request: %d frames, %v", len(frames), err)
-			}
-			sample := clock.Sample{Before: received, After: received, MonotonicNS: tc.hostNS}
-			var effects []string
-			_, err = DispatchInput(frames[0], sample, func(request InputRequest, deadline time.Time) (InputReply, error) {
-				effects = append(effects, request.Literal)
-				if !deadline.Equal(start.Add(tc.wantOffset)) {
-					t.Errorf("dispatch deadline offset = %v, want %v", deadline.Sub(start), tc.wantOffset)
-				}
-				return InputReply{}, nil
-			})
-			if tc.wantOffset == 0 {
-				if err == nil || err.Error() != "operation exceeded its deadline" || len(effects) != 0 {
-					t.Fatalf("expired dispatch: err=%v, effects=%d", err, len(effects))
-				}
-			} else if err != nil || len(effects) != 1 || effects[0] != "private literal 世界" {
-				t.Fatalf("live dispatch: err=%v, effects=%d", err, len(effects))
-			}
 		})
 	}
 }

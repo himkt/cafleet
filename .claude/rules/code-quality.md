@@ -25,7 +25,7 @@ Keep each test group that detects a distinct material failure or checks behavior
 - Use named subtests for related scenarios with distinct consequences. Keep synthetic inputs as literals or generated data in test files. Use private, disposable state for real process, SQLite, PTY and socket fixtures.
 - Replay every recording in `assets/conformance/screens/` as described in [Native screen conformance](../../docs/docs/contributing.md#native-screen-conformance). Exercise distinct runtime decisions separately from screen replay.
 - Inject time into deterministic runner, broker and transport scenarios. Use real waits and deadlines when the test exercises a process, PTY, socket or lock under real timing.
-- Put fault injection behind test-owned boundaries. When reproducing release comparisons, run independent processes with explicit executable paths and disposable state. Keep raw runtime captures in private scratch and record reproducible commands and sanitized results in the design directory.
+- Put fault injection behind test-owned boundaries. Keep raw runtime captures in private scratch and record reproducible commands and sanitized results in the design directory.
 
 ### Rust terminal library tests
 

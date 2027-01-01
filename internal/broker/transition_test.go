@@ -22,13 +22,7 @@ func TestEventEvidenceBuildersUseCanonicalIdentityAndDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fromMetadata, err := MetadataEvidence(json.RawMessage(`{
-		"screen_seq":18446744073709551615,"rule_id":"<élan>","evidence_digest":"stale",
-		"native_version":null,"backend":"codex","screen_text":"private fixture text"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, got := range []json.RawMessage{fromScreen, fromRun, fromMetadata} {
+	for _, got := range []json.RawMessage{fromScreen, fromRun} {
 		assertEventViewJSON(t, got, want)
 		var decoded struct {
 			ScreenSeq uint64 `json:"screen_seq"`
@@ -67,14 +61,6 @@ func TestEventEvidenceRejectsWrongFieldsTypesAndStaleDigest(t *testing.T) {
 		t.Fatal(err)
 	}
 	fleetCheckError(t, ValidateEvidence(extra), "invalid stored value for evidence_json: metadata evidence has exactly its identity fields and digest")
-	for _, tc := range []struct{ json, want string }{
-		{`{"backend":"codex","native_version":null,"rule_id":"fixture"}`, "invalid stored value for screen_seq: required evidence field"},
-		{`{"backend":"codex","native_version":null,"rule_id":"fixture","screen_seq":1.0}`, "invalid stored value for screen_seq: nonnegative sequence required"},
-		{`{"backend":"codex","native_version":1,"rule_id":"fixture","screen_seq":0}`, "invalid stored value for native_version: nullable bounded string required"},
-	} {
-		_, err := MetadataEvidence(json.RawMessage(tc.json))
-		fleetCheckError(t, err, tc.want)
-	}
 	_, err = ScreenEvidence("codex", nil, strings.Repeat("é", 129), 0)
 	fleetCheckError(t, err, "invalid stored value for rule_id: bounded evidence identity required")
 }

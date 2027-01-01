@@ -7,7 +7,6 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"io"
-	"math"
 	"net"
 	"os"
 	"slices"
@@ -22,23 +21,6 @@ import (
 
 const runningReplyLimit = 65_536 + 4
 const runningPollInterval = 2 * time.Millisecond
-
-type RunningControlHost interface {
-	Now() time.Time
-	Sample() (clock.Sample, error)
-	ShutdownUnit() time.Duration
-	Health() (control.HealthSnapshot, error)
-	HandleInput(request control.InputRequest, deadline time.Time) (control.InputReply, error)
-	Shutdown(deadline time.Time) (control.ShutdownReply, error)
-}
-
-func (h *Handshake) ServeRunning(ctx context.Context, host RunningControlHost) error {
-	pump, err := h.takeRunningControl()
-	if err != nil {
-		return err
-	}
-	return runControlHarness(ctx, pump, host)
-}
 
 type runningPeer struct {
 	*handshakePeer
@@ -70,11 +52,6 @@ func (h *Handshake) takeRunningControl() (*runningControlPump, error) {
 	pump := newRunningControlPump(h.listener, h.peers, h.identity)
 	h.peers, h.preparedPeer = nil, nil
 	return pump, nil
-}
-
-func serveRunningControl(ctx context.Context, listener *net.UnixListener, inherited []*handshakePeer,
-	identity artifact.ControlIdentity, host RunningControlHost) error {
-	return runControlHarness(ctx, newRunningControlPump(listener, inherited, identity), host)
 }
 
 func newRunningControlPump(listener *net.UnixListener, inherited []*handshakePeer,
@@ -173,42 +150,6 @@ func acceptRunningPeer(listener *net.UnixListener) (*net.UnixConn, error) {
 		return nil, errors.New("runner control accepted a non-Unix connection")
 	}
 	return peer, nil
-}
-
-type runningControlHarness struct {
-	RunningControlHost
-	deadline time.Time
-}
-
-func (h *runningControlHarness) ReceiveInput(_ uint64, request control.InputRequest, deadline time.Time) (*control.InputReply, error) {
-	reply, err := h.HandleInput(request, deadline)
-	return &reply, err
-}
-
-func (h *runningControlHarness) RequestShutdown(_ uint64, _ time.Time) error {
-	unit := h.ShutdownUnit()
-	if unit <= 0 || unit > math.MaxInt64/4 {
-		return errors.New("invalid runner shutdown unit")
-	}
-	h.deadline = h.Now().Add(4 * unit)
-	return nil
-}
-
-func runControlHarness(ctx context.Context, pump *runningControlPump, host RunningControlHost) (err error) {
-	defer func() { err = errors.Join(err, pump.Close()) }()
-	handler := &runningControlHarness{RunningControlHost: host}
-	for {
-		if err := pump.Poll(ctx, handler); err != nil {
-			return err
-		}
-		if pump.shutdownPeer != nil {
-			reply, cause := host.Shutdown(handler.deadline)
-			return errors.Join(cause, pump.ReplyShutdown(ctx, reply, cause, handler.deadline))
-		}
-		if err := waitRunningPoll(ctx, runningPollInterval); err != nil {
-			return err
-		}
-	}
 }
 
 func waitRunningPoll(ctx context.Context, interval time.Duration) error {

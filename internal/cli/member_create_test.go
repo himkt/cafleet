@@ -266,7 +266,7 @@ func (f *memberCreateTestFixture) args() memberCreateArgs {
 }
 
 func (f *memberCreateTestFixture) create(args memberCreateArgs, explicit *string, out, warning io.Writer) error {
-	return createMemberWithLayoutWait(f.conn, args, 50*time.Millisecond, explicit, out, warning, f.inputs)
+	return createMemberWithInput(f.conn, args, 50*time.Millisecond, explicit, os.Stdin, out, warning, f.inputs)
 }
 
 func (f *memberCreateTestFixture) addWorker(t *testing.T, ordinal int64, window, name, pane string) {

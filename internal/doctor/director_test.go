@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/himkt/cafleet/internal/control"
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -370,4 +371,21 @@ func directorTestRows(t *testing.T, got []Check, err error, want []Check) {
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("checks = %#v, error = %v; want %#v", got, err, want)
 	}
+}
+
+func directorChecks(conn *sqlite3.Conn, databaseURL string, explicit bool) ([]Check, error) {
+	return directorChecksWith(conn, databaseURL, explicit, time.Now, directorProcessLive, control.ProbeStatus)
+}
+
+func directorChecksWith(
+	conn *sqlite3.Conn, databaseURL string, explicit bool,
+	now func() time.Time,
+	live func(pid int64, startIdentity string) (bool, error),
+	probe func(directorStatusIdentity) (directorDelivery, error),
+) ([]Check, error) {
+	panes, err := readDirectorPanes(conn)
+	if err != nil {
+		return nil, err
+	}
+	return directorRowsWith(panes, databaseURL, explicit, now, live, probe), nil
 }

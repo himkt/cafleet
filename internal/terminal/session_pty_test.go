@@ -20,6 +20,7 @@ import (
 )
 
 const sessionPTYExitCode = 23
+const ptyProbeTimeout = 5 * time.Second
 
 func TestPTYSessionHandoffPreservesBytesAndLiveResize(t *testing.T) {
 	session := sessionPTYPrepare(t, 24, 80)
@@ -190,12 +191,13 @@ func sessionPTYRead(t *testing.T, session *PTYSession, deadline time.Time, want 
 	t.Helper()
 	got := make([]byte, len(want))
 	for offset := 0; offset < len(got); {
-		if err := session.WaitReadable(deadline); err != nil {
-			t.Fatalf("read PTY output after %q: %v", got[:offset], err)
+		if !time.Now().Before(deadline) {
+			t.Fatal(os.ErrDeadlineExceeded)
 		}
 		n, err := session.TryRead(got[offset:])
 		offset += n
 		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			time.Sleep(time.Millisecond)
 			continue
 		}
 		if err != nil || n == 0 {
@@ -210,12 +212,13 @@ func sessionPTYRead(t *testing.T, session *PTYSession, deadline time.Time, want 
 func sessionPTYWrite(t *testing.T, session *PTYSession, deadline time.Time, text string) {
 	t.Helper()
 	for remaining := []byte(text); len(remaining) > 0; {
-		if err := session.WaitWritable(deadline); err != nil {
-			t.Fatal(err)
+		if !time.Now().Before(deadline) {
+			t.Fatal(os.ErrDeadlineExceeded)
 		}
 		n, err := session.TryWrite(remaining)
 		remaining = remaining[n:]
 		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			time.Sleep(time.Millisecond)
 			continue
 		}
 		if err != nil || n == 0 {
@@ -229,13 +232,18 @@ func sessionPTYReleaseSlave(t *testing.T, session *PTYSession, deadline time.Tim
 	if err := session.CloseSlave(); err != nil {
 		t.Fatal(err)
 	}
-	if err := session.WaitReadable(deadline); err != nil {
-		t.Fatalf("PTY did not report readable hangup: %v", err)
-	}
 	var extra [128]byte
-	if n, err := session.TryRead(extra[:]); n != 0 || !errors.Is(err, io.EOF) {
-		t.Fatalf("after slave release read %q, error=%v, want EOF", extra[:n], err)
+	for time.Now().Before(deadline) {
+		n, err := session.TryRead(extra[:])
+		if n == 0 && errors.Is(err, io.EOF) {
+			return
+		}
+		if n != 0 || !(errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR)) {
+			t.Fatalf("after slave release read %q, error=%v, want EOF", extra[:n], err)
+		}
+		time.Sleep(time.Millisecond)
 	}
+	t.Fatal("PTY did not reach EOF after slave release")
 }
 
 func TestPTYSessionPrivateChild(t *testing.T) {
@@ -290,4 +298,11 @@ func sessionPTYReportSize(t *testing.T, out *os.File, label string) {
 		t.Fatal(err)
 	}
 	writePTYProbeBytes(t, out, []byte(fmt.Sprintf("%s:%dx%d\n", label, size.Rows, size.Cols)))
+}
+
+func writePTYProbeBytes(t *testing.T, target *os.File, data []byte) {
+	t.Helper()
+	if n, err := target.Write(data); err != nil || n != len(data) {
+		t.Fatalf("write to %s: %d of %d bytes, error = %v", target.Name(), n, len(data), err)
+	}
 }

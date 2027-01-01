@@ -104,29 +104,6 @@ func (change DeferredChange) update(conn *sqlite3.Conn, current InputOperation) 
 	})
 }
 
-func RequeueZeroByteImmediate(conn *sqlite3.Conn, owner RunOwner, prior InputOperation, reason string) (InputOperation, error) {
-	var result InputOperation
-	err := ownedTransaction(conn, owner, func(run RunRecord) error {
-		current, err := getOwnedInput(conn, run.RunID, prior.InputID)
-		if err != nil {
-			return err
-		}
-		if !sameInputOperation(current, prior) || current.State != "in_progress" || current.DeferredAt != nil {
-			return eventInvalid(inputStateField, "the pinned immediate ordinary attempt must remain unchanged before requeue")
-		}
-		stamp := registrationTimestamp()
-		result, err = updatePinnedInput(conn, current, `state='ready', updated_at=?3, delivery_method=NULL,
-			delivery_reason=NULL, deferred_at=?3, defer_reason=?4`, func(stmt *sqlite3.Stmt) error {
-			return errors.Join(stmt.BindText(3, stamp), stmt.BindText(4, reason))
-		})
-		return err
-	})
-	if err != nil {
-		return InputOperation{}, err
-	}
-	return result, nil
-}
-
 func SettleLostDeferredInTransaction(conn *sqlite3.Conn, run RunRecord) error {
 	if conn.GetAutocommit() {
 		return errors.New("lost queued input settlement requires the recovery transaction")
@@ -140,25 +117,6 @@ func SettleLostDeferredInTransaction(conn *sqlite3.Conn, run RunRecord) error {
 		WHERE run_id=?1 AND state='ready' AND deferred_at IS NOT NULL`, func(stmt *sqlite3.Stmt) error {
 		return errors.Join(stmt.BindInt64(1, run.RunID), stmt.BindText(2, stamp))
 	})
-}
-
-type ChangedQueuedInput struct {
-	InputID int64
-	State   InputState
-}
-
-func FirstChangedQueuedInput(conn *sqlite3.Conn, inputIDs []int64) (*ChangedQueuedInput, error) {
-	var first *ChangedQueuedInput
-	for _, id := range inputIDs {
-		input, err := GetInput(conn, id)
-		if err != nil {
-			return nil, err
-		}
-		if first == nil && input.State != "ready" {
-			first = &ChangedQueuedInput{InputID: id, State: input.State}
-		}
-	}
-	return first, nil
 }
 
 func HasUnresolvedOrdinaryAttempt(conn *sqlite3.Conn, runID int64) (bool, error) {

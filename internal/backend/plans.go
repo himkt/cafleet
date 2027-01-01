@@ -249,15 +249,6 @@ var nativeAnswerRequests = map[Agent][]answerRequest{
 	},
 }
 
-func (agent Agent) AnswerRequests() []string {
-	requests := nativeAnswerRequests[agent]
-	ids := make([]string, len(requests))
-	for i, request := range requests {
-		ids[i] = request.id
-	}
-	return ids
-}
-
 func (agent Agent) AnswerPlans(requestID string) []AnswerPlan {
 	for _, request := range nativeAnswerRequests[agent] {
 		if request.id == requestID {

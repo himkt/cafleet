@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"slices"
@@ -258,10 +257,6 @@ func (process *NativeProcessHost) Survivors() (bool, error) {
 	}
 	members, outside, err := process.refreshGroup()
 	return len(members) != 0 || outside, err
-}
-
-func (process *NativeProcessHost) SignalVerified(signal syscall.Signal) error {
-	return process.signalVerified(signal, time.Now().Add(time.Duration(math.MaxInt64)))
 }
 
 func (process *NativeProcessHost) signalVerified(signal syscall.Signal, deadline time.Time) error {

@@ -27,20 +27,6 @@ type databaseSelection struct {
 	state     schemaState
 }
 
-// CheckRelease reads the committed release marker without modifying the selected database.
-func CheckRelease(path string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
-	defer cancel()
-	selected, err := inspectDatabase(ctx, path)
-	if err == nil {
-		err = selected.state.requireCurrent()
-	}
-	if err != nil {
-		return fmt.Errorf("check database release at %q: %w", path, err)
-	}
-	return nil
-}
-
 func inspectDatabase(ctx context.Context, path string) (selected databaseSelection, err error) {
 	if err := ctx.Err(); err != nil {
 		return selected, err

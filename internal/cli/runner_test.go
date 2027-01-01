@@ -205,3 +205,11 @@ func TestRunnerCLIHandsValidatedDescriptorToInjectedServiceOnce(t *testing.T) {
 	}
 	assertSetupTree(t, setupTree(t, scratch, false), before)
 }
+
+func memberRunnerCommandWith(service func(*sqlite3.Conn, string, artifact.LaunchDescriptor) (int, error)) commandSpec {
+	spec := memberRunnerCommand()
+	spec.run = func(ctx commandContext, args []string) error {
+		return runMemberRunner(ctx, args, service)
+	}
+	return spec
+}

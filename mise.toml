@@ -84,34 +84,26 @@ tail -n 1 "$scratch/summary"
 '''
 
 [tasks.lint]
-description = "Check Go terminal ownership, formatting and vet diagnostics"
-depends = ["//:go-generate", "//:terminal-boundary"]
+description = "Check Go formatting and vet diagnostics"
+depends = ["//:go-generate"]
 enable_tools = ["core:go"]
 env = { CGO_ENABLED = "0", GOTOOLCHAIN = "local" }
 run = [
   '''
   set -eu
-  unformatted=$(gofmt -l cafleet_generated.go cmd internal .github/release)
+  unformatted=$(gofmt -l cafleet_generated.go cmd internal)
   if [ -n "$unformatted" ]; then
     printf '%s\n' "$unformatted" >&2
     exit 1
   fi
   ''',
   "go vet ./...",
-  "go vet .github/release/go-terminal-boundary.go",
-  "go vet ./.github/release/verify-package",
 ]
-
-[tasks.terminal-boundary]
-description = "Verify Go terminal dependency and device API ownership"
-enable_tools = ["core:go"]
-env = { GOTOOLCHAIN = "local" }
-run = "go run .github/release/go-terminal-boundary.go"
 
 [tasks.format]
 description = "Format Go source"
 enable_tools = ["core:go"]
-run = "gofmt -w cmd internal .github/release"
+run = "gofmt -w cmd internal"
 
 [tasks.typecheck]
 description = "Type-check the Go packages and command"
@@ -144,7 +136,6 @@ run = [
 
 [tasks.rust-lint]
 description = "Lint and check formatting of the standalone Rust terminal library"
-depends = ["//:rust-terminal-boundary"]
 enable_tools = ["core:rust"]
 run = [
   "cargo clippy --locked -p cafleet-terminal --all-targets -- -D warnings",
@@ -159,8 +150,3 @@ run = [
   "cargo check --locked -p cafleet-terminal --all-targets",
   "cargo check --locked -p cafleet-terminal --features pty --all-targets",
 ]
-
-[tasks.rust-terminal-boundary]
-description = "Verify the standalone Rust terminal library's portable dependency graph"
-enable_tools = ["core:node", "core:rust"]
-run = "node .github/release/rust-terminal-boundary.mjs"

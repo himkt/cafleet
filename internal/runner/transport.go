@@ -54,11 +54,10 @@ type DrainedInput struct {
 	HumanGeneration, PointerGeneration, OutputSequence uint64
 	owner                                              *Transport
 	turn, childSequence, resizeGeneration              uint64
-	acquiredAt                                         time.Time
-	health                                             control.ObservationHealth
+
+	health control.ObservationHealth
 }
 
-func (proof *DrainedInput) AcquiredAt() time.Time       { return proof.acquiredAt }
 func (proof *DrainedInput) ResizeGeneration() uint64    { return proof.resizeGeneration }
 func (proof *DrainedInput) ObservationGapCount() uint64 { return proof.health.GapCount }
 func (proof *DrainedInput) ObservesChildOutputAfter(boundary uint64) bool {
@@ -687,8 +686,7 @@ func (t *Transport) finishDrain(observer TransportObserver, deadline time.Time, 
 		return InputDrain{Blocker: "observation incomplete"}, nil
 	}
 	health := observer.InputHealth()
-	acquiredAt := t.now()
-	if !acquiredAt.Before(deadline) {
+	if !t.now().Before(deadline) {
 		return InputDrain{}, errTransportDeadline
 	}
 	if blocker := observationBlocker(health); blocker != "" {
@@ -697,7 +695,7 @@ func (t *Transport) finishDrain(observer TransportObserver, deadline time.Time, 
 	proof := DrainedInput{
 		HumanGeneration: t.humanGeneration, PointerGeneration: t.pointerGeneration, OutputSequence: t.sequence,
 		owner: t, turn: t.turn, childSequence: t.childSequence, resizeGeneration: t.resizeGeneration,
-		acquiredAt: acquiredAt, health: health,
+		health: health,
 	}
 	t.latestInputProof = new(proof)
 	return InputDrain{Proof: &proof}, nil

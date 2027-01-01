@@ -221,7 +221,7 @@ func checkRecordedObservations(t *testing.T, backend string, view View, expected
 		t.Fatalf("inspect Director composer at admission: %v", err)
 	}
 	assertProjection(t, "director", expected["director"], observationProjection(director.Observation))
-	text, err := ExtractComposerText(backend, view)
+	text, err := recordedComposerText(backend, view)
 	if err != nil {
 		t.Fatalf("extract composer text: %v", err)
 	}
@@ -372,4 +372,65 @@ func decodeRecorded[T any](t *testing.T, data []byte) T {
 		t.Fatalf("decode recorded JSON: %v", err)
 	}
 	return value
+}
+
+func recordedComposerText(backend string, view View) (*ComposerText, error) {
+	spec, err := checkedEditor(backend, view)
+	if err != nil {
+		return nil, err
+	}
+	match := spec.draftMatch(view)
+	if match == nil {
+		return nil, nil
+	}
+	bottom := *match.composerBottom
+	top := match.region.top
+	rows := make([]string, 0, bottom-top)
+	marked := false
+	for row := top; row < bottom; row++ {
+		text := typedRow(view, row)
+		gutter := view.Screen.Cells[row][view.PaintedCols-1]
+		canMark := backend != "codex" || gutter.Dim && (gutter.Contents == "↑" || gutter.Contents == "↓")
+		if spec.scrollMarker != nil && canMark && spec.scrollMarker.MatchString(text) {
+			marked = true
+			text = spec.scrollMarker.ReplaceAllString(text, "")
+			if text == "" {
+				continue
+			}
+		}
+		rows = append(rows, text)
+	}
+	if backend == "opencode" && len(rows) > 0 {
+		rows = rows[1:]
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	opening, found := anchoredEnd(spec.firstPrefix, rows[0])
+	if !found && marked {
+		opening, found = anchoredEnd(spec.continuationPrefix, rows[0])
+	}
+	if !found {
+		return nil, nil
+	}
+	var joined strings.Builder
+	joined.WriteString(rows[0][opening:])
+	breaks := make(map[int]TextItem)
+	count := 1
+	for _, text := range rows[1:] {
+		end, ok := anchoredEnd(spec.continuationPrefix, text)
+		if !ok {
+			break
+		}
+		breaks[joined.Len()] = TextItem{Break: true}
+		joined.WriteString(text[end:])
+		count++
+	}
+	segments, ok := composerSegments(joined.String(), breaks, backend == "codex")
+	if !ok {
+		return nil, nil
+	}
+	modePrefix := "!"
+	scrolled := marked || backend == "opencode" && count >= min(6, max(0, int(view.Screen.Rows)-3))
+	return &ComposerText{ModePrefix: &modePrefix, Segments: segments, clipped: bottom == view.Screen.Rows, scrolled: scrolled, explicitScroll: marked}, nil
 }

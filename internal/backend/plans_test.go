@@ -2,7 +2,6 @@ package backend
 
 import (
 	"bytes"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -165,9 +164,6 @@ func TestNumberedClaudeFormsAndCodexApprovalHaveExactOneRequestAnswers(t *testin
 	plans := requireAnswerCount(t, Codex, codex, 2)
 	checkAnswerPlan(t, plans[0], Codex, codex, "codex-exec-allow-y", "single_request", "allow-once", wantedAnswerStage{bytes: "y"})
 	checkAnswerPlan(t, plans[1], Codex, codex, "codex-exec-deny-digit", "single_request", "deny-once", wantedAnswerStage{bytes: "3"})
-	if !slices.Equal(Codex.AnswerRequests(), []string{codex}) {
-		t.Fatalf("unexpected Codex answer registry: %v", Codex.AnswerRequests())
-	}
 	requireAnswerCount(t, Claude, codex, 0)
 }
 
@@ -195,9 +191,6 @@ func TestClaudeFocusGatesAndPersistentSafeChoicesMatchNativeForms(t *testing.T) 
 func TestOpenCodeDenyRequiresMatchingContinuationBeforeFinalByte(t *testing.T) {
 	const full = "opencode-shell-permission"
 	const compact = "opencode-shell-permission-compact"
-	if !slices.Equal(OpenCode.AnswerRequests(), []string{full, compact}) {
-		t.Fatalf("unexpected OpenCode answer requests: %v", OpenCode.AnswerRequests())
-	}
 	for _, tc := range []struct{ request, stem, reject string }{
 		{full, "opencode-shell", "opencode-reject-reason"},
 		{compact, "opencode-shell-compact", "opencode-reject-reason-compact"},

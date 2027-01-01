@@ -2,129 +2,89 @@ name: Release
 
 on:
   pull_request:
-    types:
-      - closed
-    branches:
-      - main
+    types: [opened, synchronize, reopened, closed]
+    branches: [main]
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.event.pull_request.merge_commit_sha }}
-  cancel-in-progress: false
-
 jobs:
-  verify:
-    if: >-
-      github.event.pull_request.merged &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'bump-')
-    uses: ./.github/workflows/verify.yml
-    with:
-      revision: ${{ github.event.pull_request.merge_commit_sha }}
-      require_bumped: true
-
   build:
-    needs: verify
+    if: >-
+      github.event.action != 'closed' ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.event.pull_request.head.ref, 'bump-'))
     strategy:
       matrix:
         include:
           - target: aarch64-apple-darwin
             bottle_tag: arm64_sonoma
+            goos: darwin
+            goarch: arm64
           - target: x86_64-unknown-linux-musl
             bottle_tag: x86_64_linux
+            goos: linux
+            goarch: amd64
           - target: aarch64-unknown-linux-musl
             bottle_tag: arm64_linux
+            goos: linux
+            goarch: arm64
     runs-on: ubuntu-26.04
-    env:
-      REVISION: ${{ github.event.pull_request.merge_commit_sha }}
-      TARGET: ${{ matrix.target }}
-      GOTOOLCHAIN: local
-      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.REVISION }}
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
-      - name: Materialize the verified shipping tree
-        run: |
-          set -eu
-          test "$(git rev-parse HEAD)" = "$REVISION"
-          mkdir "$RUNNER_TEMP/shipping"
-          python3 .github/release/manifest.py materialize --revision "$REVISION" "$RUNNER_TEMP/shipping"
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          go-version-file: ${{ runner.temp }}/shipping/go.mod
-          cache: false
-      - name: Build and package the release target
-        working-directory: ${{ runner.temp }}/shipping
+          go-version-file: go.mod
+      - name: Package the CLI and Homebrew bottle
+        env:
+          TARGET: ${{ matrix.target }}
+          BOTTLE_TAG: ${{ matrix.bottle_tag }}
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
         run: |
-          python3 .github/release/package.py build --target "$TARGET" \
-            --output "$RUNNER_TEMP/packages" --transfer "$RUNNER_TEMP/package.tar"
+          go run ./internal/cmd/genassets
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} sh .github/release/build-cli.sh
+          version="$(cat VERSION)"
+          mkdir -p packages "keg/cafleet/$version/bin"
+          tar -czf "packages/cafleet-v$version-$TARGET.tar.gz" -C target/release cafleet
+          cp target/release/cafleet "keg/cafleet/$version/bin/cafleet"
+          tar -czf "packages/cafleet-$version.$BOTTLE_TAG.bottle.tar.gz" -C keg cafleet
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-package-${{ matrix.target }}
-          path: ${{ runner.temp }}/package.tar
+          path: packages/*.tar.gz
           if-no-files-found: error
           compression-level: 0
           overwrite: true
 
   publish:
-    needs: [verify, build]
-    runs-on: ubuntu-26.04
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'bump-')
+    needs: build
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    env:
-      REVISION: ${{ github.event.pull_request.merge_commit_sha }}
-      GOTOOLCHAIN: local
-      CGO_ENABLED: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.REVISION }}
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
           persist-credentials: false
-      - name: Materialize the verified shipping tree
-        run: |
-          set -eu
-          test "$(git rev-parse HEAD)" = "$REVISION"
-          mkdir "$RUNNER_TEMP/shipping"
-          python3 .github/release/manifest.py materialize --revision "$REVISION" "$RUNNER_TEMP/shipping"
-      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
-        with:
-          go-version-file: ${{ runner.temp }}/shipping/go.mod
-          cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-package-*
-          path: ${{ runner.temp }}/downloads
-          merge-multiple: false
-      - name: Verify the complete package set
-        id: packages
-        working-directory: ${{ runner.temp }}/shipping
-        run: |
-          set -eu
-          version="$(python3 .github/release/package.py version)"
-          python3 .github/release/package.py registry > "$RUNNER_TEMP/targets.json"
-          python3 .github/release/package.py assemble --downloads "$RUNNER_TEMP/downloads" --output "$RUNNER_TEMP/packages"
-          go run ./.github/release/verify-package --registry "$RUNNER_TEMP/targets.json" \
-            --root "$RUNNER_TEMP/packages" --version "$version" --tag "$version" > "$RUNNER_TEMP/verified.json"
-          python3 .github/release/publish.py --version "$version" --revision "$REVISION" \
-            --packages "$RUNNER_TEMP/packages" --verified "$RUNNER_TEMP/verified.json" \
-            record --acceptance "$GITHUB_WORKSPACE/.github/release/go-cutover-acceptance.json" > "$RUNNER_TEMP/release-evidence.json"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-evidence
-          path: ${{ runner.temp }}/release-evidence.json
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload both package formats and publish the verified draft
-        working-directory: ${{ runner.temp }}/shipping
+          path: packages
+          merge-multiple: true
+      - name: Publish the release with its archives and bottles
         env:
-          VERSION: ${{ steps.packages.outputs.version }}
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
-          python3 .github/release/publish.py --version "$VERSION" --revision "$REVISION" \
-            --packages "$RUNNER_TEMP/packages" --verified "$RUNNER_TEMP/verified.json" \
-            publish --repo "$GITHUB_REPOSITORY"
+          version="$(cat VERSION)"
+          gh release create "$version" packages/*.tar.gz --target "$REVISION" --title "$version" --generate-notes

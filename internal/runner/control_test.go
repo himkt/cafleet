@@ -333,6 +333,7 @@ type runningControlTestHost struct {
 	input                                  func(control.InputRequest, time.Time) (control.InputReply, error)
 	shutdown                               func(time.Time) (control.ShutdownReply, error)
 	healthCalls, inputCalls, shutdownCalls atomic.Int32
+	deadline                               time.Time
 }
 
 func (*runningControlTestHost) Now() time.Time                { return time.Now() }
@@ -433,7 +434,8 @@ func (fixture runningControlFixture) serve(t *testing.T, inherited ...*handshake
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
-		done <- serveRunningControl(ctx, fixture.listener, inherited, fixture.identity, fixture.host)
+		pump := newRunningControlPump(fixture.listener, inherited, fixture.identity)
+		done <- fixture.host.serve(ctx, pump)
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -582,5 +584,31 @@ func limitRunningControlSendBuffer(t *testing.T, peer *net.UnixConn) {
 		size, socketErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_SNDBUF)
 	}); err != nil || socketErr != nil || size <= 0 || size >= 48*1024 {
 		t.Fatalf("native send buffer = %d, errors %v, %v; want real backpressure below one reply", size, err, socketErr)
+	}
+}
+
+func (host *runningControlTestHost) ReceiveInput(_ uint64, request control.InputRequest, deadline time.Time) (*control.InputReply, error) {
+	reply, err := host.HandleInput(request, deadline)
+	return &reply, err
+}
+
+func (host *runningControlTestHost) RequestShutdown(_ uint64, _ time.Time) error {
+	host.deadline = host.Now().Add(4 * host.ShutdownUnit())
+	return nil
+}
+
+func (host *runningControlTestHost) serve(ctx context.Context, pump *runningControlPump) (err error) {
+	defer func() { err = errors.Join(err, pump.Close()) }()
+	for {
+		if err := pump.Poll(ctx, host); err != nil {
+			return err
+		}
+		if pump.shutdownPeer != nil {
+			reply, cause := host.Shutdown(host.deadline)
+			return errors.Join(cause, pump.ReplyShutdown(ctx, reply, cause, host.deadline))
+		}
+		if err := waitRunningPoll(ctx, runningPollInterval); err != nil {
+			return err
+		}
 	}
 }

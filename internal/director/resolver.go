@@ -18,10 +18,6 @@ import (
 
 type relayAttachmentResolver = func(context.Context, host.ProcessIdentity, []string, string, storage.Identity) (*RelayAttachment, error)
 
-func NewRelayAttachmentResolver(databaseURL *string) relayAttachmentResolver {
-	return NewRelayAttachmentResolverWithParser(databaseURL, nil)
-}
-
 func NewRelayAttachmentResolverWithParser(databaseURL *string, isLaunchArgv func([]string) (bool, error)) relayAttachmentResolver {
 	if isLaunchArgv == nil {
 		isLaunchArgv = func([]string) (bool, error) {

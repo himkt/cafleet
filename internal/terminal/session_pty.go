@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"os/exec"
 	"runtime"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -71,55 +69,6 @@ func (session *PTYSession) TryWrite(p []byte) (int, error) {
 	n, err := unix.Write(session.masterFD, p)
 	runtime.KeepAlive(session.master)
 	return max(0, n), err
-}
-
-func (session *PTYSession) WaitReadable(deadline time.Time) error {
-	return session.waitReady(deadline, unix.POLLIN)
-}
-
-func (session *PTYSession) WaitWritable(deadline time.Time) error {
-	return session.waitReady(deadline, unix.POLLOUT)
-}
-
-func (session *PTYSession) waitReady(deadline time.Time, events int16) error {
-	if session.master == nil {
-		return os.ErrClosed
-	}
-	poll := [1]unix.PollFd{{Fd: int32(session.masterFD), Events: events}}
-	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return os.ErrDeadlineExceeded
-		}
-		millis := min((remaining-1)/time.Millisecond+1, math.MaxInt32)
-		ready, err := unix.Poll(poll[:], int(millis))
-		runtime.KeepAlive(session.master)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("poll PTY master: %w", err)
-		}
-		if ready == 0 {
-			continue
-		}
-		if !time.Now().Before(deadline) {
-			return os.ErrDeadlineExceeded
-		}
-		observed := poll[0].Revents
-		if observed&unix.POLLNVAL != 0 {
-			return unix.EBADF
-		}
-		if observed&(unix.POLLHUP|unix.POLLERR) != 0 {
-			if events == unix.POLLIN {
-				return nil
-			}
-			return unix.EPIPE
-		}
-		if observed&events != 0 {
-			return nil
-		}
-	}
 }
 
 func (session *PTYSession) Resize(rows, cols uint16) error {

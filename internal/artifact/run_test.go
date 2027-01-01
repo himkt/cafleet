@@ -51,10 +51,6 @@ func TestCreateRunArtifactsRecordsPrivateDirectoryAndLock(t *testing.T) {
 	if got, err := ValidateRunPaths(conn, run); err != nil || got != paths {
 		t.Fatalf("validate allocation = %+v, %v; want %+v", got, err, paths)
 	}
-	fromRun, err := RunArtifactsFromRun(conn, run)
-	if err != nil || fromRun == nil || fromRun.Paths != paths {
-		t.Fatalf("restore run artifacts = %+v, %v; want %+v", fromRun, err, paths)
-	}
 	if entries, err := os.ReadDir(paths.RunDir); err != nil || len(entries) != 1 || entries[0].Name() != "owner.lock" {
 		t.Fatalf("new run directory = %v, %v; want owner.lock only", entries, err)
 	}
@@ -271,10 +267,11 @@ func TestRunArtifactsCleanupRespectsDescriptorOwnership(t *testing.T) {
 		artifacts, run := runArtifactTestCreate(t, conn, initial.RunID)
 		runArtifactTestDescriptor(t, artifacts, run)
 		path := artifacts.Paths.Descriptor
-		other, err := RunArtifactsFromRun(conn, run)
+		paths, err := ValidateRunPaths(conn, run)
 		if err != nil {
 			t.Fatal(err)
 		}
+		other := &RunArtifacts{Paths: paths}
 		if err := other.Close(); err != nil {
 			t.Fatal(err)
 		}

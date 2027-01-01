@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/himkt/cafleet/internal/backend"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -153,7 +154,7 @@ func (c *Controller) Inspect(live Observation, drain Drain, deadline time.Time) 
 	if _, answered := c.answered[live.Episode.InteractionID]; answered {
 		return Inspection{Reason: "an answer was already sent for this episode"}, nil
 	}
-	if !fresh || live.Request == nil || !openingMatches(c.owner.Backend, live.Episode.OpeningRule, live.Request.Rule) {
+	if !fresh || live.Request == nil || !backend.Agent(c.owner.Backend).PermissionOpeningMatchesLive(live.Episode.OpeningRule, live.Request.Rule) {
 		return Inspection{Reason: "current executable permission request unavailable"}, nil
 	}
 	if c.current == nil {

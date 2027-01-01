@@ -150,14 +150,6 @@ func recordAllocation(conn *sqlite3.Conn, run broker.RunRecord, paths Paths, dir
 	return tx.Commit()
 }
 
-func RunArtifactsFromRun(conn *sqlite3.Conn, run broker.RunRecord) (*RunArtifacts, error) {
-	paths, err := ValidateRunPaths(conn, run)
-	if err != nil {
-		return nil, err
-	}
-	return &RunArtifacts{Paths: paths}, nil
-}
-
 func ValidateRunPaths(conn *sqlite3.Conn, run broker.RunRecord) (Paths, error) {
 	paths, err := registeredRunPaths(conn, run)
 	if err != nil {

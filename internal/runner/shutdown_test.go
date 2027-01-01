@@ -148,9 +148,10 @@ func runnerShutdownAwaitReady(t *testing.T, transport *Transport, input io.Reade
 	t.Helper()
 	deadline := time.Now().Add(runnerProcessTestBudget)
 	for transport.Snapshot().OutputSequence < uint64(len(runnerShutdownReady)) {
-		if err := native.WaitReadable(deadline); err != nil {
-			t.Fatal(err)
+		if !time.Now().Before(deadline) {
+			t.Fatal(os.ErrDeadlineExceeded)
 		}
+		time.Sleep(time.Millisecond)
 		if _, err := transport.Tick(input, native, display, observer); err != nil {
 			t.Fatal(err)
 		}

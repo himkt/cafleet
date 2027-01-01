@@ -1,9 +1,7 @@
 package broker
 
 import (
-	"fmt"
 	"reflect"
-	"strings"
 	"testing"
 	"time"
 
@@ -118,42 +116,6 @@ func TestDeferredChangeRequiresQueuedOrZeroByteReceipt(t *testing.T) {
 	}
 }
 
-func TestRequeueZeroByteImmediateRequiresUnchangedImmediateReceipt(t *testing.T) {
-	conn, path := eventFixture(t)
-	owner := diagnosticRunOwner(t, conn, 31)
-	reservation, err := ReserveInputWithProvenance(conn, owner, NewInput{
-		OperationKey: "immediate", Kind: "prompt", PayloadDigest: strings.Repeat("b", 64),
-	}, nil)
-	if err != nil || !reservation.Inserted {
-		t.Fatalf("reserve immediate input: inserted=%v, err=%v", reservation.Inserted, err)
-	}
-	prior := reservation.Input
-	id := prior.InputID
-	eventExec(t, conn, fmt.Sprintf("UPDATE member_input_operations SET updated_at=%s WHERE input_id=%d;",
-		sqlite3.Quote(deferredObservedAt), id))
-	current := readInputReceipt(t, conn, id)
-	if _, err := RequeueZeroByteImmediate(conn, owner, prior, "interaction_open"); err == nil {
-		t.Fatal("requeued a changed immediate receipt")
-	}
-	assertDeferredReceipt(t, readInputReceipt(t, conn, id), current)
-
-	got, err := RequeueZeroByteImmediate(conn, owner, current, "interaction_open")
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertDeferredUpdateStamp(t, current, got)
-	want := current
-	want.State, want.UpdatedAt = "ready", got.UpdatedAt
-	want.DeliveryMethod, want.DeliveryReason = nil, nil
-	want.DeferredAt, want.DeferReason = inputReadPtr(got.UpdatedAt), inputReadPtr("interaction_open")
-	assertDeferredReceipt(t, got, want)
-	assertInputDeliveryJSON(t, got, `{"status":"queued","method":null,"reason":"interaction_open"}`)
-	if _, err := RequeueZeroByteImmediate(conn, owner, got, "composer_busy"); err == nil {
-		t.Fatal("applied immediate requeue to an already deferred receipt")
-	}
-	assertDeferredReceipt(t, readInputReceipt(t, eventOpen(t, path), id), want)
-}
-
 func addDeferredQueueFixtures(t *testing.T, conn *sqlite3.Conn) {
 	t.Helper()
 	eventExec(t, conn, `
@@ -242,34 +204,9 @@ func TestSettleLostDeferredUsesRecoveryTransactionAndOnlyRetiresQueuedReceipts(t
 	}
 }
 
-func TestDeferredQueueHelpersPreserveCallerOrderAndRunScope(t *testing.T) {
+func TestDeferredQueueBlockersRespectRunScope(t *testing.T) {
 	conn, _ := eventFixture(t)
 	addDeferredQueueFixtures(t, conn)
-	tx := conn.Begin()
-	t.Cleanup(func() {
-		if !conn.GetAutocommit() {
-			if err := tx.Rollback(); err != nil {
-				t.Error(err)
-			}
-		}
-	})
-	changed, err := FirstChangedQueuedInput(conn, []int64{72, 75, 73})
-	if err != nil || changed == nil || *changed != (ChangedQueuedInput{InputID: 75, State: "in_progress"}) {
-		t.Fatalf("first changed receipt = %+v, %v; want 75 in_progress", changed, err)
-	}
-	if changed, err := FirstChangedQueuedInput(conn, []int64{72, 78}); err != nil || changed != nil {
-		t.Fatalf("ready receipts reported a change: %+v, %v", changed, err)
-	}
-	if _, err := FirstChangedQueuedInput(conn, []int64{75, 999}); err == nil || err.Error() != "Input 999 not found" {
-		t.Fatalf("later missing receipt was masked by an earlier change: %v", err)
-	}
-	if conn.GetAutocommit() {
-		t.Fatal("queue lookup ended its caller's read transaction")
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-
 	assertBlocker := func(want int64) {
 		t.Helper()
 		got, err := FirstUncertainOrdinaryInput(conn, 31)

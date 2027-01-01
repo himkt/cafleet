@@ -7,11 +7,9 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"strings"
-	"time"
 
 	"github.com/himkt/cafleet/internal/artifact"
 	"github.com/himkt/cafleet/internal/broker"
-	"github.com/himkt/cafleet/internal/clock"
 )
 
 var errInputFields = errors.New("invalid input control fields")
@@ -177,21 +175,6 @@ func EncodeInputRequest(request InputRequest) ([]byte, error) {
 		return nil, err
 	}
 	return frameBody(body), nil
-}
-
-func DispatchInput(frame AdmittedFrame, sample clock.Sample, handle func(InputRequest, time.Time) (InputReply, error)) (InputReply, error) {
-	request, err := DecodeInputRequest(frame.Body)
-	if err != nil {
-		return InputReply{}, err
-	}
-	deadline, err := clock.Receive(request.ExpiresAtMonoNS, frame.AdmittedAt, sample)
-	if err != nil {
-		if err.Error() == "input deadline elapsed" {
-			return InputReply{}, errDeadline
-		}
-		return InputReply{}, err
-	}
-	return handle(request, deadline)
 }
 
 func exactInputFields(fields map[string]json.RawMessage, names string) bool {

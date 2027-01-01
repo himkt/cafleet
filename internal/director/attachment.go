@@ -36,12 +36,6 @@ func RequestAttachment(runner host.ProcessIdentity, agent string, conn *sqlite3.
 	return requestAttachment(ctx, attachmentRoot, runner, agent, conn, wakeAttachmentRunner)
 }
 
-func ReceiveRequest(attach func(agent string, database storage.Identity) error) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), attachmentReceiveBudget)
-	defer cancel()
-	return receiveRequest(ctx, attachmentRoot, attach)
-}
-
 func requestAttachment(ctx context.Context, root string, runner host.ProcessIdentity, agent string,
 	conn *sqlite3.Conn, notify func(host.ProcessIdentity) error,
 ) (err error) {
@@ -122,10 +116,6 @@ func requestAttachment(ctx context.Context, root string, runner host.ProcessIden
 	}
 	defer func() { err = errors.Join(err, stream.Close()) }()
 	return exchangeAttachment(ctx, stream, body)
-}
-
-func receiveRequest(ctx context.Context, root string, attach func(agent string, database storage.Identity) error) (_ bool, err error) {
-	return receiveBoundedRequest(ctx, root, 0, attach)
 }
 
 func receiveBoundedRequest(ctx context.Context, root string, readBudget time.Duration, attach func(agent string, database storage.Identity) error) (_ bool, err error) {

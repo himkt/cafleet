@@ -43,16 +43,6 @@ func (k AnswerKey) kindMismatch(kind string) string {
 	}
 }
 
-func openingMatches(backend, opening, live string) bool {
-	if opening == live {
-		return true
-	}
-	const shell = "opencode-shell-permission"
-	const compact = "opencode-shell-permission-compact"
-	return backend == "opencode" &&
-		((opening == shell && live == compact) || (opening == compact && live == shell))
-}
-
 func testedPlans(request *Request, backend string) ([]Plan, error) {
 	var plans []Plan
 	keys := make(map[AnswerKey]struct{})

@@ -43,7 +43,7 @@ func TestRelayAttachmentResolverAuthenticatesBeforeDatabaseSelection(t *testing.
 				resolverWriteExecutable(t, filepath.Join(dir, tc.agent), "#!/bin/sh\nprintf 'codex 0.177.4\\n'\n")
 				t.Setenv("PATH", dir)
 			}
-			resolve := NewRelayAttachmentResolver(nil)
+			resolve := NewRelayAttachmentResolverWithParser(nil, nil)
 			ctx, cancel := resolverContext(t)
 			defer cancel()
 			got, err := resolve(ctx, child, append([]string{executable}, tc.args...), tc.agent, storage.Identity{})

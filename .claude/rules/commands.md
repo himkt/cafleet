@@ -14,7 +14,7 @@ Keep screen modeling behind `internal/screen` and terminal input classification,
 
 ## Independent Rust terminal library
 
-Use the pinned Rust toolchain to check [`cafleet-terminal`](../../crates/cafleet-terminal/Cargo.toml). On Unix, `mise //:rust-test` tests both the portable default features and the `pty` feature. The separate Rust lint and type checks apply to the library, and `mise //:rust-terminal-boundary` checks the portable dependency graph. Use the root Cargo workspace and its lockfile to reproduce the library checks. Verify path and Git consumers from outside that workspace.
+Use the pinned Rust toolchain to check [`cafleet-terminal`](../../crates/cafleet-terminal/Cargo.toml). On Unix, `mise //:rust-test` tests both the portable default features and the `pty` feature. Run `mise //:rust-lint` and `mise //:rust-typecheck` from the root Cargo workspace with its lockfile.
 
 ## Proofs and documentation
 

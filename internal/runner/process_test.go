@@ -119,7 +119,7 @@ func TestNativeProcessHostRejectsReplacementGenerationBeforeSignal(t *testing.T)
 		t.Fatalf("PTY child startup bytes=%q", got)
 	}
 	observations.replaced = true
-	err := p.SignalVerified(syscall.SIGTERM)
+	err := p.signalVerified(syscall.SIGTERM, time.Now().Add(time.Second))
 	observations.replaced = false
 	if err == nil || !strings.Contains(err.Error(), "generation") || observations.signals != 0 {
 		t.Fatalf("replacement generation reached signalling: error=%v attempts=%d", err, observations.signals)
@@ -251,11 +251,12 @@ type runnerProcessTestInput struct {
 
 func (in runnerProcessTestInput) Read(p []byte) (int, error) {
 	for {
-		if err := in.session.WaitReadable(in.deadline); err != nil {
-			return 0, err
+		if !time.Now().Before(in.deadline) {
+			return 0, os.ErrDeadlineExceeded
 		}
 		n, err := in.session.TryRead(p)
 		if n == 0 && (errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR)) {
+			time.Sleep(time.Millisecond)
 			continue
 		}
 		return n, err
@@ -280,12 +281,13 @@ func runnerProcessTestWrite(t *testing.T, session *terminal.PTYSession, text str
 	t.Helper()
 	deadline := time.Now().Add(runnerProcessTestBudget)
 	for pending := []byte(text); len(pending) > 0; {
-		if err := session.WaitWritable(deadline); err != nil {
-			t.Fatal(err)
+		if !time.Now().Before(deadline) {
+			t.Fatal(os.ErrDeadlineExceeded)
 		}
 		n, err := session.TryWrite(pending)
 		pending = pending[n:]
 		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
+			time.Sleep(time.Millisecond)
 			continue
 		}
 		if err != nil || n == 0 {

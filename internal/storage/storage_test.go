@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -224,4 +225,17 @@ func checkDatabaseFiles(t *testing.T, path string, before map[string][]byte) {
 	if !reflect.DeepEqual(databaseFiles(t, path), before) {
 		t.Fatalf("database or sidecar bytes/existence changed at %s", path)
 	}
+}
+
+func CheckRelease(path string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
+	defer cancel()
+	selected, err := inspectDatabase(ctx, path)
+	if err == nil {
+		err = selected.state.requireCurrent()
+	}
+	if err != nil {
+		return fmt.Errorf("check database release at %q: %w", path, err)
+	}
+	return nil
 }

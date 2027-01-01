@@ -178,7 +178,7 @@ func newCLILaunchFixture(t *testing.T) *cliLaunchFixture {
 }
 
 func (f *cliLaunchFixture) run(args []string) processObservation {
-	status := runWithDirectorLaunch(args, f.stdin, &f.stdout, &f.stderr, directorLaunchInputs{
+	launch := directorLaunchInputs{
 		isTerminal: func(stream any) bool {
 			switch stream {
 			case f.stdin:
@@ -205,7 +205,8 @@ func (f *cliLaunchFixture) run(args []string) processObservation {
 			f.request = request
 			return f.loopStatus, f.loopErr
 		},
-	})
+	}
+	status := runCommand(args, commandContext{stdin: f.stdin, stdout: &f.stdout, stderr: &f.stderr, directorLaunch: launch})
 	return processObservation{Status: status, Stdout: f.stdout.String(), Stderr: f.stderr.String()}
 }
 

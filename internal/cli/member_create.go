@@ -44,12 +44,6 @@ type memberCreateHost struct {
 	launchHost   func(server mux.CallerServer, target mux.PaneTarget, cwd string) lifecycle.LaunchHost
 }
 
-func createMemberWithLayoutWait(conn *sqlite3.Conn, args memberCreateArgs, layoutWait time.Duration,
-	explicitDatabaseURL *string, stdout, stderr io.Writer, host memberCreateHost,
-) error {
-	return createMemberWithInput(conn, args, layoutWait, explicitDatabaseURL, os.Stdin, stdout, stderr, host)
-}
-
 func createMemberWithInput(conn *sqlite3.Conn, args memberCreateArgs, layoutWait time.Duration,
 	explicitDatabaseURL *string, stdin io.Reader, stdout, stderr io.Writer, inputs memberCreateHost,
 ) error {

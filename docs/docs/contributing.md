@@ -6,7 +6,7 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 | Entry | Responsibility |
 |---|---|
-| `cmd/cafleet/` | Go CLI entry point and release version checks |
+| `cmd/cafleet/` | Go CLI entry point |
 | `internal/` | SQLite broker, native runtime, terminal handling, multiplexer adapters and asset generator |
 | `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
 | `assets/` | Executable SQLite schema, embedded skills, presets and extensions, and native recordings for conformance tests |
@@ -51,7 +51,7 @@ Keep Go tests in `_test.go` files beside the owning code. Share versioned native
 
 Other Rust projects can depend on `cafleet-terminal` by path or from the CAFleet Git repository. The default features provide portable screen observation and input classification. Enable `pty` for terminal I/O on Linux and macOS. The crate's API documentation includes examples for screen observation, low-level PTY I/O and synchronous sessions. Its Cargo package version is maintained independently of the CLI's `VERSION`.
 
-Run `mise //:rust-test` to exercise default features and `pty` with the checked-in Cargo lockfile. Run the library lint, type and dependency checks listed in the [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md#independent-rust-terminal-library). Check a standalone consumer outside the workspace for both path and Git dependencies.
+Run `mise //:rust-test` to exercise default features and `pty` with the checked-in Cargo lockfile. Run the library lint and type checks listed in the [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md#independent-rust-terminal-library). Check a standalone consumer outside the workspace for both path and Git dependencies.
 
 ### Proofs and runtime tests
 
@@ -182,7 +182,7 @@ Use the existing [bump workflow](https://github.com/himkt/cafleet/blob/main/.git
 
 Build the candidate in an isolated checkout with the normal release version and run `mise //docs:build` for the site. Preserve the active fleet’s installed executable and assets. Verify fresh setup in isolated homes, including the versioned schema and packaged skill, preset and extension bytes. Launch disposable tmux and herdr fleets with the candidate. Verify that an explicitly selected database from a different release is refused before mutation and that its database and existing sidecars retain their bytes. Inspect the old history with its matching release. Verify the candidate’s control protocol 3 and refusal of a version 2 frame before dispatch.
 
-Verify release build isolation in a fresh copy of the selected shipping inputs. Provision the pinned Go toolchain and module cache, then run `mise run --skip-tools //:build` and exercise the publication workflow's build and packaging commands for each configured target with `CGO_ENABLED=0`. Run the executable on each target architecture. Verify the single-executable archive and the Homebrew keg layout, then run setup from the stripped build and compare the database schema and installed asset bytes with a full-input build.
+Build from a clean checkout with `mise //:build`. The release workflow builds the CLI with `CGO_ENABLED=0` for each configured target. Exercise the executable on its target architecture, check the archive and Homebrew keg layout and run setup with disposable state.
 
 Acceptance evidence for every declared detector, composer and answer capability consists of synthetic terminal replay and real native PTYs on each registered multiplexer.
 

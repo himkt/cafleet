@@ -220,10 +220,6 @@ func reconcileMissingRecoveryRows(conn *sqlite3.Conn, run broker.RunRecord, targ
 	return finishRecoveryRows(conn, run, target, diagnostics, now())
 }
 
-func publishDeliveryResults(conn *sqlite3.Conn, owner broker.RunOwner, until time.Time, now func() string) (bool, error) {
-	return publishRecoveryResults(conn, owner, until, time.Now, now)
-}
-
 func publishRecoveryResults(conn *sqlite3.Conn, owner broker.RunOwner, until time.Time, now func() time.Time, stamp func() string) (bool, error) {
 	var results []broker.UnpublishedDeliveryResult
 	err := recoveryRowsTransaction(conn, until, now, func() (bool, error) {

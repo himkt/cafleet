@@ -177,7 +177,7 @@ func TestRetainedRecoveryCommitsQueueWithFirstResultAndResumesPrefix(t *testing.
 	for _, seq := range []int64{2, 3} {
 		pendingExec(t, conn, fmt.Sprintf(`CREATE TEMP TRIGGER reject_recovery_result BEFORE INSERT ON member_runtime_events
 			WHEN NEW.kind='input_delivery_result' AND NEW.event_seq=%d BEGIN SELECT RAISE(ABORT,'recovery prefix refused'); END;`, seq))
-		_, err := publishDeliveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), recoveryRowsClock)
+		_, err := publishRecoveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), time.Now, recoveryRowsClock)
 		if err == nil || !strings.Contains(err.Error(), "recovery prefix refused") || !conn.GetAutocommit() {
 			t.Fatalf("publication fault at sequence %d: %v", seq, err)
 		}
@@ -196,11 +196,11 @@ func TestRetainedRecoveryCommitsQueueWithFirstResultAndResumesPrefix(t *testing.
 	beforeRetry := recoveryRowsBytes(t, path)
 	stale := claimed.Owner()
 	stale.OwnerEpoch--
-	if _, err := publishDeliveryResults(conn, stale, time.Now().Add(5*time.Second), recoveryRowsClock); err == nil {
+	if _, err := publishRecoveryResults(conn, stale, time.Now().Add(5*time.Second), time.Now, recoveryRowsClock); err == nil {
 		t.Fatal("the previous owner resumed publication")
 	}
 	assertRecoveryRowsBytes(t, path, beforeRetry)
-	if settled, err := publishDeliveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), recoveryRowsClock); err != nil || !settled {
+	if settled, err := publishRecoveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), time.Now, recoveryRowsClock); err != nil || !settled {
 		t.Fatalf("publication retry = %t, %v", settled, err)
 	}
 	assertRecoveryRowsHistory(t, reader, run.RunID, "runner_lost", "input_delivery_result", "input_delivery_result")
@@ -216,7 +216,7 @@ func TestRetainedRecoveryCommitsQueueWithFirstResultAndResumesPrefix(t *testing.
 		}
 	}
 	beforeNoOp := recoveryRowsBytes(t, path)
-	if settled, err := publishDeliveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), recoveryRowsClock); err != nil || settled {
+	if settled, err := publishRecoveryResults(conn, claimed.Owner(), time.Now().Add(5*time.Second), time.Now, recoveryRowsClock); err != nil || settled {
 		t.Fatalf("already published result = %t, %v; want no new work", settled, err)
 	}
 	assertRecoveryRowsBytes(t, path, beforeNoOp)

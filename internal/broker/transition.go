@@ -33,35 +33,6 @@ type evidenceIdentity struct {
 	ScreenSeq     uint64  `json:"screen_seq"`
 }
 
-func MetadataEvidence(raw json.RawMessage) (json.RawMessage, error) {
-	fields, err := eventObject(jsontext.Value(raw), "evidence")
-	if err != nil {
-		return nil, err
-	}
-	for _, key := range [...]string{"backend", "native_version", "rule_id", "screen_seq"} {
-		if fields[key] == nil {
-			return nil, eventInvalid(key, "required evidence field")
-		}
-	}
-	backend, err := eventValue[string](fields["backend"], "backend")
-	if err != nil || !boundedEvidenceText(backend) {
-		return nil, eventInvalid("backend", "bounded evidence identity required")
-	}
-	rule, err := eventValue[string](fields["rule_id"], "rule_id")
-	if err != nil || !boundedEvidenceText(rule) {
-		return nil, eventInvalid("rule_id", "bounded evidence identity required")
-	}
-	var version *string
-	if err := jsonv2.Unmarshal(fields["native_version"], &version); err != nil || !boundedEvidenceVersion(version) {
-		return nil, eventInvalid("native_version", "nullable bounded string required")
-	}
-	seq, err := eventValue[uint64](fields["screen_seq"], "screen_seq")
-	if err != nil {
-		return nil, eventInvalid("screen_seq", "nonnegative sequence required")
-	}
-	return encodeTransitionEvidence(evidenceIdentity{backend, version, rule, seq})
-}
-
 func ScreenEvidence(backend string, nativeVersion *string, ruleID string, screenSeq uint64) (json.RawMessage, error) {
 	if !boundedEvidenceText(backend) {
 		return nil, eventInvalid("backend", "bounded evidence identity required")

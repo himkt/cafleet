@@ -154,13 +154,6 @@ func runWithMemberInput(args []string, stdin io.Reader, stdout, stderr io.Writer
 	})
 }
 
-func runWithDirectorLaunch(args []string, stdin io.Reader, stdout, stderr io.Writer, launch directorLaunchInputs) int {
-	return runCommand(args, commandContext{
-		stdin: stdin, stdout: stdout, stderr: stderr, submitMemberInput: lifecycle.SubmitWrappedInput,
-		directorLaunch: launch,
-	})
-}
-
 func runCommand(args []string, ctx commandContext) int {
 	err := routeCommand(rootCommand(), ctx, args, "", func(_ string, ctx commandContext, args []string) error {
 		return ctx.spec.run(ctx, args)
