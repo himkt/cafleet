@@ -244,5 +244,5 @@ CAFLEET_RUST_SCREEN_TEST=$(test_executable cafleet_terminal)
 export CAFLEET_RUST_CLOCK_TEST CAFLEET_RUST_SCREEN_TEST
 RUST_TEST_THREADS=1 "$CAFLEET_RUST_CLOCK_TEST" db::tests::go_port_observation --ignored --exact
 test -s "$CAFLEET_RUST_OBSERVATION"
-go test -count=1 ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
+go test -count=1 ./cmd/cafleet ./internal/cli ./internal/clock ./internal/screen ./internal/storage ./internal/terminal
 '''
