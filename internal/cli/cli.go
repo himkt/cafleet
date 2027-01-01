@@ -33,6 +33,7 @@ Usage: cafleet [OPTIONS] <COMMAND>
 
 Commands:
   setup    ` + setupSummary + `
+  doctor   ` + doctorSummary + `
   fleet    Fleet lifecycle
   message  Durable point-to-point messages
   help     Print this message or the help of the given subcommand(s)
@@ -48,6 +49,7 @@ Options:
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
 	commands["setup"] = setupCommand
+	commands["doctor"] = doctorCommand
 	return commands
 }
 
@@ -139,6 +141,12 @@ func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) er
 				return dispatch(child, ctx, args[1:], false)
 			}
 			if strings.HasPrefix(args[0], "-") {
+				if len(args) > 1 {
+					name, _, _ := strings.Cut(args[0], "=")
+					if child, ok := spec.children[args[1]]; ok && slices.Contains(child.options, name) {
+						return usageError(spec.usage, "unexpected argument '%s' found\n\n  tip: '%s %s' exists", name, args[1], name)
+					}
+				}
 				return unexpectedOption(spec.usage, args[0])
 			}
 			return usageError(spec.usage, "unrecognized subcommand '%s'", args[0])
