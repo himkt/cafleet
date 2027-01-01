@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 10/18 tasks complete
+**Progress**: 11/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -188,7 +188,7 @@ At `43f42b76` the macOS verifier exercised the command, lifecycle, control, arti
 ### Step 4: Port terminal behavior and delivery
 
 - [x] Port the selected terminal model, input classification and backend plans. Replay all screens, stream boundaries and exact drafts. Verify PTY and attached-terminal observations on both host families. <!-- completed: 2027-01-01T10:44 -->
-- [ ] Implement the member runner and Director relay with ordered writes, bounded storage activity, fairness, verified submission, bound permission handling and durable recovery. Implement the one-shot lookup socket and `internal-lookup` integration for both roles. Compare live and synthetic child bytes, rows and receipts through injected failures. <!-- completed: -->
+- [x] Implement the member runner and Director relay with ordered writes, bounded storage activity, fairness, verified submission, bound permission handling and durable recovery. Implement the one-shot lookup socket and `internal-lookup` integration for both roles. Compare live and synthetic child bytes, rows and receipts through injected failures. <!-- completed: 2027-01-01T11:26 -->
 - [ ] Close remaining differential obligations, including adversarial crashes and concurrent native input. Rebaseline against the last Rust shipping head and rerun affected checks for every intervening change. <!-- completed: -->
 
 #### Terminal checkpoint
@@ -196,6 +196,12 @@ At `43f42b76` the macOS verifier exercised the command, lifecycle, control, arti
 An ordinary Codex prompt containing a path exposed a separate row join at 178 columns. Accept a slash as a possible continuation when one column remains, the next cell is one column wide and the next word exceeds the remaining width. Keep the exact literal comparison, input invalidation and explicit newline matching. Identical cell rows alone cannot distinguish a visual wrap from a manual newline at that position. The private 358-byte replay passed in both languages, including refusal of an edited byte.
 
 Both hosts exercised the attached terminal and long-lived child PTY with private processes. The Linux arm64 guest reran the terminal suite, lookup, recorded screens and Rust screen and width comparisons at `43f42b76`. The 804 recorded screens include 291 literal comparisons. Check the live editor, child input and resulting durable rows together in the service and frontend runs.
+
+#### Runner and Director checkpoint
+
+At `28db5f81`, the Go runner and Director suites passed on macOS arm64 and in the private Linux arm64 guest with hardware virtualization. The slower emulated guest exceeded several operation deadlines under concurrent load. Production deadlines stayed intact. The CLI returned the immediate native exit code 23 in 24 consecutive private launches. In both prompt and exec trials a late manual edit reached the child once, suppressed automatic Enter and retained a partial, uncertain receipt with reason `literal_mismatch`. A verified manual submit and a later empty redraw allowed the next Director notification. A stopped run published deferred results between interaction closure and terminal exit. A rejected commit preserved the previous sequence for retry.
+
+The uninstrumented same-version notification run used `record.py --form notification --jobs 2` with the absolute Go candidate and private results directory. Repeat with the matching private Director trace build and `--trace-director-input`. Claude Code 2.1.358, Codex 0.180.0 and OpenCode 2.6.7 passed on tmux 3.8 and herdr 0.9.5. The trace reported `exact_pty_bytes` in all 24 role and size trials. Keep the native release runs on the independently bumped tree. Validate automatic hook context separately from the fetch reference and explicit database lookup.
 
 ### Step 5: Verify the candidate and prepare publication
 
