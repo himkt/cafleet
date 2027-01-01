@@ -261,6 +261,8 @@ func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(after, stored) {
 		t.Fatalf("retry changed receipt: before = %+v, after = %+v, error = %v", stored, after, err)
 	}
+	deferred := runnerIntegrationDeferredSubmission(t, f, started.Identity, outer.masterFD, size)
+	resultEvent := runnerIntegrationSubmittedEvent(t, f, deferred)
 	if _, err := creator.Shutdown(started.Identity, deadline()); err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +274,86 @@ func TestMemberRunnerInputAdmissionAndReplyLoss(t *testing.T) {
 	if outcome.code != runnerIntegrationCode || outcome.err != nil {
 		t.Fatalf("private input runner exited with status %d, error = %v", outcome.code, outcome.err)
 	}
+	if event := runnerIntegrationSubmittedEvent(t, f, deferred); event != resultEvent {
+		t.Fatalf("shutdown changed the first delivery result event from %d to %d", resultEvent, event)
+	}
+}
+
+func runnerIntegrationDeferredSubmission(t *testing.T, f runnerIntegrationFixture, identity artifact.ControlIdentity, masterFD int, size terminal.Size) broker.InputOperation {
+	t.Helper()
+	runnerShutdownExpectBytes(t, masterFD, runnerIntegrationComposer(size, runnerIntegrationOccupied))
+	request := control.InputRequest{Kind: "submit_prompt", Identity: identity,
+		OperationKey: "prompt:integration-deferred", Literal: runnerIntegrationDeferredLiteral}
+	queued, err := runnerIntegrationInputReply(t, f.paths.ControlSocket, runnerIntegrationInputBudget(t, request, runnerProcessTestBudget))
+	if err != nil || queued.Submission == nil || queued.Submission.InputID == nil ||
+		queued.Submission.Status != "queued" || queued.Submission.Stage != "zero_bytes" ||
+		queued.Submission.Reason == nil || *queued.Submission.Reason != "composer_unavailable" {
+		t.Fatalf("occupied composer submission = %+v, error = %v", queued.Submission, err)
+	}
+	inputID := *queued.Submission.InputID
+	ready, err := broker.GetInput(f.creator, inputID)
+	if err != nil || ready.State != "ready" || ready.DeferredAt == nil || ready.DeferReason == nil ||
+		*ready.DeferReason != "composer_unavailable" || ready.DeliveryMethod != nil {
+		t.Fatalf("deferred queue receipt = %+v, error = %v", ready, err)
+	}
+	if n, err := unix.Write(masterFD, []byte(runnerIntegrationClearDraft)); err != nil || n != len(runnerIntegrationClearDraft) {
+		t.Fatalf("release the private editor: wrote %d, error = %v", n, err)
+	}
+	emptyPaint := runnerIntegrationComposer(size, "")
+	runnerShutdownExpectBytes(t, masterFD, emptyPaint)
+	runnerShutdownExpectBytes(t, masterFD, runnerIntegrationComposer(size, runnerIntegrationDeferredLiteral))
+	runnerShutdownExpectBytes(t, masterFD, emptyPaint)
+	accepted := runnerIntegrationWaitForAcceptedInput(t, f, request.OperationKey)
+	if accepted.InputID != inputID || !reflect.DeepEqual(accepted.DeferredAt, ready.DeferredAt) ||
+		!reflect.DeepEqual(accepted.DeferReason, ready.DeferReason) || accepted.DeliveryMethod == nil || *accepted.DeliveryMethod != "profile" {
+		t.Fatalf("accepted deferred receipt = %+v; queued receipt = %+v", accepted, ready)
+	}
+	const evidence = "fixture: operator found no downstream submission"
+	reconcile := control.InputRequest{Kind: "receipt", Action: "reconcile", Identity: identity, InputID: inputID,
+		ExpectedState: "accepted", Disposition: "not_submitted", EvidenceRef: evidence}
+	settled, err := runnerIntegrationInputReply(t, f.paths.ControlSocket, runnerIntegrationInputBudget(t, reconcile, runnerProcessTestBudget))
+	if err != nil || settled.Receipt == nil || settled.Receipt.Status != "settled" || settled.Receipt.InputID == nil || *settled.Receipt.InputID != inputID {
+		t.Errorf("reconcile accepted deferred input %d: receipt = %+v, error = %v", inputID, settled.Receipt, err)
+		runnerIntegrationSubmittedEvent(t, f, *accepted)
+		t.FailNow()
+	}
+	receipt, err := broker.GetInput(f.creator, inputID)
+	if err != nil || receipt.State != "settled" || receipt.Disposition == nil || *receipt.Disposition != "not_submitted" ||
+		receipt.EvidenceRef == nil || *receipt.EvidenceRef != evidence || !reflect.DeepEqual(receipt.DeferredAt, ready.DeferredAt) {
+		t.Fatalf("durable reconciliation = %+v, error = %v", receipt, err)
+	}
+	return receipt
+}
+
+func runnerIntegrationSubmittedEvent(t *testing.T, f runnerIntegrationFixture, receipt broker.InputOperation) int64 {
+	t.Helper()
+	stmt, _, err := f.creator.Prepare(`SELECT event_id, payload_json FROM member_runtime_events
+		WHERE run_id = ?1 AND kind = 'input_delivery_result'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	if err := stmt.BindInt64(1, f.run.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if !stmt.Step() {
+		t.Fatalf("run %d has no delivery result for deferred input %d: %v", f.run.RunID, receipt.InputID, stmt.Err())
+	}
+	eventID, raw := stmt.ColumnInt64(0), stmt.ColumnText(1)
+	var payload struct {
+		InputID  int64                     `json:"input_id"`
+		Stage    string                    `json:"stage"`
+		Delivery broker.DeliveryProjection `json:"delivery"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload.InputID != receipt.InputID ||
+		payload.Stage != "submitted" || payload.Delivery.Status != "submitted" ||
+		!reflect.DeepEqual(payload.Delivery.Method, receipt.DeliveryMethod) || payload.Delivery.Reason != nil {
+		t.Fatalf("delivery result for deferred input %d = %s, error = %v", receipt.InputID, raw, err)
+	}
+	if stmt.Step() || stmt.Err() != nil {
+		t.Fatalf("run %d must have exactly one submitted result, for deferred input %d: %v", f.run.RunID, receipt.InputID, stmt.Err())
+	}
+	return eventID
 }
 
 func runnerIntegrationInputBudget(t *testing.T, request control.InputRequest, remaining time.Duration) control.InputRequest {
@@ -320,7 +402,7 @@ func runnerIntegrationInputReply(t *testing.T, path string, request control.Inpu
 	runnerIntegrationWriteInput(t, conn, request)
 	frame, err := control.ReadReply(conn, time.Now().Add(runnerProcessTestBudget))
 	if err != nil {
-		t.Fatalf("read private input reply: %v", err)
+		return control.InputReply{}, fmt.Errorf("read private input reply: %w", err)
 	}
 	return control.DecodeInputReply(frame.Body, request)
 }
@@ -564,9 +646,12 @@ func TestMemberRunnerIntegrationPrivateChild(t *testing.T) {
 }
 
 const (
-	runnerIntegrationLiteral      = "fixture literal ;$"
-	runnerIntegrationInputBarrier = "manual-barrier\r"
-	runnerIntegrationBarrierAck   = "native-barrier-received\r\n"
+	runnerIntegrationLiteral         = "fixture literal ;$"
+	runnerIntegrationInputBarrier    = "manual-barrier\r"
+	runnerIntegrationBarrierAck      = "native-barrier-received\r\n"
+	runnerIntegrationOccupied        = "private human draft"
+	runnerIntegrationClearDraft      = "clear-fixture-draft\r"
+	runnerIntegrationDeferredLiteral = "deferred fixture ;$"
 )
 
 func runnerIntegrationComposer(size terminal.Size, literal string) string {
@@ -607,12 +692,19 @@ func runnerIntegrationInputChild(t *testing.T) {
 		}
 	}
 	write(runnerIntegrationComposer(size, ""))
-	readExact("\x1b[200~" + runnerIntegrationLiteral + "\x1b[201~")
-	write(runnerIntegrationComposer(size, runnerIntegrationLiteral))
-	readExact("\r")
-	write(runnerIntegrationComposer(size, ""))
+	submit := func(literal string) {
+		readExact("\x1b[200~" + literal + "\x1b[201~")
+		write(runnerIntegrationComposer(size, literal))
+		readExact("\r")
+		write(runnerIntegrationComposer(size, ""))
+	}
+	submit(runnerIntegrationLiteral)
 	readExact(runnerIntegrationInputBarrier)
 	write(runnerIntegrationBarrierAck)
+	write(runnerIntegrationComposer(size, runnerIntegrationOccupied))
+	readExact(runnerIntegrationClearDraft)
+	write(runnerIntegrationComposer(size, ""))
+	submit(runnerIntegrationDeferredLiteral)
 	select {
 	case <-termination:
 		os.Exit(runnerIntegrationCode)
