@@ -161,6 +161,14 @@ The Go candidate now dispatches setup and doctor through the shared option parse
 
 The macOS candidate passed the Go suite, race detector, Rust differential task, cross-builds and vet at the integration checkpoint. The offline Linux arm64 guest passed both multiplexer adapters with scripted commands, process ancestry, pane locking, database identity, transaction recovery and the private Director attachment exchange. The CLI comparisons covered historical events and input receipts. Scripted fleet creation checked both backends, duplicate binding, pane drift and rollback. Live launch and the full member lifecycle remain open.
 
+#### Durable writes and process ownership
+
+At the first combined write checkpoint, macOS arm64 and the offline Linux arm64 guest passed 81 broker and 24 artifact cases. The macOS verifier also ran both packages under the race detector and checked 19 corresponding Rust cases. The fixtures checked transaction rollback, replay after an uncertain result, owner changes, a competing process taking the released lock, and replacement of an open file by another inode. Subsequent fleet teardown and integrated runner tests require their own checks.
+
+Launch registration commits the pending member and run together. The creator verifies the runner generation before publishing a placement. The macOS launch tests used real private control sockets and scripted multiplexer commands. They exercised a successful handoff, a fast child exit and compensation after failed startup. An invalid shutdown result inside a valid reply returns a decoding error. A failed request permits a bounded shutdown attempt only against the recorded runner generation.
+
+The descendant tests used private child process groups on both host families. Linux pins the process with a pidfd where supported. A kernel returning ENOSYS selects the numeric PID path. That path and Darwin recheck the generation and group before each signal, with a remaining interval between the check and the signal. Live PID reuse, a forced ENOSYS result and kernel permission denial remain unverified.
+
 #### Codex notification reference correction
 
 Use the Rust correction at `eba473ef` for the Director notification comparison in this branch. The operator requested the correction after fleet 4 held notifications in the editor. Codex can visually wrap at a Unicode break between adjacent parentheses or before a short word followed by a path. A full final line can also place the caret at offset zero on a blank continuation row. Compare the literal against those displays without changing ordinary input matching. Retain the hold for a changed literal or an unproven wrap. Keep the original Rust baseline for unrelated observations.
