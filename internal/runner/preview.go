@@ -25,7 +25,6 @@ type PreviewOptions struct {
 	DatabaseURL         string
 	Placement           broker.Placement
 	Validate            func(conn *sqlite3.Conn) (bool, error)
-	Now                 func() time.Time
 	Submitted           func(*sqlite3.Conn, int64, int64, string, time.Time) error
 	LookupDiagnostic    func(error)
 	PreparePasteCleanup func(deadline time.Time) (PreviewWriter, error)
@@ -102,8 +101,8 @@ const (
 )
 
 func NewPreview(conn *sqlite3.Conn, options PreviewOptions) (*Preview, error) {
-	if conn == nil || options.RecipientID <= 0 || options.Validate == nil || options.Now == nil {
-		return nil, errors.New("preview requires a connection, recipient, authority check, and clock")
+	if conn == nil || options.RecipientID <= 0 || options.Validate == nil {
+		return nil, errors.New("preview requires a connection, recipient and authority check")
 	}
 	if options.Source != "member" && options.Source != "director" {
 		return nil, fmt.Errorf("invalid preview source %q", options.Source)
@@ -182,7 +181,7 @@ func (p *Preview) Step(obs PreviewObservation, deadline time.Time, child Preview
 		(obs.EditorGeneration != slot.generation || obs.ObservationGaps != slot.gaps || geometryOfPreview(obs.View) != slot.geometry) {
 		slot.phase = previewDisarmed
 	}
-	if !p.options.Now().Before(deadline) {
+	if !time.Now().Before(deadline) {
 		return reportPreview("draining", p.occupiedID()), nil
 	}
 	if slot != nil && slot.pending {
@@ -295,7 +294,7 @@ func (p *Preview) stagePreview(obs PreviewObservation, deadline time.Time, child
 		attempt: broker.PreviewAttempt{Recipient: p.options.RecipientID, MessageID: id},
 	}
 	if err := p.previewTransaction(deadline, pane, func() error {
-		slot.attempt.ReservedAt = previewStamp(p.options.Now())
+		slot.attempt.ReservedAt = previewStamp(time.Now())
 		return p.reserve(head, slot.attempt.ReservedAt)
 	}); err != nil {
 		switch {
@@ -321,7 +320,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 		if err := p.checkPreviewDeadline(deadline); err != nil {
 			return err
 		}
-		slot.attempt.AttemptedAt = previewStamp(p.options.Now())
+		slot.attempt.AttemptedAt = previewStamp(time.Now())
 		accepted, writeErr = child(frame, deadline)
 		if accepted == 0 && errors.Is(writeErr, ErrPreviewNotAttempted) {
 			writeErr = nil
@@ -330,7 +329,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 		case accepted < 0 || accepted > len(frame):
 			return fmt.Errorf("preview writer returned invalid byte count %d", accepted)
 		case accepted == len(frame):
-			slot.completedAt = previewStamp(p.options.Now())
+			slot.completedAt = previewStamp(time.Now())
 			return p.settle(slot, "sent", slot.completedAt)
 		case accepted == 0:
 			return p.settle(slot, "queued", "")
@@ -367,7 +366,7 @@ func (p *Preview) writePreview(slot *previewSlot, pane *panelock.PaneLock, frame
 	}
 	if err != nil {
 		if accepted == 0 && p.conn.GetAutocommit() {
-			settleErr := p.previewTransaction(p.options.Now().Add(previewSettlementBudget), pane, func() error {
+			settleErr := p.previewTransaction(time.Now().Add(previewSettlementBudget), pane, func() error {
 				return p.settle(slot, "queued", "")
 			})
 			if settleErr == nil {
@@ -511,7 +510,7 @@ func (p *Preview) submitPreview(slot *previewSlot, obs PreviewObservation, deadl
 		case n == len(bytes):
 			slot.phase, slot.boundary = previewAwaitClear, obs.ScreenSeq
 			if p.options.Submitted != nil {
-				lookupErr = p.options.Submitted(p.conn, p.options.RecipientID, id, slot.literal, p.options.Now())
+				lookupErr = p.options.Submitted(p.conn, p.options.RecipientID, id, slot.literal, time.Now())
 			}
 		case n == 0 && writeErr == nil:
 			if slot.enterAttempts == 2 {

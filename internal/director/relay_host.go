@@ -162,7 +162,7 @@ func RunRelayTransport(ctx context.Context, options RelayTransportOptions) (_ in
 	}
 	go relay.waitChild()
 	go relay.receiveAttachments(wake)
-	return RunRelay(relay)
+	return runRelay(relay)
 }
 
 func (relay *nativeRelayHost) waitChild() {
@@ -363,14 +363,10 @@ func (relay *nativeRelayHost) observeInput(tick *RelayTick) error {
 	snapshot := relay.transport.Snapshot()
 	tick.Observation = &RelayObservation{
 		View:     detector.View{Screen: snapshot.Screen, PaintedCols: relay.size.Cols, CursorKnown: true, AlternateScreenKnown: true},
-		Sequence: snapshot.OutputSequence, BracketedPaste: snapshot.Screen.BracketedPaste,
-		Current: relay.proof != nil && snapshot.OutputSequence != 0 && relay.transport.PreviewScreenCurrent(),
+		Sequence: snapshot.OutputSequence,
+		Current:  relay.proof != nil && snapshot.OutputSequence != 0 && relay.transport.PreviewScreenCurrent(),
 	}
 	return nil
-}
-
-func (relay *nativeRelayHost) WriteChild(bytes []byte) (int, error) {
-	return relay.writePreview(bytes, time.Now().Add(relayTurnBudget))
 }
 
 func (relay *nativeRelayHost) configureManualSubmit(key []byte) error {

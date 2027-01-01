@@ -192,7 +192,7 @@ func (p *Preview) validatePreview(pane *panelock.PaneLock, deadline time.Time) e
 }
 
 func (p *Preview) checkPreviewDeadline(deadline time.Time) error {
-	if !p.options.Now().Before(deadline) {
+	if !time.Now().Before(deadline) {
 		return context.DeadlineExceeded
 	}
 	return p.conn.GetInterrupt().Err()

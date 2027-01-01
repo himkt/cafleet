@@ -51,7 +51,7 @@ func earlierCoordinatorDeadline(a, b time.Time) time.Time {
 }
 
 func (c *InputCoordinator) Advance(turn CoordinatorTurn, deadline time.Time) (reply *control.InputReply, err error) {
-	if !c.options.Now().Before(deadline) && (c.permission != nil || c.active != nil && !c.active.deferred()) {
+	if !time.Now().Before(deadline) && (c.permission != nil || c.active != nil && !c.active.deferred()) {
 		return c.PendingAttemptFailed(deadline, errTransportDeadline)
 	}
 	err = c.withBudget(deadline, func() error {
@@ -127,7 +127,7 @@ func (c *InputCoordinator) startDeferred(turn CoordinatorTurn, deadline time.Tim
 	}
 	head.receipt = receipt
 	c.popQueue()
-	c.active = &coordinatorAttempt{input: head, expires: c.options.Now().Add(coordinatorAttemptWindow)}
+	c.active = &coordinatorAttempt{input: head, expires: time.Now().Add(coordinatorAttemptWindow)}
 	return nil
 }
 
@@ -195,7 +195,7 @@ func (c *InputCoordinator) advanceInput(turn CoordinatorTurn, deadline time.Time
 		return c.finishInput(deadline)
 	}
 	cutoff, expired := a.boundary()
-	if !c.options.Now().Before(cutoff) {
+	if !time.Now().Before(cutoff) {
 		a.stop = expired
 	} else if c.closing {
 		a.stop = "runner_stopped"
@@ -274,7 +274,7 @@ const (
 func (c *InputCoordinator) writeInput(turn CoordinatorTurn, offered []byte, cutoff, deadline time.Time, stage coordinatorWriteStage) (reply *control.InputReply, err error) {
 	a := c.active
 	if stage == coordinatorSubmit {
-		now := c.options.Now()
+		now := time.Now()
 		if now.Before(a.settleUntil) || !now.Before(cutoff) {
 			return nil, nil
 		}
@@ -345,7 +345,7 @@ func (c *InputCoordinator) pasteCloseSafe(a *coordinatorAttempt) bool {
 
 func (c *InputCoordinator) preparePasteClose(a *coordinatorAttempt) bool {
 	if len(a.pasteEnd) == 0 || a.offset >= len(a.offer) || a.stop == "write_failed" ||
-		!c.options.Now().Before(a.expires) || !c.pasteCloseSafe(a) {
+		!time.Now().Before(a.expires) || !c.pasteCloseSafe(a) {
 		return false
 	}
 	opening := len(terminal.PasteStart)
@@ -355,7 +355,7 @@ func (c *InputCoordinator) preparePasteClose(a *coordinatorAttempt) bool {
 	if a.offset < opening {
 		return false
 	}
-	a.closeBy = earlierCoordinatorDeadline(a.expires, c.options.Now().Add(coordinatorPasteCloseReserve))
+	a.closeBy = earlierCoordinatorDeadline(a.expires, time.Now().Add(coordinatorPasteCloseReserve))
 	return true
 }
 
@@ -368,7 +368,7 @@ func (c *InputCoordinator) stopWithPasteClose(deadline time.Time) (*control.Inpu
 
 func (c *InputCoordinator) advancePasteClose(turn CoordinatorTurn, deadline time.Time) (*control.InputReply, error) {
 	a := c.active
-	if !c.options.Now().Before(a.closeBy) || !c.pasteCloseSafe(a) {
+	if !time.Now().Before(a.closeBy) || !c.pasteCloseSafe(a) {
 		a.closeBy = time.Time{}
 		return c.finishInput(deadline)
 	}
@@ -506,7 +506,7 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 	if g.stage == coordinatorSubmit && written == offered {
 		a.stage, a.verification = "submitted", true
 		a.submission.episodeBefore = currentSubmissionEpisode(g.turn.Observation.Ordered)
-		a.verifyBy = earlierCoordinatorDeadline(a.expires, g.coordinator.options.Now().Add(coordinatorConfirmWindow))
+		a.verifyBy = earlierCoordinatorDeadline(a.expires, time.Now().Add(coordinatorConfirmWindow))
 	} else if g.stage == coordinatorLiteral {
 		a.offset += written
 		if a.offset == len(a.offer) {
@@ -514,7 +514,7 @@ func (g *coordinatorWriteGuard) RecordWriteResult(written int, writeErr error, o
 			if g.coordinator.agent == backend.Codex {
 				settle = coordinatorCodexSettle
 			}
-			a.settleUntil = g.coordinator.options.Now().Add(settle)
+			a.settleUntil = time.Now().Add(settle)
 		}
 	}
 	return nil

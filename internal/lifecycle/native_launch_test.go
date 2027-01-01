@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/himkt/cafleet/internal/host"
 	"github.com/himkt/cafleet/internal/mux"
 )
 
@@ -142,12 +141,7 @@ func nativeLaunchServer() mux.CallerServer {
 
 func nativeLaunchTestHost(t *testing.T, runner mux.CommandRunner, target mux.PaneTarget) *NativeLaunchHost {
 	t.Helper()
-	unexpected := func(identity host.ProcessIdentity) error {
-		t.Fatalf("unexpected native process operation for %+v", identity)
-		return errors.New("unexpected native process operation")
-	}
-	adapter := newNativeLaunchHostWithProcess(nativeLaunchServer(), runner, target, "/private/working dir",
-		func(identity host.ProcessIdentity) (bool, error) { return false, unexpected(identity) }, unexpected)
+	adapter := NewNativeLaunchHost(nativeLaunchServer(), runner, target, "/private/working dir")
 	nativeLaunchCleanupHost(t, adapter)
 	return adapter
 }

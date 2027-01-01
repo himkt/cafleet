@@ -33,7 +33,7 @@ func (c *InputCoordinator) TurnState() InputTurnState {
 		} else {
 			state.ComposerDrainDeadline = &cutoff
 			if !a.closeBy.IsZero() {
-				state.ComposerDrainDeadline = new(c.options.Now())
+				state.ComposerDrainDeadline = new(time.Now())
 			}
 		}
 	}
@@ -70,7 +70,7 @@ func (c *InputCoordinator) CanEnterPreview() bool {
 		return false
 	}
 	var blocked bool
-	err := c.withBudget(c.options.Now().Add(2*time.Millisecond), func() error {
+	err := c.withBudget(time.Now().Add(2*time.Millisecond), func() error {
 		var err error
 		blocked, err = broker.HasUnresolvedOrdinaryAttempt(c.conn, c.options.Run.RunID)
 		return err
@@ -133,12 +133,12 @@ func (c *InputCoordinator) DeferredPreflight(deadline time.Time) (bool, error) {
 	}
 	cutoff, cause := a.boundary()
 	if !a.closeBy.IsZero() {
-		if c.options.Now().Before(cutoff) && c.pasteCloseSafe(a) {
+		if time.Now().Before(cutoff) && c.pasteCloseSafe(a) {
 			return false, nil
 		}
 		a.closeBy = time.Time{}
 	} else if a.stop == "" && !a.accepted {
-		if c.options.Now().Before(cutoff) {
+		if time.Now().Before(cutoff) {
 			return false, nil
 		}
 		a.stop = cause
@@ -183,12 +183,12 @@ func (c *InputCoordinator) PendingAttemptFailed(deadline time.Time, cause error)
 	cutoff, expiredCause := a.boundary()
 	if a.stop == "" && !a.accepted {
 		a.stop = "write_failed"
-		if !c.options.Now().Before(cutoff) {
+		if !time.Now().Before(cutoff) {
 			a.stop = expiredCause
 		}
 	}
-	if !c.options.Now().Before(deadline) {
-		deadline = c.options.Now().Add(time.Second)
+	if !time.Now().Before(deadline) {
+		deadline = time.Now().Add(time.Second)
 	}
 	err = c.withBudget(deadline, func() error {
 		if err := c.checkOwner(); err != nil {
@@ -223,7 +223,7 @@ func (c *InputCoordinator) ContinueReconciliation(deadline time.Time) (reply *co
 
 func (c *InputCoordinator) FinishPendingAttempt() {
 	if c.permission != nil || c.active != nil && !c.active.deferred() {
-		_, _ = c.PendingAttemptFailed(c.options.Now().Add(time.Second), errors.New("pending control input ended"))
+		_, _ = c.PendingAttemptFailed(time.Now().Add(time.Second), errors.New("pending control input ended"))
 	}
 }
 

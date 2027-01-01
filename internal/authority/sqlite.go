@@ -72,15 +72,13 @@ func (c *Controller) writeStage(live Observation, deadline time.Time, write func
 }
 
 func (c *Controller) withBudget(deadline time.Time, work func() error) error {
-	start := time.Now()
-	remaining := deadline.Sub(c.clock())
-	if remaining <= 0 {
+	if !time.Now().Before(deadline) {
 		return errDeadline
 	}
 	if !c.conn.GetAutocommit() {
 		return errors.New("permission authority requires an idle SQLite connection")
 	}
-	return storage.WithBudget(c.conn, start.Add(remaining), work)
+	return storage.WithBudget(c.conn, deadline, work)
 }
 
 func (c *Controller) checkAssociation(live Observation) (err error) {

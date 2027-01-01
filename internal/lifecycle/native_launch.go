@@ -19,25 +19,18 @@ import (
 )
 
 type NativeLaunchHost struct {
-	server    mux.CallerServer
-	runner    mux.CommandRunner
-	target    mux.PaneTarget
-	cwd       string
-	client    *control.Client
-	prepared  Prepared
-	matches   func(host.ProcessIdentity) (bool, error)
-	terminate func(host.ProcessIdentity) error
+	server   mux.CallerServer
+	runner   mux.CommandRunner
+	target   mux.PaneTarget
+	cwd      string
+	client   *control.Client
+	prepared Prepared
 }
 
 var _ LaunchHost = (*NativeLaunchHost)(nil)
 
 func NewNativeLaunchHost(server mux.CallerServer, runner mux.CommandRunner, target mux.PaneTarget, cwd string) *NativeLaunchHost {
-	return newNativeLaunchHostWithProcess(server, runner, target, cwd, host.ProcessIdentity.Matches, terminateLaunchRunner)
-}
-
-func newNativeLaunchHostWithProcess(server mux.CallerServer, runner mux.CommandRunner, target mux.PaneTarget, cwd string,
-	matches func(host.ProcessIdentity) (bool, error), terminate func(host.ProcessIdentity) error) *NativeLaunchHost {
-	return &NativeLaunchHost{server: server, runner: runner, target: target, cwd: cwd, matches: matches, terminate: terminate}
+	return &NativeLaunchHost{server: server, runner: runner, target: target, cwd: cwd}
 }
 
 func (*NativeLaunchHost) Now() time.Time { return time.Now() }
@@ -181,16 +174,16 @@ func (h *NativeLaunchHost) ShutdownOwned(run broker.RunRecord, deadlines Shutdow
 		return ShutdownOutcome{}, errors.New("recorded runner process generation required")
 	}
 	runner := host.ProcessIdentity{PID: int(run.OwnerPID), StartIdentity: run.OwnerStartIdentity}
-	live, err := h.matches(runner)
+	live, err := runner.Matches()
 	if err != nil {
 		return ShutdownOutcome{}, err
 	}
 	if live {
-		if err := h.terminate(runner); err != nil {
+		if err := terminateLaunchRunner(runner); err != nil {
 			return ShutdownOutcome{}, err
 		}
 		for {
-			live, err = h.matches(runner)
+			live, err = runner.Matches()
 			if err != nil {
 				return ShutdownOutcome{}, err
 			}

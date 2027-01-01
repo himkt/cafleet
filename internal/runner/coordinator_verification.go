@@ -97,7 +97,7 @@ func (c *InputCoordinator) verifySubmission(turn CoordinatorTurn, view detector.
 		c.writer.ValidateComposer(proof, deadline) == nil:
 		geometry := bareComposerGeometry{layout: evidence.Layout, rows: view.Screen.Rows, cols: view.Screen.Cols,
 			paintedCols: view.PaintedCols, top: evidence.EditableTop, bottom: evidence.EditableBottom}
-		now := c.options.Now()
+		now := time.Now()
 		if bare := attempt.submission.bare; bare != nil && bare.geometry == geometry {
 			confirmed = now.Sub(bare.since) >= bareComposerConfirmation
 		} else {
@@ -106,7 +106,7 @@ func (c *InputCoordinator) verifySubmission(turn CoordinatorTurn, view detector.
 	default:
 		attempt.submission.bare = nil
 	}
-	if !confirmed || !c.options.Now().Before(deadline) {
+	if !confirmed || !time.Now().Before(deadline) {
 		return nil, nil
 	}
 	attempt.accepted = true

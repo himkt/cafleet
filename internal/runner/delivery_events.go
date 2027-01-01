@@ -8,7 +8,7 @@ import (
 	"github.com/himkt/cafleet/internal/control"
 )
 
-const defaultDeliveryStallBound = 180 * time.Second
+const deliveryStallBound = 180 * time.Second
 
 type retainedDeliveryStage struct {
 	inputID int64
@@ -50,7 +50,7 @@ func (c *InputCoordinator) TrackDeliveryWait(health control.ObservationHealth, d
 	if err != nil {
 		return err
 	}
-	now := c.options.Now()
+	now := time.Now()
 	head := &c.queue[0]
 	if head.tooSmallAtResize != nil && *head.tooSmallAtResize != c.options.Transport.ResizeGeneration() {
 		head.tooSmallAtResize = nil
@@ -74,7 +74,7 @@ func deliveryHeadPaused(health control.ObservationHealth) bool {
 }
 
 func (c *InputCoordinator) publishDeliveryStall(wait *deliveryWait, blocked bool, now time.Time) error {
-	if c.deliveryResult != nil || wait.since.IsZero() || wait.published || now.Sub(wait.since) < c.options.DeliveryStallBound {
+	if c.deliveryResult != nil || wait.since.IsZero() || wait.published || now.Sub(wait.since) < deliveryStallBound {
 		return nil
 	}
 	id := wait.inputID

@@ -23,15 +23,8 @@ type paneClosure struct {
 	window, session string
 }
 
-var _ DeletionHost = (*MultiplexerDeletionHost)(nil)
-
 func NewMultiplexerDeletionHost(server mux.CallerServer, runner mux.CommandRunner) *MultiplexerDeletionHost {
 	return &MultiplexerDeletionHost{server: server, runner: runner}
-}
-
-func DeleteFleet(conn *sqlite3.Conn, databaseURL string, fleetID int64, deadline time.Time) (DeletedFleet, []string, error) {
-	deletion := NewMultiplexerDeletionHost(mux.CallerServer{}, mux.SystemRunner{})
-	return DeleteFleetWithHost(conn, databaseURL, fleetID, deadline, panelock.LayoutLockWait, deletion)
 }
 
 func (h *MultiplexerDeletionHost) Preflight(conn *sqlite3.Conn, fleetID int64) error {

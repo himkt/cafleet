@@ -23,15 +23,6 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-type RelayHost interface {
-	Next() (RelayTick, error)
-	WriteChild([]byte) (int, error)
-	DrainAfterExit(time.Time) error
-	Shutdown() error
-	RestoreTerminal() error
-	Diagnostic(string)
-}
-
 type RelayTick struct {
 	Now                                                         time.Time
 	Observation                                                 *RelayObservation
@@ -41,9 +32,9 @@ type RelayTick struct {
 }
 
 type RelayObservation struct {
-	View                            detector.View
-	Sequence                        uint64
-	Current, Failed, BracketedPaste bool
+	View     detector.View
+	Sequence uint64
+	Current  bool
 }
 
 type RelayAttachment struct {
@@ -65,7 +56,7 @@ const (
 )
 
 type relayState struct {
-	host                         RelayHost
+	host                         *nativeRelayHost
 	conn                         *sqlite3.Conn
 	connClose                    func() error
 	session                      *Session
@@ -76,13 +67,13 @@ type relayState struct {
 	status                       *StatusEndpoint
 	now, nextSample, nextPreview time.Time
 	latest                       *RelayObservation
-	generation, gaps             uint64
+	gaps                         uint64
 	verifiedSubmit               uint64
 	delivery                     control.DirectorDelivery
 	lastUncertain                *int64
 }
 
-func RunRelay(host RelayHost) (_ int, err error) {
+func runRelay(host *nativeRelayHost) (_ int, err error) {
 	relay := relayState{host: host}
 	defer func() { err = errors.Join(err, host.RestoreTerminal()) }()
 	defer func() { err = errors.Join(err, host.Shutdown()) }()
@@ -214,7 +205,7 @@ func requireRelayVersion(agent backend.Agent, version string) (err error) {
 
 func relayChatGuard(agent backend.Agent, tick RelayTick) string {
 	obs := tick.Observation
-	if tick.ResizePending || obs == nil || !obs.Current || obs.Failed || !obs.View.CursorKnown ||
+	if tick.ResizePending || obs == nil || !obs.Current || !obs.View.CursorKnown ||
 		!obs.View.AlternateScreenKnown || obs.View.Screen.SynchronizedOutput {
 		return ""
 	}
@@ -235,37 +226,21 @@ func relayChatGuard(agent backend.Agent, tick RelayTick) string {
 }
 
 func (relay *relayState) advance(tick RelayTick) {
-	host, native := relay.host.(*nativeRelayHost)
-	if native {
-		relay.generation = host.generation
-	} else {
-		if tick.EditorInput {
-			relay.generation++
-			relay.lookup.Cancel()
-		}
-		relay.lookup.Poll(tick.Now)
-	}
-	if tick.Observation != nil && tick.Observation.Failed {
-		relay.gaps++
-	}
-	fresh := tick.Observation != nil && tick.Observation.Current && !tick.Observation.Failed && !tick.ResizePending &&
+	host := relay.host
+	fresh := tick.Observation != nil && tick.Observation.Current && !tick.ResizePending &&
 		(relay.latest == nil || tick.Observation.Sequence >= relay.latest.Sequence)
 	if fresh {
 		relay.latest = tick.Observation
 	}
-	if native {
-		relay.trackManualSubmit(host, tick, fresh)
-	}
+	relay.trackManualSubmit(tick, fresh)
 	if relay.session == nil {
 		return
 	}
 	defer relay.serviceStatus()
-	if native {
-		if tick.Now.Before(relay.nextPreview) {
-			return
-		}
-		relay.nextPreview = tick.Now.Add(50 * time.Millisecond)
+	if tick.Now.Before(relay.nextPreview) {
+		return
 	}
+	relay.nextPreview = tick.Now.Add(50 * time.Millisecond)
 	deadline := tick.Now.Add(relayTurnBudget)
 	var binding *Binding
 	err := storage.WithBudget(relay.conn, deadline, func() (err error) {
@@ -294,10 +269,8 @@ func (relay *relayState) advance(tick RelayTick) {
 		relay.closeStatus()
 		relay.preview, relay.binding = nil, binding
 		relay.lastUncertain = nil
-		if native {
-			relay.verifiedSubmit = host.transport.ManualSubmitGeneration()
-			host.transport.InvalidatePreviewChat()
-		}
+		relay.verifiedSubmit = host.transport.ManualSubmitGeneration()
+		host.transport.InvalidatePreviewChat()
 		relay.nextSample = tick.Now
 		relay.delivery = control.DirectorDelivery{State: "held", Reason: "composer_busy"}
 	}
@@ -315,16 +288,10 @@ func (relay *relayState) advance(tick RelayTick) {
 		}
 	}
 	obs := *relay.latest
-	obs.View.Screen.BracketedPaste = obs.BracketedPaste && obs.View.Screen.BracketedPaste
 	report, err := relay.preview.Step(runner.PreviewObservation{
-		View: obs.View, ScreenSeq: obs.Sequence, EditorGeneration: relay.generation, ObservationGaps: relay.gaps,
+		View: obs.View, ScreenSeq: obs.Sequence, EditorGeneration: host.generation, ObservationGaps: relay.gaps,
 		Quiescent: fresh, ManualInputPending: tick.EditorInput, AllowStage: fresh, AllowEnter: fresh,
-	}, deadline, func(bytes []byte, cutoff time.Time) (int, error) {
-		if host, ok := relay.host.(*nativeRelayHost); ok {
-			return host.writePreview(bytes, cutoff)
-		}
-		return relay.host.WriteChild(bytes)
-	})
+	}, deadline, host.writePreview)
 	relay.delivery = relaySample(report, relay.preview.Status())
 	if report.UncertainID != nil {
 		relay.lastUncertain = report.UncertainID
@@ -338,7 +305,8 @@ func (relay *relayState) advance(tick RelayTick) {
 	}
 }
 
-func (relay *relayState) trackManualSubmit(host *nativeRelayHost, tick RelayTick, fresh bool) {
+func (relay *relayState) trackManualSubmit(tick RelayTick, fresh bool) {
+	host := relay.host
 	transport := host.transport
 	manualGeneration := transport.ManualSubmitGeneration()
 	if relay.preview == nil || relay.preview.Status().OccupiedID == 0 {
@@ -368,18 +336,14 @@ func (relay *relayState) newPreview(binding Binding) (*runner.Preview, error) {
 			current, err := relay.session.Binding(conn)
 			return current != nil && reflect.DeepEqual(binding, *current), err
 		},
-		Now: func() time.Time { return relay.now },
+		PreparePasteCleanup: relay.host.preparePasteCleanup,
 	}
 	if relay.lookup != nil {
 		options.Submitted = relay.lookup.Submitted
 		options.LookupDiagnostic = func(err error) { relay.host.Diagnostic("Director lookup unavailable: " + err.Error()) }
 	}
-	if host, ok := relay.host.(*nativeRelayHost); ok {
-		if err := host.configureManualSubmit(relay.agent.ComposerPlan("prompt").Submit()); err != nil {
-			return nil, err
-		}
-		options.Now = time.Now
-		options.PreparePasteCleanup = host.preparePasteCleanup
+	if err := relay.host.configureManualSubmit(relay.agent.ComposerPlan("prompt").Submit()); err != nil {
+		return nil, err
 	}
 	return runner.NewPreview(relay.conn, options)
 }
@@ -435,9 +399,6 @@ func (relay *relayState) publishSample(binding Binding, observation RelayObserva
 }
 
 func (relay *relayState) bindStatus(binding Binding) {
-	if _, ok := relay.host.(*nativeRelayHost); !ok {
-		return
-	}
 	identity, err := relay.session.Database.CanonicalJSON()
 	if err != nil {
 		relay.host.Diagnostic("Director status identity unavailable: " + err.Error())

@@ -24,8 +24,6 @@ type CoordinatorOptions struct {
 	Placement              broker.Placement
 	DatabaseURL            string
 	Transport              *Transport
-	Now                    func() time.Time
-	DeliveryStallBound     time.Duration
 	EnqueueDeliveryResult  func(broker.UnpublishedDeliveryResult) error
 	EnqueueDeliveryStalled func(inputID, blockedByInputID *int64, waitingSince time.Time) error
 }
@@ -72,14 +70,8 @@ type coordinatorInput struct {
 }
 
 func NewInputCoordinator(conn *sqlite3.Conn, options CoordinatorOptions) (*InputCoordinator, error) {
-	if conn == nil || options.Transport == nil || options.Now == nil || options.Run.OwnerKind != "runner" {
-		return nil, errors.New("input coordinator requires a runner owner, database, transport and clock")
-	}
-	if options.DeliveryStallBound < 0 {
-		return nil, errors.New("input delivery stall bound must be positive")
-	}
-	if options.DeliveryStallBound == 0 {
-		options.DeliveryStallBound = defaultDeliveryStallBound
+	if conn == nil || options.Transport == nil || options.Run.OwnerKind != "runner" {
+		return nil, errors.New("input coordinator requires a runner owner, database and transport")
 	}
 	agent, ok := backend.Lookup(options.Run.Backend)
 	if !ok {
@@ -112,18 +104,17 @@ func (c *InputCoordinator) checkOwner() error {
 }
 
 func (c *InputCoordinator) checkDeadline(deadline time.Time) error {
-	if !c.options.Now().Before(deadline) {
+	if !time.Now().Before(deadline) {
 		return errTransportDeadline
 	}
 	return nil
 }
 
 func (c *InputCoordinator) withBudget(deadline time.Time, work func() error) error {
-	remaining := deadline.Sub(c.options.Now())
-	if remaining <= 0 {
-		return errTransportDeadline
+	if err := c.checkDeadline(deadline); err != nil {
+		return err
 	}
-	return storage.WithBudget(c.conn, time.Now().Add(remaining), func() error {
+	return storage.WithBudget(c.conn, deadline, func() error {
 		err := work()
 		if interrupted := c.conn.GetInterrupt().Err(); errors.Is(err, sqlite3.INTERRUPT) && interrupted != nil {
 			return interrupted

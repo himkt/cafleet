@@ -1,10 +1,10 @@
 package authority
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"time"
 
@@ -109,8 +109,6 @@ type WriteResult struct {
 type Controller struct {
 	conn      *sqlite3.Conn
 	owner     Owner
-	clock     func() time.Time
-	entropy   io.Reader
 	current   *inspectionBinding
 	pending   *pendingAnswer
 	lastDrain Drain
@@ -133,8 +131,8 @@ type pendingAnswer struct {
 
 var errDeadline = errors.New("permission answer deadline expired")
 
-func NewController(conn *sqlite3.Conn, owner Owner, clock func() time.Time, entropy io.Reader) *Controller {
-	return &Controller{conn: conn, owner: owner, clock: clock, entropy: entropy, answered: make(map[int64]Episode)}
+func NewController(conn *sqlite3.Conn, owner Owner) *Controller {
+	return &Controller{conn: conn, owner: owner, answered: make(map[int64]Episode)}
 }
 
 func (c *Controller) Inspect(live Observation, drain Drain, deadline time.Time) (_ Inspection, err error) {
@@ -171,7 +169,7 @@ func (c *Controller) Inspect(live Observation, drain Drain, deadline time.Time) 
 			return Inspection{Reason: reason}, nil
 		}
 		var entropy [32]byte
-		if _, err := io.ReadFull(c.entropy, entropy[:]); err != nil {
+		if _, err := rand.Read(entropy[:]); err != nil {
 			return Inspection{}, fmt.Errorf("read permission token entropy: %w", err)
 		}
 		c.current = &inspectionBinding{live: live, token: hex.EncodeToString(entropy[:]), plans: plans}
@@ -341,7 +339,7 @@ func (c *Controller) invalidateChangedBinding(live Observation) {
 }
 
 func (c *Controller) checkDeadline(deadline time.Time) error {
-	if !c.clock().Before(deadline) {
+	if !time.Now().Before(deadline) {
 		return errDeadline
 	}
 	return nil

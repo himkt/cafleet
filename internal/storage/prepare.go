@@ -16,17 +16,7 @@ import (
 var errSetupRequired = errors.New("no cafleet database; run 'cafleet setup'")
 
 // Prepare initializes an empty database or verifies the selected current database.
-func Prepare(path string) (bool, error) {
-	return prepareWith(path, func(conn *sqlite3.Conn) error {
-		state, err := readSchema(conn)
-		if err == nil {
-			err = state.requireCurrent()
-		}
-		return admissionError(path, err)
-	})
-}
-
-func prepareWith(path string, validateLive func(*sqlite3.Conn) error) (applied bool, err error) {
+func Prepare(path string) (applied bool, err error) {
 	if err := validateFilePath(path); err != nil {
 		return false, err
 	}
@@ -77,8 +67,12 @@ func prepareWith(path string, validateLive func(*sqlite3.Conn) error) (applied b
 	if err := selected.checkFile(conn, path); err != nil {
 		return false, admissionError(path, err)
 	}
-	if err := validateLive(conn); err != nil {
-		return false, err
+	state, err := readSchema(conn)
+	if err == nil {
+		err = state.requireCurrent()
+	}
+	if err != nil {
+		return false, admissionError(path, err)
 	}
 	return applied, nil
 }

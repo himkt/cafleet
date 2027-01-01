@@ -30,14 +30,6 @@ type DeletedFleet struct {
 	Members           []DeletedMember `json:"members"`
 }
 
-type DeletionHost interface {
-	Preflight(conn *sqlite3.Conn, fleetID int64) error
-	Recover(conn *sqlite3.Conn, databaseURL string, run broker.RunRecord, placement broker.Placement, held *panelock.PaneLock, deadline time.Time) (RecoveryCompletion, error)
-	Shutdown(conn *sqlite3.Conn, run broker.RunRecord, deadline time.Time) (ShutdownOutcome, error)
-	ClosePane(placement broker.Placement, deadline time.Time) error
-	RestoreLayout(managedPanes []string, directorPane *string) error
-}
-
 func MemberDeletionMatches(snapshot, current broker.MemberRecord) bool {
 	if snapshot.MemberID != current.MemberID || snapshot.FleetID != current.FleetID ||
 		snapshot.Kind != current.Kind || !sameRecoveryPlacement(&snapshot.Placement, &current.Placement) {
@@ -50,9 +42,9 @@ func MemberDeletionMatches(snapshot, current broker.MemberRecord) bool {
 }
 
 func AcquireDeletionLayout(databaseURL string, fleetID int64, deadline time.Time,
-	layoutWait time.Duration, subject string) (*panelock.LayoutLock, time.Time, error) {
+	subject string) (*panelock.LayoutLock, time.Time, error) {
 	started := time.Now()
-	lock, err := panelock.AcquireLayout(databaseURL, fleetID, started.Add(layoutWait))
+	lock, err := panelock.AcquireLayout(databaseURL, fleetID, started.Add(panelock.LayoutLockWait))
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -63,7 +55,7 @@ func AcquireDeletionLayout(databaseURL string, fleetID int64, deadline time.Time
 }
 
 func EndMember(conn *sqlite3.Conn, databaseURL string, snapshot *broker.MemberRecord,
-	held *panelock.PaneLock, layout *panelock.LayoutLock, deletionHost DeletionHost, deadline time.Time,
+	held *panelock.PaneLock, layout *panelock.LayoutLock, deletionHost *MultiplexerDeletionHost, deadline time.Time,
 	scope func(*sqlite3.Conn) error) (paneStatus string, warning string, err error) {
 	if snapshot == nil || snapshot.Placement.MuxPaneID == nil || snapshot.Placement.MuxWindowID == nil ||
 		held == nil || layout == nil || scope == nil {
@@ -153,7 +145,7 @@ func EndMember(conn *sqlite3.Conn, databaseURL string, snapshot *broker.MemberRe
 }
 
 func endMemberRuntime(conn *sqlite3.Conn, databaseURL string, snapshot broker.MemberRecord, held *panelock.PaneLock,
-	deletionHost DeletionHost, deadline time.Time, scope func(*sqlite3.Conn) error) (broker.RunRecord, error) {
+	deletionHost *MultiplexerDeletionHost, deadline time.Time, scope func(*sqlite3.Conn) error) (broker.RunRecord, error) {
 	expected := snapshot.Runtime.Run
 	if !terminalRecoveryStatus(expected.Status) {
 		process, err := host.InspectProcess(int(expected.OwnerPID))
@@ -214,7 +206,7 @@ func revalidateDeletionMember(conn *sqlite3.Conn, snapshot broker.MemberRecord, 
 	return nil
 }
 
-func restoreDeletionWindow(conn *sqlite3.Conn, fleetID int64, placement broker.Placement, deletionHost DeletionHost) error {
+func restoreDeletionWindow(conn *sqlite3.Conn, fleetID int64, placement broker.Placement, deletionHost *MultiplexerDeletionHost) error {
 	members, err := broker.ListMembers(conn, fleetID)
 	if err != nil {
 		return err

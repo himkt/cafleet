@@ -46,16 +46,9 @@ type directorUncertainty struct {
 }
 
 func directorRows(panes []directorPane, databaseURL string, explicit bool) []Check {
-	return directorRowsWith(panes, databaseURL, explicit, time.Now, directorProcessLive, control.ProbeStatus)
-}
-
-func directorRowsWith(
-	panes []directorPane, databaseURL string, explicit bool,
-	now func() time.Time, live func(int64, string) (bool, error), probe func(directorStatusIdentity) (directorDelivery, error),
-) []Check {
 	var checks []Check
 	for _, pane := range panes {
-		checks = append(checks, pane.checks(databaseURL, explicit, now, live, probe)...)
+		checks = append(checks, pane.checks(databaseURL, explicit)...)
 	}
 	return checks
 }
@@ -249,10 +242,7 @@ func directorProcessLive(pid int64, start string) (bool, error) {
 	return process != nil && process.Identity == identity && !process.Zombie, nil
 }
 
-func (pane directorPane) checks(
-	databaseURL string, explicit bool, now func() time.Time,
-	live func(int64, string) (bool, error), probe func(directorStatusIdentity) (directorDelivery, error),
-) []Check {
+func (pane directorPane) checks(databaseURL string, explicit bool) []Check {
 	row := func(kind, status, detail string) Check {
 		return Check{Name: fmt.Sprintf("fleet.%d.director.%s", pane.fleetID, kind), Status: status,
 			Detail: fmt.Sprintf("director=%d %s", pane.directorID, detail)}
@@ -264,7 +254,7 @@ func (pane directorPane) checks(
 	if session == nil {
 		return recreate("no live Director launch binding")
 	}
-	alive, err := session.live(live)
+	alive, err := session.live()
 	if err != nil {
 		return []Check{row("delivery", "warn", "process unavailable: "+err.Error()),
 			row("geometry", "info", "geometry=unavailable: process unavailable")}
@@ -272,7 +262,7 @@ func (pane directorPane) checks(
 	if !alive {
 		return recreate("Director launch process exited")
 	}
-	delivery, source, fresh := session.delivery(now, probe)
+	delivery, source, fresh := session.delivery()
 	deliveryRow := row("delivery", "warn", "missing or stale sample; check that cafleet launch is responsive and rerun doctor")
 	if delivery != nil {
 		var uncertainty *directorUncertainty
@@ -297,18 +287,18 @@ func (pane directorPane) checks(
 	return []Check{deliveryRow, geometry}
 }
 
-func (session *directorSession) live(live func(int64, string) (bool, error)) (bool, error) {
+func (session *directorSession) live() (bool, error) {
 	identity := session.identity
-	alive, err := live(identity.RunnerPID, identity.RunnerStartIdentity)
+	alive, err := directorProcessLive(identity.RunnerPID, identity.RunnerStartIdentity)
 	if err != nil || !alive {
 		return alive, err
 	}
-	return live(identity.NativePID, identity.NativeStartIdentity)
+	return directorProcessLive(identity.NativePID, identity.NativeStartIdentity)
 }
 
-func (session *directorSession) delivery(now func() time.Time, probe func(directorStatusIdentity) (directorDelivery, error)) (*directorDelivery, string, bool) {
-	delivery, err := probe(session.identity)
-	checkedAt := now()
+func (session *directorSession) delivery() (*directorDelivery, string, bool) {
+	delivery, err := control.ProbeStatus(session.identity)
+	checkedAt := time.Now()
 	fresh := session.observed != nil && !checkedAt.Before(*session.observed) && checkedAt.Sub(*session.observed) <= 5*time.Second
 	if err == nil && delivery.Validate() == nil {
 		return &delivery, "live", fresh
@@ -335,10 +325,10 @@ func DirectorMessageDelivery(conn *sqlite3.Conn, member broker.MemberRecord, dat
 	if err != nil || session == nil {
 		return nil, err
 	}
-	if alive, err := session.live(directorProcessLive); err != nil || !alive {
+	if alive, err := session.live(); err != nil || !alive {
 		return nil, nil
 	}
-	delivery, source, _ := session.delivery(time.Now, control.ProbeStatus)
+	delivery, source, _ := session.delivery()
 	if delivery == nil {
 		return nil, nil
 	}

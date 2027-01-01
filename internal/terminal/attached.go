@@ -110,10 +110,6 @@ func (terminal *AttachedTerminal) EnterRaw() error {
 }
 
 func (terminal *AttachedTerminal) ConfigureNonblocking(output *os.File) error {
-	return terminal.configureWith(output, setAttachedFlags)
-}
-
-func (terminal *AttachedTerminal) configureWith(output *os.File, set func(fd int, flags int) error) error {
 	terminal.mu.Lock()
 	defer terminal.mu.Unlock()
 	if err := terminal.checkSetup(); err != nil {
@@ -122,13 +118,13 @@ func (terminal *AttachedTerminal) configureWith(output *os.File, set func(fd int
 	if terminal.streams != nil {
 		return errors.New("attached terminal endpoints already configured")
 	}
-	if err := terminal.configureStreams(output, set); err != nil {
+	if err := terminal.configureStreams(output); err != nil {
 		return errors.Join(err, terminal.restoreLocked())
 	}
 	return nil
 }
 
-func (terminal *AttachedTerminal) configureStreams(output *os.File, set func(fd int, flags int) error) error {
+func (terminal *AttachedTerminal) configureStreams(output *os.File) error {
 	outputFD, err := duplicateAttachedFD(output)
 	if err != nil {
 		return fmt.Errorf("duplicating terminal output: %w", err)
@@ -156,7 +152,7 @@ func (terminal *AttachedTerminal) configureStreams(output *os.File, set func(fd 
 			}
 			return nil
 		})
-		if err := set(stream.fd, stream.flags|unix.O_NONBLOCK); err != nil {
+		if err := setAttachedFlags(stream.fd, stream.flags|unix.O_NONBLOCK); err != nil {
 			return fmt.Errorf("configuring terminal %s: %w", stream.name, err)
 		}
 	}

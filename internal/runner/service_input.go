@@ -41,7 +41,7 @@ type serviceInput struct {
 
 func newServiceInput(s *memberService) (*serviceInput, error) {
 	coordinator, err := NewInputCoordinator(s.conn, CoordinatorOptions{
-		Run: s.run, Placement: s.placement, DatabaseURL: s.databaseURL, Transport: s.transport, Now: s.Now,
+		Run: s.run, Placement: s.placement, DatabaseURL: s.databaseURL, Transport: s.transport,
 		EnqueueDeliveryResult: s.events.EnqueueDeliveryResult, EnqueueDeliveryStalled: s.events.EnqueueDeliveryStalled,
 	})
 	if err != nil {
@@ -63,7 +63,7 @@ func newServiceInput(s *memberService) (*serviceInput, error) {
 	}
 	options := PreviewOptions{
 		RecipientID: s.run.MemberID, Source: "member", Backend: coordinator.agent,
-		Framing: "plain", DatabaseURL: s.databaseURL, Placement: s.placement, Now: s.Now,
+		Framing: "plain", DatabaseURL: s.databaseURL, Placement: s.placement,
 		PreparePasteCleanup: input.preparePasteCleanup,
 		LookupDiagnostic: func(err error) {
 			s.RecordInputDiagnostic("preview_sweep", "lookup offer: "+err.Error())

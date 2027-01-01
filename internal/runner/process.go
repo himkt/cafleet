@@ -18,49 +18,21 @@ import (
 	"github.com/himkt/cafleet/internal/terminal"
 )
 
-type nativeProcessObservations interface {
-	Inspect(pid int) (*host.ProcessInfo, error)
-	Members(group int) ([]host.ProcessIdentity, error)
-	Signal(process host.ProcessIdentity, signal syscall.Signal) error
-}
-
 type NativeProcessHost struct {
-	observations nativeProcessObservations
-	child        *exec.Cmd
-	terminal     *terminal.PTYSession
-	leader       host.ProcessIdentity
-	owned        map[int]host.ProcessIdentity
-	groupClosed  bool
-	exit         *lifecycle.ChildExit
-	waited       bool
-	waitError    error
-	reapError    error
-	shutdown     *lifecycle.ShutdownDeadlines
-	signalUntil  time.Time
+	child       *exec.Cmd
+	terminal    *terminal.PTYSession
+	leader      host.ProcessIdentity
+	owned       map[int]host.ProcessIdentity
+	groupClosed bool
+	exit        *lifecycle.ChildExit
+	waited      bool
+	waitError   error
+	reapError   error
+	shutdown    *lifecycle.ShutdownDeadlines
 }
 
 func NewNativeProcessHost() *NativeProcessHost {
-	process := newNativeProcessHost(nil)
-	process.observations = systemNativeObservations{process: process}
-	return process
-}
-
-func newNativeProcessHost(observations nativeProcessObservations) *NativeProcessHost {
-	return &NativeProcessHost{observations: observations, owned: make(map[int]host.ProcessIdentity)}
-}
-
-type systemNativeObservations struct{ process *NativeProcessHost }
-
-func (systemNativeObservations) Inspect(pid int) (*host.ProcessInfo, error) {
-	return host.InspectProcessState(pid)
-}
-
-func (systemNativeObservations) Members(group int) ([]host.ProcessIdentity, error) {
-	return host.LiveProcessGroupMembers(group)
-}
-
-func (native systemNativeObservations) Signal(process host.ProcessIdentity, signal syscall.Signal) error {
-	return host.SignalVerifiedProcess(process, native.process.leader.PID, signal, native.process.signalUntil)
+	return &NativeProcessHost{owned: make(map[int]host.ProcessIdentity)}
 }
 
 func (process *NativeProcessHost) Spawn(spec artifact.SpawnSpec, deadline time.Time) (host.ProcessIdentity, error) {
@@ -114,7 +86,7 @@ func (process *NativeProcessHost) Terminal() *terminal.PTYSession { return proce
 
 func (process *NativeProcessHost) inspectChild() (*host.ProcessInfo, error) {
 	pid := process.child.Process.Pid
-	info, err := process.observations.Inspect(pid)
+	info, err := host.InspectProcessState(pid)
 	if err != nil {
 		return nil, err
 	}
@@ -194,14 +166,14 @@ func (process *NativeProcessHost) refreshGroup() (members []host.ProcessIdentity
 	if group == 0 {
 		return nil, false, errors.New("native process group has no pinned generation")
 	}
-	members, err = process.observations.Members(group)
+	members, err = host.LiveProcessGroupMembers(group)
 	if err != nil {
 		return nil, false, err
 	}
 	anchored := false
 	var knownLive []host.ProcessIdentity
 	for _, pinned := range process.owned {
-		current, err := process.observations.Inspect(pinned.PID)
+		current, err := host.InspectProcessState(pinned.PID)
 		if err != nil {
 			return nil, false, err
 		}
@@ -224,7 +196,7 @@ func (process *NativeProcessHost) refreshGroup() (members []host.ProcessIdentity
 		}
 	}
 	if len(members) != 0 && !anchored {
-		members, err = process.observations.Members(group)
+		members, err = host.LiveProcessGroupMembers(group)
 		if err != nil {
 			return nil, false, err
 		}
@@ -267,13 +239,12 @@ func (process *NativeProcessHost) signalVerified(signal syscall.Signal, deadline
 	if err != nil {
 		return err
 	}
-	process.signalUntil = deadline
 	var failures error
 	for _, member := range members {
 		if !time.Now().Before(deadline) {
 			return errors.Join(failures, os.ErrDeadlineExceeded)
 		}
-		current, err := process.observations.Inspect(member.PID)
+		current, err := host.InspectProcessState(member.PID)
 		if err != nil {
 			return errors.Join(failures, err)
 		}
@@ -283,7 +254,7 @@ func (process *NativeProcessHost) signalVerified(signal syscall.Signal, deadline
 		if current.Identity != member || current.ProcessGroupID != process.leader.PID {
 			return errors.Join(failures, fmt.Errorf("owned process %d changed generation or group before signalling", member.PID))
 		}
-		failures = errors.Join(failures, process.observations.Signal(member, signal))
+		failures = errors.Join(failures, host.SignalVerifiedProcess(member, process.leader.PID, signal, deadline))
 	}
 	if outside {
 		failures = errors.Join(failures, errors.New("owned process left its verified process group"))

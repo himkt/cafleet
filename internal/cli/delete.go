@@ -161,7 +161,7 @@ func deleteMemberSnapshot(conn *sqlite3.Conn, databaseURL string, snapshot broke
 		return "", "", true, fmt.Errorf("%s binary not found on PATH", director.Backend)
 	}
 	deleter := lifecycle.NewMultiplexerDeletionHost(mux.CallerServer{Backend: director.Backend, Name: director.MuxServer}, runner)
-	layout, adjusted, err := lifecycle.AcquireDeletionLayout(databaseURL, snapshot.FleetID, deadline, panelock.LayoutLockWait, "member")
+	layout, adjusted, err := lifecycle.AcquireDeletionLayout(databaseURL, snapshot.FleetID, deadline, "member")
 	if err != nil {
 		return "", "", true, err
 	}

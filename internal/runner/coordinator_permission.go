@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -45,7 +44,7 @@ func (c *InputCoordinator) receivePermission(request control.InputRequest, obser
 		DatabaseIdentityJSON: run.DatabaseIdentityJSON,
 	}
 	if c.permissionAuthority == nil {
-		c.permissionAuthority = authority.NewController(c.conn, owner, c.options.Now, rand.Reader)
+		c.permissionAuthority = authority.NewController(c.conn, owner)
 	}
 	episode, classification, err := c.permissionOpening(request, deadline)
 	if err != nil {

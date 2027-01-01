@@ -13,6 +13,7 @@ import (
 
 	"github.com/himkt/cafleet/internal/broker"
 	"github.com/himkt/cafleet/internal/host"
+	"github.com/himkt/cafleet/internal/mux"
 	"github.com/himkt/cafleet/internal/panelock"
 	"github.com/himkt/cafleet/internal/storage"
 	"github.com/ncruces/go-sqlite3"
@@ -23,18 +24,17 @@ type fleetDeletionTarget struct {
 	member broker.MemberRecord
 }
 
-func DeleteFleetWithHost(conn *sqlite3.Conn, databaseURL string, fleetID int64, deadline time.Time,
-	layoutWait time.Duration, deletionHost DeletionHost) (result DeletedFleet, warnings []string, err error) {
+func DeleteFleet(conn *sqlite3.Conn, databaseURL string, fleetID int64, deadline time.Time) (result DeletedFleet, warnings []string, err error) {
 	err = host.WithDeferredTermination(func() error {
 		var err error
-		result, warnings, err = deleteFleetGuarded(conn, databaseURL, fleetID, deadline, layoutWait, deletionHost)
+		result, warnings, err = deleteFleetGuarded(conn, databaseURL, fleetID, deadline)
 		return err
 	})
 	return result, warnings, err
 }
 
-func deleteFleetGuarded(conn *sqlite3.Conn, databaseURL string, fleetID int64, deadline time.Time,
-	layoutWait time.Duration, deletionHost DeletionHost) (_ DeletedFleet, warnings []string, err error) {
+func deleteFleetGuarded(conn *sqlite3.Conn, databaseURL string, fleetID int64, deadline time.Time) (_ DeletedFleet, warnings []string, err error) {
+	deletionHost := NewMultiplexerDeletionHost(mux.CallerServer{}, mux.SystemRunner{})
 	empty := DeletedFleet{FleetID: fleetID, Members: []DeletedMember{}}
 	var fleet broker.Fleet
 	var database storage.Identity
@@ -57,7 +57,7 @@ func deleteFleetGuarded(conn *sqlite3.Conn, databaseURL string, fleetID int64, d
 		return DeletedFleet{}, nil, err
 	}
 	defer func() { err = errors.Join(err, closeDeletionLocks(locks)) }()
-	layout, deadline, err := AcquireDeletionLayout(databaseURL, fleetID, deadline, layoutWait, "fleet")
+	layout, deadline, err := AcquireDeletionLayout(databaseURL, fleetID, deadline, "fleet")
 	if err != nil {
 		return DeletedFleet{}, nil, err
 	}
