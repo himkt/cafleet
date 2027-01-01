@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -35,6 +36,7 @@ Commands:
   setup    ` + setupSummary + `
   doctor   ` + doctorSummary + `
   fleet    Fleet lifecycle
+  member   ` + memberSummary + `
   message  Durable point-to-point messages
   help     Print this message or the help of the given subcommand(s)
 
@@ -48,20 +50,26 @@ Options:
 
 func rootCommands() map[string]commandSpec {
 	commands := brokerCommands()
+	maps.Copy(commands, memberCommands())
 	commands["setup"] = setupCommand
 	commands["doctor"] = doctorCommand
 	return commands
 }
 
 type commandContext struct {
-	explicitDatabaseURL *string
-	stdin               io.Reader
-	stdout              io.Writer
-	spec                commandSpec
-	databaseAtLevel     bool
+	explicitDatabaseURL   *string
+	stdin                 io.Reader
+	stdout                io.Writer
+	spec                  commandSpec
+	databaseAtLevel       bool
+	repeatedDatabaseURL   bool
+	ancestorDatabaseError error
 }
 
 func (ctx commandContext) databaseURL() (string, error) {
+	if ctx.ancestorDatabaseError != nil {
+		return "", ctx.ancestorDatabaseError
+	}
 	return config.DatabaseURL(ctx.explicitDatabaseURL)
 }
 
@@ -119,6 +127,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) error {
 	ctx.spec = spec
 	ctx.databaseAtLevel = false
+	ctx.repeatedDatabaseURL = false
 	if spec.run != nil {
 		return spec.run(ctx, args)
 	}
@@ -133,11 +142,17 @@ func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) er
 		}
 		switch {
 		case root && (args[0] == "--version" || args[0] == "-V"):
+			if ctx.repeatedDatabaseURL {
+				return ctx.databaseRepeatError()
+			}
 			return commandResult{0, "cafleet " + cafleet.Version + "\n"}
 		case args[0] == "help":
 			return commandHelp(spec, args[1:])
 		default:
 			if child, ok := spec.children[args[0]]; ok {
+				if ctx.repeatedDatabaseURL {
+					ctx.ancestorDatabaseError = ctx.databaseRepeatError()
+				}
 				return dispatch(child, ctx, args[1:], false)
 			}
 			if strings.HasPrefix(args[0], "-") {
@@ -151,6 +166,9 @@ func dispatch(spec commandSpec, ctx commandContext, args []string, root bool) er
 			}
 			return usageError(spec.usage, "unrecognized subcommand '%s'", args[0])
 		}
+	}
+	if ctx.repeatedDatabaseURL {
+		return ctx.databaseRepeatError()
 	}
 	return commandResult{2, spec.help}
 }
@@ -177,27 +195,45 @@ func (ctx *commandContext) consumeCommon(args []string) ([]string, bool, error) 
 			inline = args[1]
 			args = args[1:]
 		}
-		if ctx.databaseAtLevel {
-			return nil, true, usageError(ctx.spec.usage, "the argument '--database-url <URL>' cannot be used multiple times")
-		}
 		if !utf8.ValidString(inline) {
 			return nil, true, usageError(ctx.spec.usage, "invalid UTF-8 was detected in one or more arguments")
+		}
+		if ctx.databaseAtLevel {
+			if ctx.spec.run != nil {
+				return nil, true, ctx.databaseRepeatError()
+			}
+			ctx.repeatedDatabaseURL = true
+			return args[1:], true, nil
 		}
 		ctx.explicitDatabaseURL = &inline
 		ctx.databaseAtLevel = true
 		return args[1:], true, nil
 	case "--help":
 		if assigned {
-			command, _, _ := strings.Cut(ctx.spec.usage, " [")
-			return nil, true, usageError(command+" --help", "unexpected value '%s' for '--help' found; no more were expected", inline)
+			command, arguments, _ := strings.Cut(ctx.spec.usage, " [OPTIONS]")
+			if ctx.databaseAtLevel {
+				command += " --database-url <URL>"
+			}
+			return nil, true, usageError(command+" --help"+arguments, "unexpected value '%s' for '--help' found; no more were expected", inline)
 		}
-		return nil, true, commandResult{0, ctx.spec.help}
+		return nil, true, ctx.optionHelp()
 	default:
 		if strings.HasPrefix(args[0], "-h") {
-			return nil, true, commandResult{0, ctx.spec.help}
+			return nil, true, ctx.optionHelp()
 		}
 		return args, false, nil
 	}
+}
+
+func (ctx commandContext) databaseRepeatError() error {
+	return usageError(ctx.spec.usage, "the argument '--database-url <URL>' cannot be used multiple times")
+}
+
+func (ctx commandContext) optionHelp() error {
+	if ctx.repeatedDatabaseURL {
+		return ctx.databaseRepeatError()
+	}
+	return commandResult{0, ctx.spec.help}
 }
 
 func optionValue(arg string) bool { return arg == "-" || !strings.HasPrefix(arg, "-") }

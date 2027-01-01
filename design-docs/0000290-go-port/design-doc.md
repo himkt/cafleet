@@ -1,7 +1,7 @@
 # Port the CAFleet CLI to Go
 
 **Status**: In Progress
-**Progress**: 6/18 tasks complete
+**Progress**: 7/18 tasks complete
 **Last Updated**: 2027-01-01
 
 ## Overview
@@ -146,9 +146,16 @@ Reproduce the comparisons at the Step 2 implementation commit with `mise //:go-t
 
 ### Step 3: Port the CLI, storage and host adapters
 
-- [ ] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: -->
+- [x] Implement command parsing, config selection, result rendering, setup, automatic lookup hook installation and doctor. Compare outputs and errors, child argv, install and hook bytes, failure residue and schema refusal in disposable homes. <!-- completed: 2027-01-01T09:40 -->
 - [ ] Port the SQLite broker, lifecycle records, event and receipt persistence, and fence checks. Verify fresh schema initialization, exact-release refusal, deadline restoration and transaction recovery at the CLI and runner boundaries. <!-- completed: -->
 - [ ] Port process and multiplexer operations, startup, cleanup and the local control codec. Verify lifecycle failure compensation, protocol rejection, socket identity and explicit pane actions through the normal entry points. <!-- completed: -->
+
+#### Setup and diagnostic checks, 2027-01-01
+
+The Go candidate now dispatches setup and doctor through the shared option parser. Keep the installed Rust executable as the working Director. Run `mise //:go-parity` against the pinned Rust reference in disposable homes. The command suites compare output, exit status, database selection, parser failures and installed bytes. The package tests also exercise a closed stdout pipe, hook publication races, version probe argv, diagnostics from private Unix sockets and schema refusal with committed WAL changes. Install only into isolated fixtures until the runtime and automatic lookup endpoint pass Step 4.
+
+- macOS arm64 matched the installed inventory of 33 files and 29 SQLite catalog rows, existing configuration, selection and partial failures. A parent path containing a symlink followed by `..` must traverse the symlink before creating missing directories. A closed output pipe preserves success without passing an ignored SIGPIPE disposition to new children.
+- macOS arm64 and the offline Linux arm64 guest passed the CLI doctor comparisons and the health and status tests. Check the complete Director inventory before contacting member sockets. Decode the gap timestamp and compute its age with the same wall clock grammar, including lower-case separators and leap seconds. The guest exercised private socket ownership and a nested PID namespace. Version and multiplexer tests used controlled executables. Actual frontend delivery, full command coverage and host release acceptance remain open.
 
 ### Step 4: Port terminal behavior and delivery
 

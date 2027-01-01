@@ -82,17 +82,20 @@ func LatestRunnerDiagnostics(conn *sqlite3.Conn, runID int64) (_ []RunnerDiagnos
 	}
 	var entries []RunnerDiagnosticEntry
 	for stmt.Step() {
-		c := eventColumns{stmt: stmt}
-		minID := c.integer()
+		minID, err := readInt64(stmt, 0)
+		if err != nil {
+			return nil, err
+		}
+		if minID <= 0 {
+			return nil, eventInvalid("member_runner_diagnostics.diagnostic_id", "expected a positive integer")
+		}
+		c := eventColumns{stmt: stmt, index: 1}
 		source := eventColumn(&c, readRunnerDiagnosticSource)
 		entry := RunnerDiagnosticEntry{
 			Source: source, Message: c.text(), FirstAt: c.text(), LastAt: c.text(), Count: c.integer(),
 		}
 		if c.err != nil {
 			return nil, c.err
-		}
-		if minID <= 0 {
-			return nil, eventInvalid("member_runner_diagnostics.diagnostic_id", "expected a positive integer")
 		}
 		entries = append(entries, entry)
 	}
