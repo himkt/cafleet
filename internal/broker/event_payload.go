@@ -8,7 +8,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
@@ -233,46 +232,66 @@ func validateEventCause(kind string, raw jsontext.Value) error {
 	}
 	causeKind, err := eventValue[string](cause["kind"], "cause_json.kind")
 	if err != nil {
-		return err
+		return eventInvalid("cause_json.kind", "typed cause kind required")
 	}
-	allowed := []string{"kind"}
-	switch {
-	case kind == "runner_exited" && causeKind == "native_exit":
-		allowed = append(allowed, "exit_code", "exit_signal")
-		if cause["exit_code"].Kind() != '0' && cause["exit_signal"].Kind() != '0' {
-			return eventInvalid("cause_json", "actual native exit status required")
-		}
-	case kind == "runner_lost" && (causeKind == "monitor_lost" || causeKind == "runtime_path_missing"):
-	case kind == "runner_degraded" && slices.Contains([]string{"storage_pressure", "storage_recovered", "observer_error"}, causeKind):
-		allowed = append(allowed, "gap_count", "gap_started_at", "gap_ended_at")
-	case kind == "runner_degraded" && causeKind == "event_rejected":
-		return validateEventRejection(cause)
+	var expected string
+	var allowed []string
+	switch causeKind {
+	case "native_exit":
+		expected, allowed = "runner_exited", []string{"kind", "exit_code", "exit_signal"}
+	case "monitor_lost", "runtime_path_missing":
+		expected, allowed = "runner_lost", []string{"kind"}
+	case "storage_pressure", "storage_recovered", "observer_error":
+		expected, allowed = "runner_degraded", []string{"kind", "gap_count", "gap_started_at", "gap_ended_at"}
+	case "event_rejected":
+		expected = "runner_degraded"
 	default:
+		return eventInvalid("cause.kind", causeKind)
+	}
+	if kind != expected {
 		return eventInvalid("cause_json.kind", "cause does not match lifecycle event")
 	}
-	for field, value := range cause {
-		if !slices.Contains(allowed, field) {
-			return eventInvalid("cause_json", "unknown lifecycle cause field")
-		}
-		if value.Kind() == 'n' || field == "kind" {
+	if causeKind == "event_rejected" {
+		return validateEventRejection(cause)
+	}
+	if !eventFieldsAllowed(cause, allowed) {
+		return eventInvalid("cause_json", "unknown lifecycle cause field")
+	}
+	for _, field := range [...]string{"exit_code", "exit_signal", "gap_count"} {
+		value := cause[field]
+		if value == nil || value.Kind() == 'n' {
 			continue
 		}
-		switch field {
-		case "exit_code", "exit_signal", "gap_count":
-			if _, err := eventValue[int64](value, field); err != nil {
-				return eventInvalid(field, "nullable integer required")
-			}
-		default:
-			stamp, err := eventValue[string](value, field)
-			if err != nil {
-				return eventInvalid(field, "timestamp string required")
-			}
-			if err := eventTimestamp(stamp, field); err != nil {
-				return err
-			}
+		if _, err := eventValue[int64](value, field); err != nil {
+			return eventInvalid(field, "nullable integer required")
 		}
 	}
+	for _, field := range [...]string{"gap_started_at", "gap_ended_at"} {
+		value := cause[field]
+		if value == nil || value.Kind() == 'n' {
+			continue
+		}
+		stamp, err := eventValue[string](value, field)
+		if err != nil {
+			return eventInvalid(field, "timestamp string required")
+		}
+		if err := eventTimestamp(stamp, field); err != nil {
+			return err
+		}
+	}
+	if causeKind == "native_exit" && cause["exit_code"].Kind() != '0' && cause["exit_signal"].Kind() != '0' {
+		return eventInvalid("cause_json", "actual native exit status required")
+	}
 	return nil
+}
+
+func eventFieldsAllowed(fields map[string]jsontext.Value, allowed []string) bool {
+	for key := range fields {
+		if !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateEventRejection(cause map[string]jsontext.Value) error {
@@ -285,14 +304,13 @@ func validateEventRejection(cause map[string]jsontext.Value) error {
 	}
 	stamp, err := eventValue[string](cause["rejected_observed_at"], "cause_json.rejected_observed_at")
 	if err != nil {
-		return err
+		return eventInvalid("cause_json.rejected_observed_at", "timestamp required")
 	}
 	if err := eventTimestamp(stamp, "cause_json.rejected_observed_at"); err != nil {
 		return err
 	}
 	text, err := eventValue[string](cause["error"], "cause_json.error")
-	if err != nil || len(text) == 0 || len(text) > 512 || strings.TrimSpace(text) != text ||
-		strings.ContainsFunc(text, func(r rune) bool { return r <= 0x1f || r == 0x7f }) {
+	if err != nil || !IsDiagnosticText(text) {
 		return eventInvalid("cause_json.error", "a sanitized diagnostic text required")
 	}
 	return nil
