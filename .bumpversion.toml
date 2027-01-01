@@ -4,15 +4,6 @@ commit = true
 message = "chore: bump version {current_version} to {new_version}"
 
 [[tool.bumpversion.files]]
-filename = "Cargo.toml"
-search   = "version = \"{current_version}\""
-replace  = "version = \"{new_version}\""
-
-[[tool.bumpversion.files]]
-filename = "Cargo.lock"
-search   = """
-name = \"cafleet\"
-version = \"{current_version}\""""
-replace   = """
-name = \"cafleet\"
-version = \"{new_version}\""""
+filename = "VERSION"
+search = "{current_version}"
+replace = "{new_version}"

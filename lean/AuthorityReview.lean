@@ -22,7 +22,7 @@ private def checkInheritedAuthority : IO Unit := do
   let binding : Agent.RequestBinding := ⟨"database", 27, 9, 3, 4, token,
     [("allow", "single_request"), ("deny", "single_request")], ⟨"codex", "codex-exec-approval", 1⟩⟩
   let facts : Agent.OperationEvidence :=
-    ⟨"cargo test", ["cargo", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
+    ⟨"go test", ["go", "test"], "/project", [], ["workspace"], "current_user", "off", "single_request"⟩
   let approval : Agent.Progress := .decide binding "allow" (.director "local approval mode") facts
   let expectedShow := Agent.Request.eventShow key 27
     ["cafleet", "event", "show", "27", "--json"]

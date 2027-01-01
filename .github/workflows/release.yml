@@ -2,90 +2,89 @@ name: Release
 
 on:
   pull_request:
-    types:
-      - closed
-    branches:
-      - main
+    types: [opened, synchronize, reopened, closed]
+    branches: [main]
+
+permissions:
+  contents: read
 
 jobs:
-  create:
-    if: >-
-      github.event.pull_request.merged &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'bump-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.draft.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-      - id: draft
-        name: Create the draft release with generated notes
-        run: |
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          gh release create "$version" --draft --target "$merge_sha" --title "$version" --generate-notes
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-        env:
-          merge_sha: ${{ github.event.pull_request.merge_commit_sha }}
-          GH_TOKEN: ${{ github.token }}
-
   build:
-    needs: create
+    if: >-
+      github.event.action != 'closed' ||
+      (github.event.pull_request.merged &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.event.pull_request.head.ref, 'bump-'))
     strategy:
       matrix:
         include:
           - target: aarch64-apple-darwin
             bottle_tag: arm64_sonoma
+            goos: darwin
+            goarch: arm64
           - target: x86_64-unknown-linux-musl
             bottle_tag: x86_64_linux
+            goos: linux
+            goarch: amd64
           - target: aarch64-unknown-linux-musl
             bottle_tag: arm64_linux
+            goos: linux
+            goarch: arm64
     runs-on: ubuntu-26.04
-    permissions:
-      contents: write
-    env:
-      version: ${{ needs.create.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
-          experimental: true
-      - run: rustup target add ${{ matrix.target }}
-      - name: Install cargo-zigbuild
-        run: pipx install cargo-zigbuild
-      - name: Build the release binary (zig-linked cross-compile)
-        run: cargo zigbuild --release --target ${{ matrix.target }}
-      - name: Package and upload the release archive and bottle
+          go-version-file: go.mod
+      - name: Package the CLI and Homebrew bottle
         env:
-          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          BOTTLE_TAG: ${{ matrix.bottle_tag }}
+          CGO_ENABLED: '0'
+          GOTOOLCHAIN: local
         run: |
-          release_dir="target/${{ matrix.target }}/release"
-          archive="cafleet-v${version}-${{ matrix.target }}.tar.gz"
-          tar -czf "$archive" -C "$release_dir" cafleet
-          gh release upload "$version" "$archive" --clobber
-
-          bottle="cafleet-${version}.${{ matrix.bottle_tag }}.bottle.tar.gz"
-          mkdir -p "keg/cafleet/${version}/bin"
-          cp "$release_dir/cafleet" "keg/cafleet/${version}/bin/cafleet"
-          tar -czf "$bottle" -C keg cafleet
-          gh release upload "$version" "$bottle" --clobber
+          go run ./internal/cmd/genassets
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build -trimpath -buildvcs=false -o target/release/cafleet ./cmd/cafleet
+          version="$(cat VERSION)"
+          mkdir -p packages "keg/cafleet/$version/bin"
+          tar -czf "packages/cafleet-v$version-$TARGET.tar.gz" -C target/release cafleet
+          cp target/release/cafleet "keg/cafleet/$version/bin/cafleet"
+          tar -czf "packages/cafleet-$version.$BOTTLE_TAG.bottle.tar.gz" -C keg cafleet
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-package-${{ matrix.target }}
+          path: packages/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
 
   publish:
-    needs:
-      - create
-      - build
+    if: >-
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'bump-')
+    needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Publish the release
-        run: gh release edit "$version" --draft=false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.action == 'closed' && github.event.pull_request.merge_commit_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-package-*
+          path: packages
+          merge-multiple: true
+      - name: Publish the release with its archives and bottles
         env:
-          version: ${{ needs.create.outputs.version }}
-          GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          version="$(cat VERSION)"
+          gh release create "$version" packages/*.tar.gz --target "$REVISION" --title "$version" --generate-notes

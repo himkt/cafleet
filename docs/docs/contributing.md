@@ -6,23 +6,21 @@ Develop changes through reviewed designs and the bundled CAFleet workflows, runn
 
 | Entry | Responsibility |
 |---|---|
-| `src/` | Rust CLI, typed synchronous SQLite broker and multiplexer/process adapters. The CLI embeds the shipped assets and the executable SQLite schema. |
-| `crates/cafleet-terminal/` | Portable VT screen model and terminal input classifier. The `pty` feature adds Unix PTYs, attached terminals, and synchronous sessions on Linux and macOS. |
-| `assets/` | The binary embeds installed skills and references in `assets/skills/`, permission presets in `assets/presets/`, Director goal tools in `assets/extensions/` and leaves native recordings in `assets/conformance/screens/` for conformance tests. |
+| `cmd/cafleet/` | Go CLI entry point |
+| `internal/` | SQLite broker, native runtime, terminal handling, multiplexer adapters and asset generator |
+| `assets/` | Executable SQLite schema, embedded skills, presets and extensions, and native recordings for conformance tests |
 | `docs/` | Independent operator documentation and its Node/pnpm site tooling |
 | `SPEC.md` | Reader guide and database schema |
 | `lean/` | Executable contracts, proofs and conformance checks |
 | `design-docs/` | Numbered design documents and local evidence |
 
-## Rust boundaries
+## CLI boundaries
 
 Broker queries return typed records; CLI presenters construct wire output. Shared diagnosis validates database identity and schema. Keep durable storage separate from synchronous notification, runner-owned preview retries, input ownership and multiplexer I/O. Required state fails at its read boundary. Preserve process pipe draining, owned-child cleanup, pane ownership compensation and layout cleanup.
 
-Select tests that expose distinct material failures or supply required conformance evidence. Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding tests or choosing a runner harness.
+Select tests that expose distinct material failures or supply required conformance evidence. Follow the [test placement rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) when adding unit tests.
 
-Use `cafleet-terminal` for terminal modeling and I/O. Keep child identity, process-group supervision and scheduling in CAFleet. Independent outer-terminal fixture operations live inline in the runner tests. Use dev-dependency features and item-scoped Clippy expectations for those operations.
-
-Other Rust projects can depend on `cafleet-terminal` by path or from the CAFleet Git repository. Use default features for portable observation and input classification, or enable `pty` for terminal I/O. The crate's API documentation includes examples for screen observation, low-level PTY I/O, and synchronous sessions.
+Keep Go screen modeling, input classification and terminal I/O behind the CLI's terminal boundary. Process identity, owned-child supervision and scheduling belong in their owning packages.
 
 ## Development
 
@@ -30,17 +28,23 @@ Other Rust projects can depend on `cafleet-terminal` by path or from the CAFleet
 git clone https://github.com/himkt/cafleet.git
 ```
 
-Enter the checkout, then install the CLI through its root task:
+Enter the checkout and run the root build and install tasks with mise. The root tool configuration pins the Go toolchain. A build generates its embedded inputs and produces `target/release/cafleet` with `CGO_ENABLED=0`.
+
+```bash
+mise //:build
+```
 
 ```bash
 mise //:install
 ```
 
-```bash
-cafleet setup
-```
+Run `cafleet setup` after installing the built version. Use an isolated home and database for setup and live tests while an installed fleet is active.
 
-Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` to validate Rust changes. These tasks run workspace tests and formatting checks, enforce terminal dependency and API boundaries, and check the portable library in a separate Cargo invocation. CI runs the same tasks on Linux and macOS. CI sets `CARGO_PROFILE_TEST_OPT_LEVEL=1` for tests. Local tests use opt-level 0 for faster incremental rebuilds. Run `mise //:coverage` for CAFleet line coverage and reinstall the binary to use Rust changes. The [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) explains argument forwarding and task discovery.
+Run `mise //:test`, `mise //:lint`, and `mise //:typecheck` for Go CLI changes. Run `mise //:go-race` on a supported native host with a C compiler and use `mise //:coverage` for CLI line coverage. CI checks the CLI on Linux and macOS. See the [command rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/commands.md) for task discovery and argument forwarding.
+
+The generator in `internal/cmd/genassets` reads `VERSION`, the executable schema in `assets/schema.sql` and the shipped asset roots. It writes deterministic Go source to the ignored `cafleet_generated.go`. Use the build task to regenerate that file before compiling.
+
+Keep Go unit tests in `_test.go` files beside the owning code. Share versioned native screen inputs and keep synthetic fixtures in the owning tests. Use controlled dependencies to check return values, state transitions and output bytes.
 
 ### Proofs and runtime tests
 
@@ -48,19 +52,19 @@ Change observable behavior in the owning module under `lean/Spec/` and connect t
 
 Keep executable scenarios in `lean/*Review.lean`. The proof task runs every matching file.
 
-State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI checks Lean on Ubuntu and Rust on both platforms. The proof task builds a temporary copy with the pinned Lean and Lake versions, treats warnings as errors and checks the module graph, independently stated theorem types and axiom dependencies. Each checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`.
+State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI checks Lean on Ubuntu and the Go runtime on Linux and macOS. The proof task builds a temporary copy with the pinned Lean and Lake versions, treats warnings as errors and checks the module graph, independently stated theorem types and axiom dependencies. Each checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`.
 
-Run `mise //:test` separately to check the Rust implementation. Verify command output, database changes and terminal writes in tests that exercise the corresponding behavior. Use the guide’s operation links to identify the guarantees to check.
+Run `mise //:test` for the Go unit tests. Check the effects of native operations during release acceptance. Use the guide’s operation links to identify the guarantees to check.
 
-| Model and contract | What to verify in Rust |
+| Model and contract | What to verify in Go |
 |---|---|
-| `Layout.lean` · Manage member panes | In `src/multiplexer/layout.rs`, check that `admits` uses a nonnegative height, a positive representable count after insertion and the fixed 14-row allowance plus native chrome. The short overflow window test covers the first member of an empty overflow column separately. |
-| `Messaging.lean` · Follow a message | Check `QUEUED_HEAD` in `src/broker/messaging.rs` against reservation priority, least message ID with reversed timestamps, and ownership on release and retry. |
-| `Messaging.lean` · Recipient PTY delivery | Compare `PendingAccounting::retry` in `src/runtime/preview/accounting.rs` with the rollback and retry scenarios in `src/runtime/service.rs`. Check exclusive takeover in `src/runtime/recovery.rs` even at zero recorded progress. |
-| `Input.lean` · Recover interrupted input | Check `reserve_pending` in `src/runtime/input.rs` for the distinction between a confirmed insert and a receipt reread. Check the pane lock and runner synchronization in `src/runtime/input_client.rs` and the conditional settlement in `src/broker/runtime/inputs.rs`. |
-| `Input.lean` · Deliver terminal input | Compare `advance_zero_transition` and `finalize_zero_bytes` in `src/runtime/input.rs` with the tests for retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
+| `Layout.lean` · Manage member panes | Check the available height, the representable count after insertion, and the fixed 14-row allowance plus native chrome. Exercise the first member of an empty overflow column separately. |
+| `Messaging.lean` · Follow a message | Check reservation priority, least message ID with reversed timestamps, and ownership on release and retry. |
+| `Messaging.lean` · Recipient PTY delivery | Exercise accounting rollback and retry without a second terminal write. Check exclusive takeover even at zero recorded progress. |
+| `Input.lean` · Recover interrupted input | Distinguish a confirmed insert from a receipt reread. Check pane locking, runner synchronization and conditional settlement. |
+| `Input.lean` · Deliver terminal input | Exercise retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
 
-The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Use Rust tests to check these assumptions against SQLite state and child bytes. Literal delivery alone establishes neither native execution nor eventual progress.
+The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. During release acceptance, check these assumptions against SQLite state and child bytes. Establish native execution and progress through their own observations.
 
 ### Installing the skills from your checkout
 
@@ -90,7 +94,7 @@ State intended behavior directly and describe growing groups through their selec
 
 ## Extend a coding-agent backend
 
-Implement launch policy and literal argv in the typed backend adapter. Put native screen predicates, editor behavior, submission plans and answer stages in that backend's Rust module. Member behavior applies across native versions. Update [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior) and its native evidence together.
+Implement launch policy, literal argv and submission plans in the backend adapter. Keep native screen predicates, editor recognition and observed answer stages with the corresponding detector. Member behavior applies across native versions. Update [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior) and its native evidence together.
 
 These herdr references, pinned to commit `5608de0608918aba2f9d501e7793b984a0ca9cfa`, provide implementation patterns; each CAFleet backend still requires its own native contract and acceptance evidence.
 
@@ -103,7 +107,7 @@ These herdr references, pinned to commit `5608de0608918aba2f9d501e7793b984a0ca9c
 
 Map herdr’s broad `blocked` state into CAFleet’s typed interaction classes, returned-result observations and input-eligibility states. Questions, trust and update screens retain their own classes; a permission request needs the live operation and choice/input region together. Conflicting strongest rules produce an unknown interaction and preserve the native surface. CAFleet owns its runner, classification, persistence and notification; herdr APIs remain diagnostic, not runtime detection dependencies.
 
-Use safe terminal APIs behind deterministic transport traits. The CAFleet package denies unsafe code and scopes its macOS `kern.proc` exception to the helper that reads `KERN_PROC_PID` and `KERN_PROC_PGRP` into size-checked `kinfo_proc` buffers. Keep its safety invariants beside the call. Preserve bounded shutdown independently of SQLite waits.
+Use terminal APIs behind deterministic transport interfaces. Keep OS process identity and supervision in the host boundary, with platform checks beside the relevant calls. Preserve bounded shutdown independently of SQLite waits.
 
 Open a candidate design with a `## Role evaluation` section. Record the findings in a table with this format:
 
@@ -147,7 +151,7 @@ Check observable behavior at the shortest independent level that can establish e
 
 ### Native screen conformance
 
-Run `mise //:test` to replay the files in `assets/conformance/screens/` for [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior). Validate every capture, including uncited screens, and derive required citation subjects from the backend registry. Keep synthetic Rust cases inline. Test Director registration with a live editor independently of replay.
+Run `mise //:test` to replay the files in `assets/conformance/screens/` for [backend terminal behavior](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior). Validate every capture, including uncited screens, and derive required citation subjects from the backend registry. Keep synthetic terminal cases in the owning Go packages. Test Director registration with a live editor independently of replay.
 
 For every `unsubmitted_literal` fixture, replay the screen, extract the composer text and compare it with `expected_literal`, including the operation prefix.
 
@@ -167,9 +171,11 @@ A runner SQLite attempt uses a bounded budget in place of the connection’s def
 
 ### Release acceptance
 
+Use the existing [bump workflow](https://github.com/himkt/cafleet/blob/main/.github/workflows/bump.yml) to prepare a CLI version change. The root `VERSION` file supplies the canonical `X.Y.Z` version to the Go CLI and the [publication workflow](https://github.com/himkt/cafleet/blob/main/.github/workflows/release.yml). Verify the proposed version against `cafleet --version`, setup output, installed assets, the default database filename, the release tag and package names.
+
 Build the candidate in an isolated checkout with the normal release version and run `mise //docs:build` for the site. Preserve the active fleet’s installed executable and assets. Verify fresh setup in isolated homes, including the versioned schema and packaged skill, preset and extension bytes. Launch disposable tmux and herdr fleets with the candidate. Verify that an explicitly selected database from a different release is refused before mutation and that its database and existing sidecars retain their bytes. Inspect the old history with its matching release. Verify the candidate’s control protocol 3 and refusal of a version 2 frame before dispatch.
 
-Verify release build isolation in a fresh copy without `SPEC.md`, `lean/` or recorded screens. Run `mise //:build` and exercise the publication workflow's build and packaging commands for each configured target in a clean tool environment with Lean and Lake absent and automatic provisioning disabled. Inspect dependencies and package contents, then run setup from the stripped build and compare the database schema and installed asset bytes with a full-input build.
+Build from a clean checkout with `mise //:build`. The release workflow builds the CLI with `CGO_ENABLED=0` for each configured target. Exercise the executable on its target architecture, check the archive and Homebrew keg layout and run setup with disposable state.
 
 Acceptance evidence for every declared detector, composer and answer capability consists of synthetic terminal replay and real native PTYs on each registered multiplexer.
 

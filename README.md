@@ -23,20 +23,23 @@ CAFleet multiplexes independent coding-agent sessions in tmux or herdr and coord
 
 ## Install
 
-Install the native coding agents you intend to use and choose any relocated configuration directories as described in the [Quickstart](https://www.himkt.dev/cafleet/quickstart#install). Then install the CLI with Homebrew and run the shared setup.
+Install the native coding agents you intend to use and choose any relocated configuration directories as described in the [Quickstart](https://www.himkt.dev/cafleet/quickstart#install). Install the Go CLI with Homebrew and run the shared setup. The released CLI is a standalone executable.
 
 ```bash
 brew install himkt/tap/cafleet
 cafleet setup
 ```
 
-Alternatively, choose the `cafleet-v<version>-<target>.tar.gz` archive for your platform from the [GitHub release assets](https://github.com/himkt/cafleet/releases). Extract the `cafleet` binary onto your `PATH` and run setup:
+Alternatively, choose the `cafleet-v<version>-<target>.tar.gz` archive for your platform from the [GitHub release assets](https://github.com/himkt/cafleet/releases). Substitute the downloaded filename and use an installation directory on your `PATH`. The example uses `~/.local/bin`.
 
 ```bash
-tar -xzf cafleet-v<version>-<target>.tar.gz
+tar -xzf "cafleet-v<version>-<target>.tar.gz"
+mkdir -p ~/.local/bin
 mv cafleet ~/.local/bin/
 cafleet setup
 ```
+
+After upgrading, run setup again to install the assets and initialize the database for the installed version. Keep the matching executable to inspect [history from an earlier release](https://www.himkt.dev/cafleet/concepts/storage#upgrading-cafleet).
 
 Start your Director inside tmux or herdr to receive messages automatically. To use Codex, run the following command and ask it to create a fleet.
 
@@ -49,6 +52,8 @@ CAFleet waits for an empty chat editor before inserting a short message or a fet
 ## Documentation
 
 Follow the [Quickstart](https://www.himkt.dev/cafleet/quickstart) to configure your backend and run your first fleet. Read the [specification](SPEC.md) for the runtime, broker and CLI contracts and [backend terminal behavior](SPEC.md#backend-terminal-behavior) for native editor, delivery and answer handling.
+
+The [contributor guide](https://www.himkt.dev/cafleet/contributing#development) covers building the CLI from source.
 
 ## License
 

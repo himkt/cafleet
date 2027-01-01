@@ -6,35 +6,37 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  check:
-    name: ${{ matrix.task }} (${{ matrix.runner }})
+  go:
+    name: Go (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        task: [lint, test, typecheck]
         runner: [ubuntu-latest, macos-15]
-        include:
-          - task: proof
-            runner: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           experimental: true
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: matrix.task != 'proof'
+      - run: mise //:build
+      - run: mise //:lint
+      - run: mise //:typecheck
+      - run: mise //:test
+      - run: mise //:go-race
+
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ matrix.task }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-${{ matrix.task }}-
-      - if: matrix.task != 'test'
-        run: mise //:${{ matrix.task }}
-      - if: matrix.task == 'test'
-        run: mise //:test
-        env:
-          CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+          persist-credentials: false
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          experimental: true
+      - run: mise //:proof

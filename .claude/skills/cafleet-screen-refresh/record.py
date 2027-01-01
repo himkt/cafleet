@@ -306,9 +306,6 @@ class Case:
         version_row, = [row for row in checks if row["name"] == self.backend + ".version"]
         self.journal("director_version", **version_row)
         native = self.cli_base + ["launch", "--", str(self.frontend), *self.native_args]
-        if self.options.trace_director_input:
-            trace = self.directory / "director.programmatic.input"
-            native = ["/usr/bin/env", f"CAFLEET_SCREEN_DIRECTOR_PROGRAMMATIC_INPUT={trace}", *native]
         if self.mux == "tmux":
             self.panel["director"] = self.mux_call(
                 "new-session", "-d", "-x", str(self.width), "-y", str(self.rows), "-P", "-F", "#{pane_id}",
@@ -1038,9 +1035,8 @@ class Case:
         body = start + "a" * fill + end
         label = f"boundary-{scalar_target}"
         self.snapshot(role, label + "-before")
-        trace_name = "member.input" if role == "member" else "director.programmatic.input"
-        input_log = self.directory / trace_name
-        offset = input_log.stat().st_size if role == "member" or self.options.trace_director_input else None
+        input_log = self.directory / "member.input"
+        offset = input_log.stat().st_size if role == "member" else None
         message = self.send(role, body)
         prefix = self.notification_prefix(message, sender)
         previous = None
@@ -1204,7 +1200,6 @@ def cases(args):
                         requested_mode=None if args.permission_mode == "omit" else (
                             args.permission_mode or NATIVE[backend][1]),
                         body_boundary_scalars=args.body_boundary_scalars,
-                        trace_director_input=args.trace_director_input and scenario == "notification",
                         width=args.width, rows=46, zoom=mux == "herdr" and not args.split,
                         resize_width=args.resize_width, wrapped=args.wrapped, director=args.director,
                         obscured=args.obscured)
@@ -1340,8 +1335,6 @@ def main():
     parser.add_argument("--width", type=int, default=260)
     parser.add_argument("--body-boundary-scalars", type=int, default=512,
                         help="Exercise fetch-only delivery at this message body size and one scalar above it (default: 512)")
-    parser.add_argument("--trace-director-input", action="store_true",
-                        help="Require Director PTY bytes in notification cases using a recorder trace build")
     parser.add_argument("--resize-width", type=int, help="Resize an open permission menu")
     parser.add_argument("--wrapped", action="store_true", help="Use a long relative Bash target")
     parser.add_argument("--obscured", action="store_true", help="Verify loss of authority after clipping a Bash menu")
@@ -1352,7 +1345,7 @@ def main():
     if args.obscured and (not args.resize_width or args.form != ["bash"]):
         parser.error("--obscured requires --form bash and --resize-width")
     if args.form and PERMISSION_FORM in args.form and (
-            args.form != [PERMISSION_FORM] or args.decision or args.trace_director_input
+            args.form != [PERMISSION_FORM] or args.decision
             or args.resize_width is not None or args.wrapped or args.obscured):
         parser.error("Use --form permission-argv on its own for startup comparison")
     if args.permission_mode is not None and (
