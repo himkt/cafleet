@@ -108,7 +108,13 @@ func (c *InputCoordinator) withBudget(deadline time.Time, work func() error) err
 	if remaining <= 0 {
 		return errTransportDeadline
 	}
-	return storage.WithBudget(c.conn, time.Now().Add(remaining), work)
+	return storage.WithBudget(c.conn, time.Now().Add(remaining), func() error {
+		err := work()
+		if interrupted := c.conn.GetInterrupt().Err(); errors.Is(err, sqlite3.INTERRUPT) && interrupted != nil {
+			return interrupted
+		}
+		return err
+	})
 }
 
 func (c *InputCoordinator) Receive(request control.InputRequest, observation CoordinatorObservation, deadline time.Time) (reply *control.InputReply, err error) {
