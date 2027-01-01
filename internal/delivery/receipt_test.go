@@ -245,19 +245,42 @@ func TestImmediateAccountingFailureRetainsUnresolvedReceipt(t *testing.T) {
 	}
 }
 
-func TestImmediateTakeoverFencesStaleOwnerBeforeReservation(t *testing.T) {
-	f := newPreviewFixture(t)
-	reconciler := f.owner
-	reconciler.Epoch++
-	reconciler.Kind = "reconciler"
-	reconciler.StartIdentity = "fixture-reconciler-start"
-	if _, err := RecoverPreview(f.peer, f.owner, reconciler); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := SubmitImmediate(f.runner, f.owner, immediateRequest, unexpectedImmediateAttempt(t)); err == nil {
-		t.Fatal("stale owner submitted a new operation after takeover")
-	}
-	if count := previewRow(t, f.peer, "SELECT count(*) FROM member_input_operations", 1)[0]; count != int64(0) {
-		t.Fatalf("stale owner created %v receipts", count)
-	}
+func TestImmediateFencesTakeover(t *testing.T) {
+	t.Run("stale epoch before reservation", func(t *testing.T) {
+		f := newPreviewFixture(t)
+		execPreviewFixtureSQL(t, f.peer, "UPDATE member_runs SET owner_epoch=owner_epoch+1 WHERE run_id=1")
+		if _, err := SubmitImmediate(f.runner, f.owner, immediateRequest, unexpectedImmediateAttempt(t)); err == nil {
+			t.Fatal("a stale runner epoch authorized new input")
+		}
+		if count := previewRow(t, f.peer, "SELECT count(*) FROM member_input_operations", 1)[0]; count != int64(0) {
+			t.Fatalf("stale owner created %v receipts", count)
+		}
+	})
+	t.Run("takeover between write and accounting", func(t *testing.T) {
+		f := newPreviewFixture(t)
+		reconciler := f.owner
+		reconciler.Epoch++
+		reconciler.Kind = "reconciler"
+		reconciler.StartIdentity = "fixture-reconciler-start"
+		var child bytes.Buffer
+		got, err := SubmitImmediate(f.runner, f.owner, immediateRequest, func(literal string) (ImmediateEvidence, error) {
+			n, err := child.WriteString(literal + "\r")
+			if _, takeoverErr := RecoverPreview(f.peer, f.owner, reconciler); !errors.Is(takeoverErr, sqlite3.BUSY) {
+				t.Fatalf("recovery during the child attempt = %v; want SQLite busy", takeoverErr)
+			}
+			return ImmediateEvidence{Written: n, Confirmed: true}, err
+		})
+		id := assertImmediateRow(t, f.peer, f.owner, "accepted", "profile", nil)
+		if err != nil || got.InputID != id || got.State != "accepted" || child.String() != "make a plan\r" {
+			t.Fatalf("submission = %+v, %v with child bytes %q; want accepted receipt %d and one write", got, err, child.String(), id)
+		}
+		if _, err := RecoverPreview(f.peer, f.owner, reconciler); err != nil {
+			t.Fatal(err)
+		}
+		fresh := ImmediateRequest{OperationKey: "exec:stale", Kind: "exec", Literal: "another action"}
+		if _, err := SubmitImmediate(f.runner, f.owner, fresh, unexpectedImmediateAttempt(t)); err == nil {
+			t.Fatal("prior owner submitted another operation after takeover")
+		}
+		assertImmediateRow(t, f.peer, f.owner, "accepted", "profile", nil)
+	})
 }

@@ -308,6 +308,32 @@ impl Rows {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "explicit differential scalar-width entry"]
+    fn go_width_peer() {
+        use std::io::Write as _;
+        use unicode_width::UnicodeWidthStr as _;
+
+        let path = std::env::var_os("CAFLEET_RUST_WIDTH_OUTPUT").expect("new scalar width output");
+        let mut widths = Vec::with_capacity(0x110000 - 0x800);
+        for scalar in (0..=0x10ffff).filter_map(char::from_u32) {
+            // vt100 stores at most two columns even for Unicode scalars with width three.
+            let columns = super::width(scalar).min(2);
+            let promotes = columns == 1 && {
+                let mut bytes = [0; 7];
+                let end = scalar.encode_utf8(&mut bytes).len();
+                let selector = '\u{fe0f}'.encode_utf8(&mut bytes[end..]).len();
+                std::str::from_utf8(&bytes[..end + selector])
+                    .expect("encoded scalar and variation selector are UTF-8")
+                    .width()
+                    == 2
+            };
+            widths.push((columns as u8) | (u8::from(promotes) << 2));
+        }
+        let mut output = std::fs::File::create_new(path).expect("create scalar width output");
+        output.write_all(&widths).expect("write scalar widths");
+    }
+
     use super::{Headroom, LiteralFraming};
     use crate::coding_agent::{claude, codex};
 
