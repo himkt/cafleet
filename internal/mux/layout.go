@@ -272,6 +272,9 @@ func ChooseSlot(fleetID int64, windows iter.Seq2[WindowOccupancy, error], lastWi
 	if lastWindowOrdinal < 0 || lastWindowOrdinal == math.MaxInt64 {
 		return SlotChoice{}, fmt.Errorf("invalid last fleet window ordinal %d", lastWindowOrdinal)
 	}
+	if lastWindowOrdinal < previous {
+		return SlotChoice{}, fmt.Errorf("fleet layout observed window ordinal %d beyond stored ordinal %d", previous, lastWindowOrdinal)
+	}
 	ordinal := lastWindowOrdinal + 1
 	return SlotChoice{Side: "left", Ordinal: ordinal, WindowName: FleetWindowName(fleetID, ordinal)}, nil
 }
