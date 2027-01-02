@@ -1,4 +1,4 @@
-import Spec.Runner
+import Spec.Runner.Message.Dispatch
 
 namespace Runner
 
@@ -73,12 +73,6 @@ private theorem createdSlots (created : create scenario = .ok state) : Slots sta
 
 private theorem journalSlots {rows : MessageRows before.queued action after.queued}
     (safe : Slots after) : Slots (journal before after turn action rows) := safe
-
-private theorem chooseSlots {condition : Prop} [Decidable condition]
-    {selected fallback : State × List Effect}
-    (valid : Slots selected.1) (otherwise : Slots fallback.1) :
-    Slots (if condition then selected else fallback).1 := by
-  split <;> assumption
 
 private theorem accountSlots (safe : Slots state) : Slots (applyAccounting state pending reply).1 := by
   unfold applyAccounting
@@ -157,16 +151,12 @@ private theorem resolveNotificationSlots {id : RequestId} (idle : state.pending 
 private theorem advanceSlots {active : Notification} (idle : state.pending = none)
     (closing : state.closing = none) :
     Slots (advanceNotification state turn active echoChecked).1 := by
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first
-    | exact activeSlots idle closing
-    | exact fenceSlots state state.scenario.owner
-    | exact stopSlots idle _
-    | exact resolveNotificationSlots idle closing
-    | exact abandonStepSlots (activeSlots idle closing)
-    | apply chooseSlots
-    | split
+  apply advanceNotification_preserves state turn active echoChecked Slots (activeSlots idle closing)
+  · exact fenceSlots state state.scenario.owner
+  · exact stopSlots idle _
+  · intro stamped write preview _ _ _ evidence sent
+    have next : Slots sent.state := activeSlots idle closing
+    exact ⟨next, abandonStepSlots next, fun _ => resolveNotificationSlots idle closing⟩
 
 private theorem startLiteralSlots {insertion : String} (idle : state.pending = none) (closing : state.closing = none) :
     Slots (startLiteral state turn frozen insertion).1 := by

@@ -1,3 +1,4 @@
+import Spec.Runner.Message.Dispatch
 import Spec.Runner.Message.Requests
 
 namespace Runner
@@ -218,40 +219,14 @@ private theorem resolvedFrontier {id : RequestId} (safe : Frontier state) :
 
 private theorem advanceFrontier (safe : Frontier state) :
     Frontier (advanceNotification state turn active echoChecked).1 := by
-  have choose {guard : Prop} [Decidable guard] {left right : State}
-      (accepted : Frontier left) (rejected : Frontier right) : Frontier (if guard then left else right) := by
-    split
-    · exact accepted
-    · exact rejected
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first
-    | exact safe.same rfl rfl rfl (Nat.le_refl _)
-    | exact stopFrontier safe
-    | (refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
-       exact safe.same rfl rfl rfl (Nat.le_refl _))
-    | (refine abandonStepFrontier ?_
-       refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
-       exact safe.same rfl rfl rfl (Nat.le_refl _))
-    | (apply resolvedFrontier
-       refine Frontier.request (turn := turn) (operation := .ptyWrite _) (preview := some _) ?_
-       exact safe.same rfl rfl rfl (Nat.le_refl _))
-    | split
-  all_goals
-    rw [apply_ite Prod.fst]
-    apply choose
-    · dsimp only
-      apply abandonStepFrontier
+  apply advanceNotification_preserves state turn active echoChecked Frontier safe
+  · exact safe.same rfl rfl rfl (Nat.le_refl _)
+  · exact stopFrontier safe
+  · intro stamped write preview _ _ _ evidence sent
+    have next : Frontier sent.state := by
       apply Frontier.request
       exact safe.same rfl rfl rfl (Nat.le_refl _)
-    · split
-      · dsimp only
-        apply resolvedFrontier
-        apply Frontier.request
-        exact safe.same rfl rfl rfl (Nat.le_refl _)
-      · dsimp only
-        apply Frontier.request
-        exact safe.same rfl rfl rfl (Nat.le_refl _)
+    exact ⟨next, abandonStepFrontier next, fun _ => resolvedFrontier next⟩
 
 private theorem literalFrontier {insertion : String} (safe : Frontier state) :
     Frontier (startLiteral state turn frozen insertion).1 := by

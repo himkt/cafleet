@@ -1,94 +1,21 @@
+import Spec.Runner.Message.Dispatch
 import Spec.Runner.Message.Identity
 import Spec.Runner.Message.TargetsInbox
 import Spec.Runner.Message.TargetsTransport
 
 namespace Runner.Message.Targets
 
-private theorem chooseLocal {condition : Prop} [Decidable condition]
-    {selected fallback : State × List Effect}
-    (valid : At key selected.1) (otherwise : At key fallback.1) :
-    At key (if condition then selected else fallback).1 := by
-  split <;> assumption
-
 private theorem advanceLocal {active : Notification} (safe : At key state)
     (activeSafe : TargetLocal key active.write.target) :
     At key (advanceNotification state turn active echoChecked).1 := by
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split
-  · exact safe
-  split
-  · split
-    · exact fenceLocal (state := state) (owner := state.scenario.owner) safe
-    · exact safe
-  split
-  · split
-    · exact stopLocal safe activeSafe
-    · exact safe
-  split
+  apply advanceNotification_preserves state turn active echoChecked (At key) safe
   · exact fenceLocal (state := state) (owner := state.scenario.owner) safe
-  ·
-    let echoed := active.echoedPrefix state
-    have echoedWrite {next : Notification} (observed :
-        echoed.bind (fun count => some {active with echoed := count}) = some next) :
-        next.write = active.write := by
-      cases echo : echoed with
-      | none => simp [echo] at observed
-      | some count =>
-        simp [echo] at observed
-        subst next
-        rfl
-    have stampedWrite (next : Notification) :
-        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.previewAttemptStamp}).write =
-          next.write := by
-      split <;> rfl
-    have targetSafe {next : Notification} (same : next.write = active.write) :
-        TargetLocal key next.write.target := by rwa [same]
-    have queued {next : Notification} (same : next.write = active.write) :
-        At key {state with notification := some next} := withNotification safe (targetSafe same)
-    have abandoned {current : State} {write : WriteRequest}
-        {preview : Option (ValidatedPreview current.scenario.owner turn.owner turn.paneLocked)}
-        (prepared : At key current) (legal : RequestLocal key (.ptyWrite write)) :
-        At key (abandonOutstandingStep turn (request current turn (.ptyWrite write) preview).state
-          ((request current turn (.ptyWrite write) preview).id, .ptyWrite write)) :=
-      abandonOutstandingStepLocal (requestLocal (preview := preview) prepared legal) legal
-    repeat' first
-      | exact stopLocal safe (targetSafe rfl)
-      | exact stopLocal safe (targetSafe (echoedWrite (by assumption)))
-      | (apply requestLocal
-         · first
-           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact queued (stampedWrite active)
-           | exact queued (echoedWrite (by assumption))
-           | exact queued rfl
-         · apply literalRequestLocal _ (by assumption)
-           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
-      | (apply resolveNotificationLocal
-         · apply requestLocal
-           · first
-             | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-             | exact queued (stampedWrite active)
-             | exact queued (echoedWrite (by assumption))
-             | exact queued rfl
-           · apply literalRequestLocal _ (by assumption)
-             first | exact activeSafe | exact targetSafe (echoedWrite (by assumption))
-         · first
-           | exact targetSafe ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact targetSafe (stampedWrite active)
-           | exact targetSafe (echoedWrite (by assumption))
-           | exact activeSafe
-         · apply literalRequestLocal _ (by assumption)
-           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
-      | (apply abandoned
-         · first
-           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact queued (stampedWrite active)
-           | exact queued (echoedWrite (by assumption))
-           | exact queued rfl
-         · apply literalRequestLocal _ (by assumption)
-           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
-      | apply chooseLocal
-      | split
+  · exact stopLocal safe activeSafe
+  · intro stamped write preview _ same selected evidence sent
+    have target : TargetLocal key stamped.write.target := by rwa [same]
+    have legal := literalRequestLocal activeSafe selected
+    have next : At key sent.state := requestLocal (withNotification safe target) legal
+    exact ⟨next, abandonOutstandingStepLocal next legal, fun _ => resolveNotificationLocal next target legal⟩
 
 private theorem startLiteralLocal {insertion : String} (safe : At key state)
     (recipient : state.scenario.owner.database = key.database)

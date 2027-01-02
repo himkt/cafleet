@@ -1,3 +1,4 @@
+import Spec.Runner.Message.Dispatch
 import Spec.Runner.Message.Passive
 
 namespace Runner.Passive
@@ -110,78 +111,16 @@ theorem resolveNotificationWrite_passive (safe : Passive recipient state)
       active.effective || (recordWrite state requestId write result).2.possiblyEffective } rfl) different
   · exact stopNotification_passive safe different
 
-private structure Preserved (recipient : Int) (state : State) : Prop where
-  safe : Passive recipient state
-
 theorem advanceNotification_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
     Passive recipient (advanceNotification state turn active echoChecked).1 := by
-  suffices result : Preserved recipient (advanceNotification state turn active echoChecked).1 from result.safe
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split
-  · exact ⟨safe⟩
-  split
-  · split
-    · exact ⟨journal_passive (fenced_passive safe) rfl⟩
-    · exact ⟨safe⟩
-  split
-  · split
-    · exact ⟨stopNotification_passive safe different⟩
-    · exact ⟨safe⟩
-  split
-  · exact ⟨journal_passive (fenced_passive safe) rfl⟩
-  · let echoed := active.echoedPrefix state
-    have echoedReservation {next : Notification} (observed :
-        echoed.bind (fun count => some { active with echoed := count }) = some next) :
-        next.reservation = active.reservation := by
-      cases echo : echoed with
-      | none => simp [echo] at observed
-      | some count =>
-        simp [echo] at observed
-        subst next
-        rfl
-    have stampedReservation (next : Notification) :
-        (if next.attemptedAt.isSome then next else { next with attemptedAt := some turn.previewAttemptStamp }).reservation =
-          next.reservation := by
-      split <;> rfl
-    have other {next : Notification} (same : next.reservation = active.reservation) :
-        next.reservation.recipient ≠ recipient := by rwa [same]
-    let issued (next : Notification) (write : WriteRequest)
-        (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) :=
-      let attemptEvidence := next.attemptedAt.map fun stamp =>
-        (⟨next.reservation, stamp⟩ : Queue.Attempt)
-      request { state with notification := some next, attemptEvidence } turn (.ptyWrite write) (some preview)
-    have offered {next : Notification} {write : WriteRequest} {preview}
-        (foreign : next.reservation.recipient ≠ recipient) :
-        Preserved recipient (issued next write preview).state :=
-      ⟨note_passive (state := state) (next := next) safe foreign⟩
-    have abandoned {next : Notification} {write : WriteRequest} {preview}
-        (foreign : next.reservation.recipient ≠ recipient) :
-        let sent := issued next write preview
-        Preserved recipient (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write)) :=
-      ⟨abandonOutstandingStep_passive (note_passive (state := state) (next := next) safe foreign)⟩
-    have processed {next : Notification} {write : WriteRequest} {preview} {result : WriteResult}
-        (foreign : next.reservation.recipient ≠ recipient) :
-        let sent := issued next write preview
-        Preserved recipient (resolveNotificationWrite sent.state turn next sent.id write result).1 :=
-      ⟨resolveNotificationWrite_passive
-        (note_passive (state := state) (next := next) safe foreign) foreign⟩
-    have branch {condition : Prop} [Decidable condition] {yes no : State × List Effect}
-        (left : Preserved recipient yes.1) (right : Preserved recipient no.1) :
-        Preserved recipient (if condition then yes else no).1 := by
-      split <;> assumption
-    repeat' first
-      | exact ⟨stopNotification_passive safe different⟩
-      | exact ⟨stopNotification_passive safe (other (echoedReservation (by assumption)))⟩
-      | (first | apply offered | apply processed | apply abandoned) <;>
-        first
-        | exact other ((stampedReservation _).trans (echoedReservation (by assumption)))
-        | exact other (stampedReservation active)
-        | exact other (echoedReservation (by assumption))
-        | exact different
-      | apply branch
-      | split
+  apply advanceNotification_preserves state turn active echoChecked (Passive recipient) safe
+  · exact journal_passive (fenced_passive safe) rfl
+  · exact stopNotification_passive safe different
+  · intro stamped write preview reservation _ _ evidence sent
+    have other : stamped.reservation.recipient ≠ recipient := by rwa [reservation]
+    have next : Passive recipient sent.state := note_passive (state := state) (next := stamped) safe other
+    exact ⟨next, abandonOutstandingStep_passive next, fun _ => resolveNotificationWrite_passive next other⟩
 
 private theorem startLiteral_passive {insertion : String} (safe : Passive recipient state)
     (different : frozen.reservation.recipient ≠ recipient) :
