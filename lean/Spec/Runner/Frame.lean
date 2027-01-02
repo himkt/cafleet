@@ -64,44 +64,112 @@ private theorem record_stable (state : State) (id : RequestId) (write : WriteReq
     (result : WriteResult) : Stable state (recordWrite state id write result).1 :=
   ⟨LogExtends.recordWrite state id write result, rfl⟩
 
-theorem applyAccounting_stable (state : State) (pending : Accounting) (response : Response) :
-    Stable state (applyAccounting state pending response).1 := by
-  unfold applyAccounting
-  repeat' first | exact Stable.same rfl rfl rfl | split
-private theorem accountJournal_stable (state : State) (turn : Turn) (pending : Accounting) :
-    let sent := request state turn (.account pending 0)
-    let next := (applyAccounting sent.state pending sent.response).1
-    ∀ rows : MessageRows sent.state.queued (.account pending sent.response) next.queued,
-      Stable state (journal sent.state next turn (.account pending sent.response) rows) := by
-  intro sent next rows
-  exact ((request_stable state turn _).trans (applyAccounting_stable _ pending _)).journal _ _ _
+def isOrdinary : WriteTarget → Bool
+  | .ordinary .. => true
+  | _ => false
 
-theorem completeNotification_stable (state : State) (turn : Turn) (active : Notification)
-    (target : MessageTarget) : Stable state (completeNotification state turn active target).1 := by
+def ordinaryRequests (effects : List Effect) : List (RequestId × WriteRequest) :=
+  (effects.filterMap InputService.writeRequestOfEffect).filter (fun pair => isOrdinary pair.2.target)
+
+def ordinaryWrites (writes : List WriteRecord) : List WriteRecord :=
+  writes.filter (fun record => isOrdinary record.request.target)
+
+theorem ordinaryRequests_append (first second : List Effect) :
+    ordinaryRequests (first ++ second) = ordinaryRequests first ++ ordinaryRequests second := by
+  simp [ordinaryRequests]
+
+theorem ordinaryWrites_append (first second : List WriteRecord) :
+    ordinaryWrites (first ++ second) = ordinaryWrites first ++ ordinaryWrites second := by
+  simp [ordinaryWrites]
+
+def OrdinaryClean (before : State) (output : State × List Effect) : Prop :=
+  ordinaryWrites output.1.writes = ordinaryWrites before.writes ∧ ordinaryRequests output.2 = []
+
+structure Quiet (state : State) (result : State × List Effect) : Prop where
+  stable : Stable state result.1
+  writes : ordinaryWrites result.1.writes = ordinaryWrites state.writes
+  requests : ordinaryRequests result.2 = []
+
+theorem Quiet.clean {state : State} {result : State × List Effect}
+    (quiet : Quiet state result) : OrdinaryClean state result :=
+  ⟨quiet.writes, quiet.requests⟩
+
+theorem Quiet.same {state after : State} {effects : List Effect}
+    (messages : after.messages = state.messages) (writes : after.writes = state.writes)
+    (input : after.input = state.input) (requests : ordinaryRequests effects = []) :
+    Quiet state (after, effects) :=
+  ⟨.same messages writes input, congrArg ordinaryWrites writes, requests⟩
+
+theorem Quiet.append {state middle after : State} {beforeEffects afterEffects : List Effect}
+    (before : Quiet state (middle, beforeEffects)) (following : Quiet middle (after, afterEffects)) :
+    Quiet state (after, beforeEffects ++ afterEffects) :=
+  ⟨before.stable.trans following.stable, following.writes.trans before.writes,
+    by rw [ordinaryRequests_append]; simp [before.requests, following.requests]⟩
+
+theorem Quiet.journal {state after source : State} {effects : List Effect}
+    (quiet : Quiet state (after, effects)) (turn : Turn) (action : MessageAction)
+    {rowEffect : MessageRows source.queued action after.queued} :
+    Quiet state (Runner.journal source after turn action rowEffect, effects) :=
+  ⟨quiet.stable.journal source turn action, quiet.writes, quiet.requests⟩
+
+theorem Quiet.fence (state : State) (turn : Turn) (owner : Lifecycle.Ownership) :
+    let fenced := Runner.fence state owner
+    Quiet state (Runner.journal state fenced.1 turn .fence, fenced.2) := by
+  apply Quiet.journal
+  exact Quiet.same rfl rfl rfl rfl
+
+theorem Quiet.reframe {state after next : State} {effects : List Effect}
+    (quiet : Quiet state (after, effects)) (messages : next.messages = after.messages)
+    (writes : next.writes = after.writes) (input : next.input = after.input) :
+    Quiet state (next, effects) :=
+  ⟨quiet.stable.reframe messages writes input, (congrArg ordinaryWrites writes).trans quiet.writes,
+    quiet.requests⟩
+
+theorem applyAccounting_quiet (state : State) (pending : Accounting) (response : Response) :
+    Quiet state (applyAccounting state pending response) := by
+  unfold applyAccounting
+  repeat' first | exact Quiet.same rfl rfl rfl rfl | split
+
+theorem applyAccounting_stable (state : State) (pending : Accounting) (response : Response) :
+    Stable state (applyAccounting state pending response).1 :=
+  (applyAccounting_quiet state pending response).stable
+
+theorem completeNotification_quiet (state : State) (turn : Turn) (active : Notification)
+    (target : MessageTarget) : Quiet state (completeNotification state turn active target) := by
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let enter := notificationEnterAuthority state active target
   let installed := journal state
     { state with pending := some pending, notification := none, occupied := some { target }, enter }
     turn (.complete pending)
-  have staged : Stable state installed := (Stable.same rfl rfl rfl).journal state turn (.complete pending)
+  let sent := request installed turn (.account pending 0)
+  have installedStable : Stable state installed :=
+    (Stable.same rfl rfl rfl).journal state turn (.complete pending)
+  have staged : Quiet state (sent.state, [sent.effect]) :=
+    ⟨installedStable.trans (request_stable installed turn (.account pending 0)), rfl, rfl⟩
   simp only [completeNotification]
   split
-  · exact staged.trans (accountJournal_stable installed turn pending _)
-  · exact staged
+  · apply Quiet.journal
+    exact staged.append (applyAccounting_quiet sent.state pending sent.response)
+  · apply Quiet.journal
+    exact Quiet.same rfl rfl rfl rfl
 
-set_option maxHeartbeats 1600000 in
-theorem stopNotification_stable (state : State) (turn : Turn) (active : Notification)
-    (unknown : Bool) : Stable state (stopNotification state turn active unknown).1 := by
+theorem completeNotification_stable (state : State) (turn : Turn) (active : Notification)
+    (target : MessageTarget) : Stable state (completeNotification state turn active target).1 :=
+  (completeNotification_quiet state turn active target).stable
+
+theorem stopNotification_quiet (state : State) (turn : Turn) (active : Notification)
+    (unknown : Bool) : Quiet state (stopNotification state turn active unknown) := by
   unfold stopNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  by_cases unowned : (!state.owns turn || turn.shutdown) = true
-  · rw [ite_eq_left unowned]
-    exact Stable.journal (Stable.same rfl rfl rfl) _ _ _
-  rw [ite_eq_right unowned]
+  by_cases retired : (!state.owns turn || turn.shutdown) = true
+  · rw [ite_eq_left retired]
+    exact Quiet.fence _ _ _
+  rw [ite_eq_right retired]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
-    exact Stable.journal (Stable.same rfl rfl rfl) _ _ _
+    apply Quiet.journal
+    exact Quiet.same rfl rfl rfl rfl
   rw [ite_eq_right missing]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   let planned := match attempt with
@@ -110,58 +178,93 @@ theorem stopNotification_stable (state : State) (turn : Turn) (active : Notifica
     | none => (.release state.scenario.owner active.reservation,
         Queue.release state.queued active.reservation)
   let sent := request state turn planned.1
-  have sentStable : Stable state sent.state := request_stable state turn planned.1
-  change Stable state (if sent.response == .processLost then (_ : State × List Effect) else _).1
+  have requested : Quiet state (sent.state, [sent.effect]) := by
+    refine ⟨request_stable state turn planned.1, rfl, ?_⟩
+    unfold sent planned
+    cases attempt <;> rfl
+  change Quiet state (if sent.response == .processLost then (_ : State × List Effect) else _)
   split
-  · apply Stable.journal
-    exact sentStable.reframe rfl rfl rfl
-  have occupiedStable (next : State) (stable : Stable state next) :
-      Stable state (if unknown || active.effective then
+  · apply Quiet.journal
+    exact requested.reframe rfl rfl rfl
+  have retained (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
+      Quiet state ((if unknown || active.effective then
         match active.write.target with
-        | .message target => { next with occupied := some { target }, enter := none }
+        | .message target => { next with occupied := some {target}, enter := none }
         | _ => next
-        else next) := by
+        else next), sent.effect :: recorded) := by
     split
-    · cases active.write.target <;> exact stable.reframe rfl rfl rfl
-    · exact stable
-  have finish (next : State) (recorded : List Effect) (stable : Stable state next) :
-      Stable state (match closeInterrupted active.write turn.now unknown with
+    · cases active.write.target <;> exact quiet.reframe rfl rfl rfl
+    · exact quiet
+  have finish (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
+      Quiet state (match closeInterrupted active.write turn.now unknown with
         | .ok closing => ({ next with closing }, sent.effect :: recorded)
-        | .error cause =>
-          (journalCrash next { next with status := .completed 1 } turn,
-            sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
+        | .error cause => (journalCrash next { next with status := .completed 1 } turn,
+            sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])) := by
     split
-    · exact stable.reframe rfl rfl rfl
-    · unfold journalCrash
-      apply Stable.journal
-      exact stable.reframe rfl rfl rfl
+    · exact quiet.reframe rfl rfl rfl
+    · apply Quiet.journal
+      apply Quiet.append quiet
+      exact Quiet.same rfl rfl rfl rfl
   apply finish
-  apply occupiedStable
-  apply Stable.journal
+  apply retained
+  apply Quiet.journal
   repeat' first
-    | exact sentStable.reframe rfl rfl rfl
-    | (have base := sentStable; simp only [sent, planned, attempt, *] at base
-       exact base.reframe rfl rfl rfl)
+    | (apply Quiet.append requested
+       exact Quiet.same rfl rfl rfl rfl)
     | split
+
+theorem stopNotification_stable (state : State) (turn : Turn) (active : Notification)
+    (unknown : Bool) : Stable state (stopNotification state turn active unknown).1 :=
+  (stopNotification_quiet state turn active unknown).stable
+
+private def NotificationWriteFrame (state : State) (write : WriteRequest)
+    (output : State × List Effect) : Prop :=
+  Stable state output.1 ∧ (isOrdinary write.target = false → OrdinaryClean state output)
+
+set_option maxHeartbeats 1600000 in
+private theorem resolveNotificationWrite_frame (state : State) (turn : Turn)
+    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
+    NotificationWriteFrame state write (resolveNotificationWrite state turn active id write result) := by
+  let logged := recordWrite state id write result
+  let written (notification : Notification) :=
+    journal state { logged.1 with notification := some notification } turn (.write logged.2)
+  have recorded (notification : Notification) {output : State × List Effect}
+      (following : Quiet (written notification) output) :
+      NotificationWriteFrame state write output := by
+    have stable : Stable state (written notification) :=
+      ((record_stable state id write result).reframe
+        (after := { logged.1 with notification := some notification }) rfl rfl rfl).journal state turn _
+    refine ⟨stable.trans following.stable, fun nonordinary => ⟨?_, following.requests⟩⟩
+    rw [following.writes]
+    change ordinaryWrites logged.1.writes = _
+    simp [logged, recordWrite, ordinaryWrites, nonordinary]
+  unfold resolveNotificationWrite
+  dsimp only
+  split
+  · rename_i next _
+    exact recorded { active with write := next, effective := active.effective || logged.2.possiblyEffective }
+      (Quiet.same rfl rfl rfl rfl)
+  · rename_i next _
+    let advanced := { active with write := next, effective := true }
+    split
+    · exact recorded advanced (completeNotification_quiet (written advanced) turn advanced _)
+    · exact recorded advanced (Quiet.same rfl rfl rfl rfl)
+  · let interrupted := { active with effective := active.effective || logged.2.possiblyEffective }
+    exact recorded interrupted (stopNotification_quiet (written interrupted) turn interrupted _)
+  · have stopped := stopNotification_quiet state turn active true
+    exact ⟨stopped.stable, fun _ => ⟨stopped.writes, stopped.requests⟩⟩
 
 theorem resolveNotificationWrite_stable (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
-    Stable state (resolveNotificationWrite state turn active id write result).1 := by
-  delta resolveNotificationWrite
-  dsimp only [recordWrite]
-  split
-  · apply Stable.journal
-    exact (record_stable state id write result).reframe rfl rfl rfl
-  · split
-    · apply Stable.trans _ (completeNotification_stable _ _ _ _)
-      apply Stable.journal
-      exact (record_stable state id write result).reframe rfl rfl rfl
-    · apply Stable.journal
-      exact (record_stable state id write result).reframe rfl rfl rfl
-  · apply Stable.trans _ (stopNotification_stable _ _ _ _)
-    apply Stable.journal
-    exact (record_stable state id write result).reframe rfl rfl rfl
-  · exact stopNotification_stable _ _ _ _
+    Stable state (resolveNotificationWrite state turn active id write result).1 :=
+  (resolveNotificationWrite_frame state turn active id write result).1
+
+theorem resolveNotificationWrite_quiet (state : State) (turn : Turn)
+    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
+    (safe : isOrdinary write.target = false) :
+    Quiet state (resolveNotificationWrite state turn active id write result) :=
+  let frame := resolveNotificationWrite_frame state turn active id write result
+  ⟨frame.1, (frame.2 safe).1, (frame.2 safe).2⟩
 
 private theorem resolveClosing_stable (state : State) (turn : Turn) (closing : Closing)
     (id : RequestId) (write : WriteRequest) (result : WriteResult) :
@@ -302,44 +405,19 @@ theorem serviceHousekeeping_input (state : State) (turn : Turn) :
     | exact Or.inr (Or.inr ⟨by assumption, rfl⟩)
     | split
 
-theorem prepareTransport_logs (state : State) (turn : Turn) :
-    LogExtends state (prepareTransport state turn).1 := by
-  unfold prepareTransport
-  dsimp only
-  by_cases lost : (reopen state turn).1.processLost = true
-  · rw [ite_eq_left lost]
-    exact reopen_logs state turn
-  rw [ite_eq_right lost]
-  let opened := (reopen state turn).1
-  let handled := (serviceHousekeeping opened turn).1
-  let entered := (ingest handled turn).1
-  let initial := if observedLost entered turn then
-    { entered with input := InputService.retire entered.input } else entered
-  have first : LogExtends state initial := by
-    have prefixLog := (reopen_logs state turn).trans (housekeeping_logs opened turn)
-    apply prefixLog.trans
-    dsimp only [initial]
-    split <;> exact LogExtends.same rfl rfl
-  have insertions := fold_stable turn.inserts (fun next row => insertMessage next turn row)
-    (fun next row => insertMessage_stable next turn row) (initial, [])
-  have replies := fold_stable turn.replies (fun next reply => lateReply next turn reply state.pending.isNone)
-    (fun next reply => lateReply_stable next turn reply state.pending.isNone)
-    ((turn.inserts.foldl (fun acc row =>
-      let sent := insertMessage acc.1 turn row
-      (sent.1, acc.2 ++ sent.2)) (initial, [])).1, [])
-  exact (first.trans insertions.1).trans replies.1
-
-theorem prepareTransport_input (state : State) (turn : Turn) :
-    (prepareTransport state turn).1.input =
+private theorem prepareTransport_frame (state : State) (turn : Turn) :
+    LogExtends state (prepareTransport state turn).1 ∧
+    ((prepareTransport state turn).1.input =
       let opened := (reopen state turn).1
       let handled := (serviceHousekeeping opened turn).1
       let entered := (ingest handled turn).1
       if opened.processLost then opened.input
-      else if observedLost entered turn then InputService.retire handled.input else handled.input := by
+      else if observedLost entered turn then InputService.retire handled.input else handled.input) := by
   unfold prepareTransport
   dsimp only
   by_cases lost : (reopen state turn).1.processLost = true
   · rw [ite_eq_left lost, ite_eq_left lost]
+    exact ⟨reopen_logs state turn, rfl⟩
   rw [ite_eq_right lost, ite_eq_right lost]
   let opened := (reopen state turn).1
   let handled := (serviceHousekeeping opened turn).1
@@ -353,10 +431,28 @@ theorem prepareTransport_input (state : State) (turn : Turn) :
     (fun next row => insertMessage_stable next turn row) (initial, [])
   have replies := fold_stable turn.replies (fun next reply => lateReply next turn reply state.pending.isNone)
     (fun next reply => lateReply_stable next turn reply state.pending.isNone) (inserted.1, [])
-  change _ = (if observedLost entered turn then InputService.retire handled.input else handled.input)
-  rw [replies.2, insertions.2]
-  dsimp only [initial]
+  have folded := insertions.trans replies
+  have prefixLog := (reopen_logs state turn).trans (housekeeping_logs opened turn)
+  have first : LogExtends state initial := by
+    apply prefixLog.trans
+    unfold initial
+    split <;> exact LogExtends.same rfl rfl
+  refine ⟨first.trans folded.1, folded.2.trans ?_⟩
+  unfold initial
   split <;> rfl
+
+theorem prepareTransport_logs (state : State) (turn : Turn) :
+    LogExtends state (prepareTransport state turn).1 :=
+  (prepareTransport_frame state turn).1
+
+theorem prepareTransport_input (state : State) (turn : Turn) :
+    (prepareTransport state turn).1.input =
+      let opened := (reopen state turn).1
+      let handled := (serviceHousekeeping opened turn).1
+      let entered := (ingest handled turn).1
+      if opened.processLost then opened.input
+      else if observedLost entered turn then InputService.retire handled.input else handled.input :=
+  (prepareTransport_frame state turn).2
 
 theorem finishProcessLoss_input (state : State) (turn : Turn) :
     (finishProcessLoss state turn).input = InputService.retire state.input :=
@@ -525,24 +621,6 @@ theorem serviceOrdinary_logs (state : State) (turn : Turn) (editor : Editor.Insp
     | ok product =>
       obtain ⟨input, effects, writes⟩ := product
       exact ⟨[], writes, by simp [serviceOrdinary, blocked, observed], by simp [serviceOrdinary, blocked, observed]⟩
-
-def isOrdinary : WriteTarget → Bool
-  | .ordinary .. => true
-  | _ => false
-
-def ordinaryRequests (effects : List Effect) : List (RequestId × WriteRequest) :=
-  (effects.filterMap InputService.writeRequestOfEffect).filter (fun pair => isOrdinary pair.2.target)
-
-def ordinaryWrites (writes : List WriteRecord) : List WriteRecord :=
-  writes.filter (fun record => isOrdinary record.request.target)
-
-theorem ordinaryRequests_append (first second : List Effect) :
-    ordinaryRequests (first ++ second) = ordinaryRequests first ++ ordinaryRequests second := by
-  simp [ordinaryRequests]
-
-theorem ordinaryWrites_append (first second : List WriteRecord) :
-    ordinaryWrites (first ++ second) = ordinaryWrites first ++ ordinaryWrites second := by
-  simp [ordinaryWrites]
 
 private theorem ptyEffect {effect : Effect} {id : RequestId} {write : WriteRequest}
     (emits : InputService.writeRequestOfEffect effect = some (id, write)) :

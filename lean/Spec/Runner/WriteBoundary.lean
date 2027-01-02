@@ -169,8 +169,10 @@ theorem consume_clears_drain {state next : State} {turn : Turn} {due : Due} {id 
 
 theorem consume_once {state next : State} {turn : Turn} {due : Due} {id : RequestId}
     {write : WriteRequest} {anchor : Anchor} {evidence : Evidence}
-    (accepted : consume state turn due id write anchor evidence = .ok next) :
-    consume next turn due id write anchor evidence = .error .staleDrain := by
+    (accepted : consume state turn due id write anchor evidence = .ok next)
+    (nextTurn : Turn) (nextDue : Due) (nextId : RequestId) (nextWrite : WriteRequest)
+    (nextAnchor : Anchor) (nextEvidence : Evidence) :
+    consume next nextTurn nextDue nextId nextWrite nextAnchor nextEvidence = .error .staleDrain := by
   have cleared := consume_clears_drain accepted
   unfold consume validate
   rw [cleared]

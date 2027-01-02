@@ -52,9 +52,7 @@ private def withResponse (turn : Turn) (response : Response) : Turn :=
   { turn with replies := turn.replies.map fun reply => { reply with response } }
 
 private def rejected (label : String) (state : State) (turn : Turn) : IO Unit :=
-  match Runner.evaluate state turn with
-  | .error cause => expectExact label cause "inadmissible runner turn"
-  | .ok (_, effects) => throw <| IO.userError s!"{label}: runner accepted {repr effects}"
+  expectFailure label (Runner.evaluate state turn) "inadmissible runner turn"
 
 private def observedFrame (state : State) (turn : Turn) (now : Nat) (frame : List UInt8) : Turn :=
   let (terminal, _) := Terminal.feed state.terminal ⟨frame.toArray⟩
@@ -158,39 +156,33 @@ private def expiredHeadRequest (entry : InputService.Entry) : Request :=
   .receipt (.deferred entry.identity (.settle .ready)
     { entry.metadata with method := none, reason := some "delivery_budget_exhausted" } 1000)
 
-private def checkFinalizationFailure : IO Unit := do
+private def checkFinalization : IO Unit := do
   let before ← prefixState "expired FIFO head" atDeadline 4
   let attempt ← fixtureItem atDeadline.turns 4
   let after ← fixtureItem atDeadline.turns 5
   let entry ← fixtureItem before.input.entries 0
-  let operation := expiredHeadRequest entry
-  let failure := { attempt with replies := [⟨⟨before.requestChannel, before.occurrence⟩, operation, .storage .failed⟩] }
-  let (next, effects) ← succeed "permanent finalization failure" (Runner.evaluate before failure)
-  expectExact "failed finalization still issued the bounded transaction" (requests effects) [operation]
-  expectExact "permanent finalization failure fences immediately" (headFenced next) true
-  expectExact "permanent finalization failure preserves both durable receipts" next.input.receipts before.input.receipts
-  let (_, effects) ← succeed "turn after permanent failure" (Runner.evaluate next { after with replies := [] })
-  expectExact "permanent finalization failure issues no following reread" (requests effects) []
-
-private def checkFinalizationRetry : IO Unit := do
-  let before ← prefixState "expired FIFO head" atDeadline 4
-  let attempt ← fixtureItem atDeadline.turns 4
-  let entry ← fixtureItem before.input.entries 0
   let request := expiredHeadRequest entry
-  for (label, failure) in [("contention", TransactionResult.contention), ("rolled-back finalization", .rolledBack)] do
-    let (next, _) ← evaluate label before { attempt with
+  for (label, failure, fenced) in [
+      ("permanent finalization failure", TransactionResult.failed, true),
+      ("contention", .contention, false), ("rolled-back finalization", .rolledBack, false)] do
+    let (next, effects) ← evaluate label before { attempt with
       replies := [⟨⟨before.requestChannel, before.occurrence⟩, request, .storage failure⟩] }
     expectExact s!"{label}: preserve the durable receipts" next.input.receipts before.input.receipts
-    expectExact s!"{label}: leave the runner unfenced" (headFenced next) false
-    let blocked : Turn := { attempt with
-      now := attempt.now + 99, replies := [], drainedAt := none, drainAcquiredAt := none, drain := none }
-    let (waiting, early) ← evaluate label next blocked
-    expectExact s!"{label}: finalization cannot retry at 99 ms" (requests early) []
-    let (_, due) ← evaluate label waiting { blocked with
-      now := attempt.now + 100
-      replies := [⟨⟨waiting.requestChannel, waiting.occurrence⟩, request, .storage .committed⟩] }
-    expectExact s!"{label}: retry at 100 ms with one second despite the blocked drain" (requests due) [request]
-    expectExact s!"{label}: finalization retry sends no PTY bytes" (writes due) []
+    expectExact s!"{label}: immediate fence status" (headFenced next) fenced
+    if fenced then
+      expectExact "failed finalization still issued the bounded transaction" (requests effects) [request]
+      let (_, effects) ← evaluate "turn after permanent failure" next { after with replies := [] }
+      expectExact "permanent finalization failure issues no following reread" (requests effects) []
+    else
+      let blocked : Turn := { attempt with
+        now := attempt.now + 99, replies := [], drainedAt := none, drainAcquiredAt := none, drain := none }
+      let (waiting, early) ← evaluate label next blocked
+      expectExact s!"{label}: finalization cannot retry at 99 ms" (requests early) []
+      let (_, due) ← evaluate label waiting { blocked with
+        now := attempt.now + 100
+        replies := [⟨⟨waiting.requestChannel, waiting.occurrence⟩, request, .storage .committed⟩] }
+      expectExact s!"{label}: retry at 100 ms with one second despite the blocked drain" (requests due) [request]
+      expectExact s!"{label}: finalization retry sends no PTY bytes" (writes due) []
 
 private def checkLostRecord (label : String) (branch : Branch) (expected : Input.Row) : IO Unit := do
   let before ← prefixState label branch (branch.turns.length - 1)
@@ -742,19 +734,16 @@ private def checkNativeSubmittedQuery : IO Unit := do
   let receipt ← fixtureItem submitted.input.receipts 0
   expectExact "native query fixture retains the selected in-progress receipt"
     (receipt.row, receipt.metadata) (.inProgress, { method := some .profile })
-  let queried ← queryResult "native after complete Enter" submitted receipt 1004 receipt.metadata
-  let .present actual stage _ := queried
-    | throw <| IO.userError s!"expected the in-progress native receipt, got {repr queried}"
-  expectExact "query returns the same durable native receipt" actual receipt
-  expectExact "accepted native Enter is observable before accepted bookkeeping" stage .submitted
   let record ← fixtureItem nativeSubmission.turns 5
   let (failed, _) ← evaluate "accepted bookkeeping fails after complete Enter" submitted
     (withResponse record (.storage .failed))
-  let afterFailure ← queryResult "native after a failed accepted record" failed receipt (record.now + 1) receipt.metadata
-  let .present actual stage _ := afterFailure
-    | throw <| IO.userError s!"expected the retained native receipt after bookkeeping failure, got {repr afterFailure}"
-  expectExact "failed accepted bookkeeping preserves the same in-progress receipt" actual receipt
-  expectExact "failed accepted bookkeeping preserves the submitted stage" stage .submitted
+  for (label, state, now) in [("native after complete Enter", submitted, 1004),
+      ("native after a failed accepted record", failed, record.now + 1)] do
+    let result ← queryResult label state receipt now receipt.metadata
+    let .present actual stage _ := result
+      | throw <| IO.userError s!"{label}: expected the in-progress native receipt, got {repr result}"
+    expectExact s!"{label}: query retains the durable receipt and submitted stage"
+      (actual, stage) (receipt, .submitted)
 
 private def checkMalformedReceiptQuery : IO Unit := do
   let accepted ← prefixState "accepted native metadata" nativeSubmission 6
@@ -1238,8 +1227,7 @@ private def checkVerifiedCommitCutoff : IO Unit := do
 #eval checkReceiptMetadata
 #eval checkSupersedingMenu
 #eval checkBeginRereads
-#eval checkFinalizationFailure
-#eval checkFinalizationRetry
+#eval checkFinalization
 #eval checkLostRecord "accepted record lost reply" (identityReuse .held) .accepted
 #eval do checkLostRecord "uncertain record lost reply" (← interruptedNative) .uncertain
 #eval checkFatalDrain

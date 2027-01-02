@@ -40,6 +40,15 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ (body : ControlFrame.Fields),
       ControlFrame.encodeFrame (.obj (("protocol_version", .num ⟨2, 0⟩) :: body)) =
         .error "control frame requires integer protocol_version 3"))
+  checkTheorem `Runtime.spawnChildRequiresStart (← `(
+    ∀ {scenario : Runtime.Scenario} {before after : Runtime.State} {turn : Runtime.Turn}
+        {effects : List Runtime.Effect} {argv : List String} {cwd : String}
+        {environment : List (String × String)},
+      Runtime.step scenario before turn = .ok (after, effects) →
+      Runtime.Effect.spawnChild argv cwd environment ∈ effects →
+      ∃ pending : Runtime.CreationState, before.phase = .creating pending ∧ pending.phase = .startSent ∧
+        pending.pane.isSome = true ∧ pending.startBytes.isSome = true ∧
+        pending.childSpec = some (argv, cwd, environment)))
   checkTheorem `Runtime.rejectsChangedEffects (← `(
     ∀ {scenario : Runtime.Scenario} {state : Runtime.State} {turns : List Runtime.Turn}
       {observed altered : Runtime.Observation},
@@ -66,6 +75,11 @@ run_cmd Elab.Command.liftTermElabM do
         Runner.WriteBoundary.ValidatedIssues turn (Runner.WriteBoundary.issued before turn) receipts))
 
 run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Layout.chooseSlot_fresh (← `(
+    ∀ {fleet : Int} {last : Nat} {mux : Layout.Multiplexer} {error : Type}
+        {windows : List (Except error Layout.Window)} {ordinal : Nat} {name : String} {side : Layout.Side},
+      Layout.chooseSlot fleet last mux windows = .ok (.newWindow ordinal name side) →
+      ordinal = last + 1 ∧ ∀ window, Except.ok window ∈ windows → window.ordinal < ordinal))
   checkTheorem `Layout.admission (← `(
     ∀ (height count slot : Nat), 0 < count →
       ((count ≤ 8 ∧ height / count ≥ slot) ↔ (count ≤ 8 ∧ count * slot ≤ height))))
@@ -219,13 +233,6 @@ run_cmd Elab.Command.liftTermElabM do
       (observed : Runner.Observation),
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
         (.runner observed) ↔ Runner.Checked.Accepts invocation start turns observed))
-  checkTheorem `Conformance.runner_check_iff (← `(
-    ∀ (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Runner.Checked.Turn)
-      (observed : Runner.Observation),
-      Runner.Checked.Reachable start →
-      (Runner.Checked.check invocation start turns observed = .ok () ↔
-        Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
-          (.runner observed))))
   checkTheorem `Conformance.runner_history (← `(
     ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Runner.Checked.Turn}
       {observed : Runner.Observation},
@@ -234,13 +241,19 @@ run_cmd Elab.Command.liftTermElabM do
       ∃ final, Runner.Trace start.runner (turns.map Prod.fst) observed.effects final ∧
         (∃ prior effects, Runner.Reachable prior effects final) ∧
         observed.visible = final.visible ∧ observed.status = final.status))
-  checkTheorem `Conformance.runner_rejects_changed_effects (← `(
+  checkTheorem `Conformance.runner_unique (← `(
     ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Runner.Checked.Turn}
-      {observed altered : Runner.Observation},
+        {observed other : Runner.Observation},
       Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
-        (.runner observed) → altered.effects ≠ observed.effects →
-      ¬ Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
-        (.runner altered)))
+        (.runner observed) →
+      Conformance.Accepts (.runner invocation) (.runner start) (turns.map Conformance.Turn.runner)
+        (.runner other) → observed = other))
+  checkTheorem `Conformance.runner_attempts (← `(
+    ∀ {invocation : Runner.Scenario} {start : Runner.Checked.State} {turns : List Conformance.Turn}
+        {observed : Runner.Observation},
+      Conformance.Accepts (.runner invocation) (.runner start) turns (.runner observed) →
+      (∀ key id, 0 < id → Runner.countAttempts (Runner.messageTarget key id) observed.visible.writes ≤ 1) ∧
+      (∀ key : Runner.OperationKey, Runner.countAttempts key.matchesInput observed.visible.writes ≤ 1)))
   checkTheorem `Runner.step_exists (← `(
     ∀ (state : Runner.State) (turn : Runner.Turn),
       Runner.Admissible state turn → ∃ next effects, Runner.step state turn effects next))
@@ -254,16 +267,6 @@ run_cmd Elab.Command.liftTermElabM do
       turn.shutdown = false →
       ∃ next rest,
         Runner.servicePending state turn due = (next, .request state.nextId (.account pending 0) :: rest)))
-  checkTheorem `Runner.pending_accounting_evaluate (← `(
-    ∀ {effects : List Runner.Effect} {next : Runner.State}
-      (state : Runner.State) (turn : Runner.Turn) (pending : Runner.Accounting),
-      state.pending = some pending → (Runner.entryDue state turn).regular = true →
-      turn.owner = .verified state.scenario.owner → pending.owner = state.scenario.owner →
-      state.fenced = false → state.status = .running → turn.shutdown = false →
-      (Runner.prepareTransport state turn).1.processLost = false →
-      (Runner.prepareInbox (Runner.prepareTransport state turn).1 turn).state.processLost = false →
-      Runner.step state turn effects next →
-      ∃ id, Runner.Effect.request id (.account pending 0) ∈ effects))
   checkTheorem `Runner.pending_accounting_exact (← `(
     ∀ {effects : List Runner.Effect} {next : Runner.State}
       (state : Runner.State) (turn : Runner.Turn) (pending : Runner.Accounting),
@@ -284,25 +287,52 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.verify_at_cutoff (← `(
     ∀ (verification : Verification) (acquiredAt outputSeq : Nat) (comparison : ComposerComparison),
       verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed))
-  checkTheorem `Runner.submit_margin_boundary (← `(
-    ∀ (now : Nat),
-      submitHasMargin now (now + 2250) = true ∧ submitHasMargin now (now + 2249) = false))
+  checkTheorem `Runner.transportDrainReady_resize (← `(
+    ∀ {state : State} {turn : Turn}, transportDrainReady state turn = true →
+      turn.resizePending = false ∧ (0 < state.resizeSeq → state.resizeSeq < state.childOutputWatermark)))
+  checkTheorem `Runner.VerifiedSubmit.submit_request_exact (← `(
+    ∀ (active : ActiveWrite) (now : Nat) (comparison : ComposerComparison)
+        (locked : Bool) (keys : List UInt8) (write : WriteRequest),
+      submitRequest active now comparison locked keys = some write ↔
+        active.offset = active.literal.bytes.length ∧ 0 < active.offset ∧ locked = true ∧
+        comparison = .complete ∧ now + 2250 ≤ active.deadline ∧ keys.isEmpty = false ∧
+        write = ⟨active.target, .submit, active.attempt, 0, keys⟩))
+  checkTheorem `Runner.VerifiedSubmit.accepts_fresh (← `(
+    ∀ (saved : Verification) (acquired now output : Nat)
+        (comparison : ComposerComparison) (editor : Option BareEditor),
+      verifySubmit saved acquired now output comparison editor = .accepted ↔
+        acquired ≤ now ∧ now < saved.cutoff ∧ saved.submittedSeq < output ∧
+        (comparison = .suggestion ∨ comparison = .bare ∧ editor = saved.bareEditor ∧
+          ∃ first, saved.firstBare = some first ∧ first + 50 ≤ now)))
+  checkTheorem `Runner.VerifiedSubmit.retained_clears (← `(
+    ∀ (saved : Verification) (acquired now output : Nat) (editor : Option BareEditor),
+      now < saved.cutoff → verifySubmit saved acquired now output .retained editor =
+        .wait { saved with firstBare := none, bareEditor := none }))
 
+open Detector in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Detector.submit_at_reserve (← `(
-    ∀ (now : Nat), Detector.maySubmit now (now + 2250) true = true))
-  checkTheorem `Detector.submit_below_reserve (← `(
-    ∀ (now expiry : Nat), expiry < now + 2250 → Detector.maySubmit now expiry true = false))
+  checkTheorem `Detector.maySubmit_exact (← `(
+    ∀ (now expiry : Nat) (matchesDraft : Bool),
+      maySubmit now expiry matchesDraft = true ↔ matchesDraft = true ∧ now + 2250 ≤ expiry))
+  checkTheorem `Detector.verifySubmission_fresh (← `(
+    ∀ (cutoff : Nat) (state : Verification) (sample : VerificationSample), state.accepted = false →
+      ((verifySubmission cutoff state sample).accepted = true ↔
+        sample.healthy = true ∧ sample.afterSubmitOutput = true ∧
+        sample.acquiredAt ≤ sample.evaluatedAt ∧ sample.evaluatedAt < cutoff ∧
+        sample.retention = .clear ∧
+        (sample.newMeasuredInteraction = true ∨ sample.blocking = false ∧
+          (sample.suggestion = true ∨ sample.bare = true ∧
+            ∃ first, state.clearedAt = some first ∧ first + 50 ≤ sample.evaluatedAt)))))
 
 open Permission in
 run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Permission.atMostOneAttempt (← `(
-    ∀ {source : State} {actions effects} {target : State},
-      Trace source actions effects target → attemptCount source.consumed effects ≤ 1))
-  checkTheorem `Permission.afterProgress (← `(
-    ∀ {source : State} {actions effects} {target : State},
-      Trace source actions effects target → source.consumed = true →
-      target.consumed = true ∧ attemptCount source.consumed effects = 0))
+    ∀ {association : Association} {actions effects} {target : State},
+      Trace (initial association) actions effects target →
+      let starts := effects.flatten.countP fun effect => match effect with
+        | .recorded request (.positive _) | .recorded request .unknownWrite => request.index == 0
+        | _ => false
+      starts = target.consumed.toNat ∧ starts ≤ 1))
   checkTheorem `Permission.replay_trace (← `(
     ∀ (source : State) (actions : List Action),
       Trace source actions (replay source actions).2 (replay source actions).1))
@@ -328,26 +358,6 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {attempt : Attempt} (state : State) (request : WriteRequest) (result : Result),
       state.attempt = some attempt → attempt.pending ≠ some request →
       step state (.complete request result) = (state, [.error "permission syscall request mismatch"])))
-  checkTheorem `Permission.pairedFocusGate (← `(
-    let allowed := (replay (initial Check.association) Check.matchingFocus).2
-    let rejected := (replay (initial Check.association) Check.mismatchedFocus).2
-    Check.requestBytes allowed = [[104], [13]] ∧ Check.replies allowed = [(.accepted, .submitted, none)] ∧
-    Check.requestBytes rejected = [[104]] ∧
-      Check.replies rejected = [(.uncertain, .«partial», some "write_failed")]))
-  checkTheorem `Permission.pairedZeroRetry (← `(
-    let allowed := (replay (initial Check.association) Check.freshRetry).2
-    let rejected := (replay (initial Check.association) Check.invalidatedRetry).2
-    Check.requestBytes allowed = [[121], [13], [13]] ∧
-    Check.replies allowed = [(.accepted, .submitted, none)] ∧ Check.requestBytes rejected = [[121], [13]] ∧
-    Check.replies rejected = [(.uncertain, .«partial», some "manual_input")] ∧
-    allowed.flatten.flatMap Effect.acceptedBytes = [121, 13] ∧
-    rejected.flatten.flatMap Effect.acceptedBytes = [121] ∧
-    attemptCount false allowed = 1 ∧ attemptCount false rejected = 1))
-  checkTheorem `Permission.unknownWriteCounts (← `(
-    let effects := (replay (initial Check.association) Check.unknownThenRepeat).2
-    Check.requestBytes effects = [[121]] ∧ attemptCount false effects = 1 ∧ Check.replies effects =
-      [(.uncertain, .unknown, some "write_failed"),
-       (.rejected, .zeroBytes, some "an answer was already sent for this episode")]))
 
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
@@ -395,22 +405,6 @@ run_cmd Elab.Command.liftTermElabM do
       (∀ entry ∈ state.entries, entry.key = key → entry.current.row = .settled disposition) →
       write.target = .ordinary key inputId → Effect.request id (.ptyWrite write) ∉ effects))
 
-open Runner in
-run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.VerifiedSubmit.complete_margin (← `(
-    ∀ (active : ActiveWrite) (now : Nat) (keys : List UInt8),
-      active.offset = active.literal.bytes.length → 0 < active.offset → keys.isEmpty = false →
-      submitRequest { active with deadline := now + 2250 } now .complete true keys =
-        some ⟨active.target, .submit, active.attempt, 0, keys⟩ ∧
-      submitRequest { active with deadline := now + 2249 } now .complete true keys = none))
-  checkTheorem `Runner.VerifiedSubmit.bare_corroboration (← `(
-    ∀ (cutoff first submittedSeq outputSeq : Nat), first + 50 < cutoff → submittedSeq < outputSeq →
-      let saved : Verification := { cutoff, submittedSeq, firstBare := some first }
-      verifySubmit saved (first + 49) (first + 49) outputSeq .bare = .wait saved ∧
-      verifySubmit saved (first + 50) (first + 50) outputSeq .bare = .accepted ∧
-      verifySubmit saved (first + 49) (first + 49) outputSeq .retained =
-        .wait { saved with firstBare := none }))
-
 open Runner Runner.DeferredWitness in
 run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.DeferredWitness.initial_reachable (← `(
@@ -451,95 +445,11 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state →
       ∀ entry ∈ state.messages, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = state.recipientKey))
-  checkTheorem `Runner.Reachable.message_writes_local (← `(
+  checkTheorem `Runner.Reachable.message_writes_recipient (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state →
       ∀ record ∈ state.writes, ∀ target, record.request.target = .message target →
-      target.key.database = state.scenario.owner.database))
-  checkTheorem `Runner.Reachable.foreign_advance (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {before : State}
-      {turn : Turn} {emitted : List Effect} {after : State},
-      ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
-      projection.key.database ≠ before.scenario.owner.database → projection.Advance before after))
-  checkTheorem `Runner.Reachable.inactive_advance (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {before : State}
-      {turn : Turn} {emitted : List Effect} {after : State},
-      ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
-      projection.key.database = before.scenario.owner.database →
-      before.scenario.recipient ≠ projection.key.recipient → projection.Advance before after))
-  checkTheorem `Runner.message_count_append (← `(
-    ∀ (key : RecipientKey) (id : Int) (before : List WriteRecord) (record : WriteRecord),
-      countAttempts (messageTarget key id) (before ++ [record]) =
-        countAttempts (messageTarget key id) before +
-          (if firstMessageEffect key before record = some id then 1 else 0)))
-  checkTheorem `Runner.messaging_projection (← `(
-    ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
-      MessageJournal key history view records → Messaging.Reachable key.recipient.toNat history view.rows view.live))
-  checkTheorem `Runner.messaging_attempt_count (← `(
-    ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
-      MessageJournal key history view records → ∀ (id : Int), 0 < id →
-      countAttempts (messageTarget key id) records = Messaging.attempts id.toNat history))
-  checkTheorem `Runner.at_most_one_message_attempt (← `(
-    ∀ {key : RecipientKey} {history : List Messaging.Event} {view : MessageView} {records : List WriteRecord},
-      MessageJournal key history view records → ∀ (id : Int), 0 < id →
-      countAttempts (messageTarget key id) records ≤ 1))
-  checkTheorem `Runner.insertMessage_projects (← `(
-    ∀ (projection : MessageProjection) (state : State) (turn : Turn) (row : Storage.MessageRow),
-      projection.key.database = state.scenario.owner.database →
-      let next := (insertMessage state turn row).1
-      ∃ event, MessageMove projection.key (projection.view state) state.writes event
-        (projection.view next) state.writes))
-  checkTheorem `Runner.MessageProjection.events_append (← `(
-    ∀ (projection : MessageProjection) (before after : State) (messages : List MessageMicrostep),
-      after.messages = before.messages ++ messages →
-      projection.events after = messages.reverse.filterMap projection.eventsAt ++ projection.events before))
-  checkTheorem `Runner.journal_advance (← `(
-    ∀ (projection : MessageProjection) (before after : State) (turn : Turn)
-        (action : MessageAction) (rowEffect : MessageRows before.queued action after.queued),
-      after.messages = before.messages →
-      MessageMove projection.key (projection.view before) before.writes
-        (projection.eventsAt (messageMicrostep before after turn action rowEffect)) (projection.view after) after.writes →
-      projection.Advance before (journal before after turn action rowEffect)))
-  checkTheorem `Runner.crashJournal_advance (← `(
-    ∀ (projection : MessageProjection) (before after : State) (turn : Turn),
-      projection.key.database = before.scenario.owner.database →
-      after.scenario = before.scenario → ∀ (sameQueue : after.queued = before.queued),
-      after.messages = before.messages → after.writes = before.writes → after.messagePhase = .down →
-      projection.Advance before (journalCrash before after turn sameQueue)))
-  checkTheorem `Runner.MessageProjection.reachable_of_advance (← `(
-    ∀ (projection : MessageProjection) {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state →
-      (∀ {before turn emitted after}, step before turn emitted after →
-        projection.Valid before → projection.Advance before after) →
-      projection.Valid state))
-
-open Runner in
-run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Runner.Reachable.active_advance (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {before : State}
-      {turn : Turn} {emitted : List Effect} {after : State},
-      ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
-      projection.key.database = before.scenario.owner.database →
-      projection.key.recipient = before.scenario.recipient →
-      MessageLineage before → MessageFresh before →
-      projection.Advance before after))
-  checkTheorem `Runner.Reachable.step_lineage (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {before : State}
-      {turn : Turn} {emitted : List Effect} {after : State},
-      Reachable turns effects before → step before turn emitted after →
-      MessageLineage before → MessageFresh before → MessageLineage after ∧ MessageFresh after))
-  checkTheorem `Runner.Reachable.lineage (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → MessageLineage state ∧ MessageFresh state))
-  checkTheorem `Runner.Reachable.message_advance (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {before : State}
-      {turn : Turn} {emitted : List Effect} {after : State},
-      ∀ (projection : MessageProjection), Reachable turns effects before → step before turn emitted after →
-      projection.Advance before after))
-  checkTheorem `Runner.Reachable.projected (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      ∀ (projection : MessageProjection), Reachable turns effects state →
-      projection.Valid state))
+      target.key = state.recipientKey))
   checkTheorem `Runner.message_projection (← `(
     ∀ {turns : List Turn} {effects : List Effect} {state : State},
       Reachable turns effects state → ∀ (key : RecipientKey),
@@ -566,9 +476,6 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ (key : OperationKey) (before appended : List Effect),
       inputWriteRequests key (before ++ appended) =
         inputWriteRequests key before ++ inputWriteRequests key appended))
-  checkTheorem `Runner.input_attempts_append (← `(
-    ∀ (before appended : List Input.Event),
-      Input.attempts (before ++ appended) = Input.attempts before + Input.attempts appended))
   checkTheorem `Runner.input_unknown_write_counts (← `(
     ∀ (key : OperationKey) (id : RequestId) (write : WriteRequest),
       key.matchesInput write.target = true →
@@ -576,11 +483,6 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.input_untouched_write_counts_zero (← `(
     ∀ (key : OperationKey) (id : RequestId) (write : WriteRequest),
       countAttempts key.matchesInput [⟨id, write, .noIO⟩] = 0))
-  checkTheorem `Runner.input_projection (← `(
-    ∀ {turns : List Turn} {effects : List Effect} {state : State},
-      Reachable turns effects state → ∀ (key : OperationKey) (entry : InputService.Entry),
-      state.input.entry key = some entry →
-      Input.Trace entry.identity (Input.initial entry.identity) entry.history entry.current))
   checkTheorem `Runner.input_projection_continuation (← `(
     ∀ {before : List Turn} {prior : List Effect} {state : State}
       {turns : List Turn} {effects : List Effect} {next : State},
@@ -634,9 +536,6 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Queue in
 run_cmd Elab.Command.liftTermElabM do
-  checkTheorem `Queue.select_projected (← `(
-    ∀ {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
-      Messaging.Select (projectedRows recipient rows) ((Messaging.select recipient rows).map Int.toNat)))
   checkTheorem `Queue.select_projected_iff (← `(
     ∀ {recipient : Int} {rows : List Storage.MessageRow}, Snapshot rows recipient →
       ∀ (candidate : Option Nat), Messaging.Select (projectedRows recipient rows) candidate ↔
@@ -677,6 +576,13 @@ run_cmd Elab.Command.liftTermElabM do
 
 open Runner Runner.Delivery in
 run_cmd Elab.Command.liftTermElabM do
+  checkTheorem `Runner.Delivery.short_submit_stops (← `(
+    ∀ {active : Active} {obs : StageObservation} {request : WriteRequest} {stage : Stage} {count : Nat},
+      nextRequest active obs = .write request → active.program.stages[active.cursor]? = some stage →
+      stage.kind = .submit → 0 < count → count < request.bytes.length →
+      ∃ advanced, advance active obs request (.accepted count) = .ok advanced ∧
+        advanced.next.written = active.written + count ∧
+        ∀ later, nextRequest advanced.next later = .stop "short_write"))
   checkTheorem `Runner.Delivery.preserves_attempt (← `(
     ∀ {active : Active} {obs : StageObservation} {request : WriteRequest}
         {written : WriteResult} {advanced : Advanced},
@@ -722,7 +628,9 @@ run_cmd Elab.Command.liftTermElabM do
     ∀ {state next : State} {turn : Runner.Turn} {due : Due} {id : RequestId}
         {write : WriteRequest} {anchor : Anchor} {evidence : Evidence},
       consume state turn due id write anchor evidence = .ok next →
-        consume next turn due id write anchor evidence = .error .staleDrain))
+        ∀ (later : Runner.Turn) (budget : Due) (other : RequestId) (request : WriteRequest)
+            (current : Anchor) (proof : Evidence),
+          consume next later budget other request current proof = .error .staleDrain))
 
 private def checkDeclarations : CoreM Unit := do
   let entries ← labelled `spec_entry

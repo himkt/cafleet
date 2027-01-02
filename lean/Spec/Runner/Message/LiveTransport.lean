@@ -3,24 +3,9 @@ import Spec.Runner.Message.NotificationClearing
 
 namespace Runner
 
-private theorem pendingTarget {active next : ActiveWrite}
-    (advanced : active.advance write result = .ok (.pending next)) : next.target = active.target := by
-  unfold ActiveWrite.advance at advanced
-  repeat' first | contradiction | split at advanced
-  all_goals
-    simp only [Pure.pure, Except.pure, Except.ok.injEq, WriteAdvance.pending.injEq, reduceCtorEq] at advanced <;>
-      subst next <;> rfl
-
-private theorem completeTarget {active next : ActiveWrite}
-    (advanced : active.advance write result = .ok (.complete next)) : next.target = active.target := by
-  unfold ActiveWrite.advance at advanced
-  repeat' first | contradiction | split at advanced
-  all_goals
-    simp only [Pure.pure, Except.pure, Except.ok.injEq, WriteAdvance.complete.injEq, reduceCtorEq] at advanced <;>
-      subst next <;> rfl
-
-private theorem resolveNotificationIsolated {id : RequestId} (safe : NotificationIsolated state)
-    (installed : state.notification = some active) :
+@[spec_entry] theorem resolveNotificationWrite_notificationIsolated (state : State) (turn : Turn)
+    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
+    (installed : state.notification = some active) (safe : NotificationIsolated state) :
     NotificationIsolated (resolveNotificationWrite state turn active id write result).1 := by
   obtain ⟨available, nonhuman, excluded⟩ := safe active installed
   unfold resolveNotificationWrite
@@ -29,9 +14,9 @@ private theorem resolveNotificationIsolated {id : RequestId} (safe : Notificatio
     intro next present
     have same := Option.some.inj present
     subst next
-    exact ⟨available, by rwa [pendingTarget stepped], excluded⟩
+    exact ⟨available, by rwa [(ActiveWrite.advance_fields stepped).1], excluded⟩
   · rename_i advanced stepped
-    have target := completeTarget stepped
+    have target := (ActiveWrite.advance_fields stepped).1
     cases write.target
     all_goals first
       | exact NotificationIsolated.empty complete_notification_none
@@ -112,7 +97,7 @@ private theorem lateReplyIsolated (state : State) (turn : Turn) (reply : Reply) 
     repeat' first
       | exact safe
       | exact filtered
-      | exact resolveNotificationIsolated filtered (by assumption)
+      | exact resolveNotificationWrite_notificationIsolated _ _ _ _ _ _ (by assumption) filtered
       | exact resolveClosingIsolated filtered
       | exact resolveEnterIsolated filtered
       | (apply humanWriteIsolated _ (by assumption); exact filtered.frame rfl rfl (fun _ found => found))

@@ -22,10 +22,6 @@ theorem Reachable.lineage (history : Reachable turns effects state) :
   | extend prior transition previous =>
     exact prior.step_lineage transition previous.1 previous.2
 
-@[spec_entry] theorem Reachable.messageFresh (reached : Reachable turns effects state) :
-    MessageFresh state :=
-  reached.lineage.2
-
 theorem Reachable.message_advance (projection : MessageProjection)
     (history : Reachable turns effects before) (transition : step before turn emitted after) :
     projection.Advance before after := by

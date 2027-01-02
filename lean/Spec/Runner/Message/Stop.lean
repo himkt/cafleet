@@ -288,54 +288,6 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     change (if state.status != .running then MessagePhase.down else .fenced) = .fenced
     simp [running]
 
-theorem stopNotification_fields (state : State) (turn : Turn) (active : Notification) (unknown : Bool) :
-    let next := (stopNotification state turn active unknown).1
-    next.scenario = state.scenario ∧ next.writes = state.writes := by
-  unfold stopNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  by_cases blocked : (!state.owns turn || turn.shutdown) = true
-  · rw [ite_eq_left blocked]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right blocked]
-  let attempt := if unknown || active.effective then active.attemptedAt else none
-  by_cases missing : ((unknown || active.effective) && attempt.isNone) = true
-  · rw [ite_eq_left missing]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right missing]
-  let planned := match attempt with
-    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
-        Queue.uncertain state.queued active.reservation stamp)
-    | none => (.release state.scenario.owner active.reservation,
-        Queue.release state.queued active.reservation)
-  let sent := request state turn planned.1
-  let fields := fun next : State => next.scenario = state.scenario ∧ next.writes = state.writes
-  let crashed := sent.response == Response.processLost
-  change fields (if crashed then (_ : State × List Effect) else _).1
-  split
-  · exact ⟨rfl, rfl⟩
-  have finish (next : State) (effects : List Effect) (stable : fields next) :
-      fields (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, effects)
-        | .error cause => (journalCrash next { next with status := .completed 1 } turn,
-            effects ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
-    split <;> exact stable
-  have occupy (next : State) (stable : fields next) :
-      fields (if unknown || active.effective then
-        match active.write.target with
-        | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
-        | _ => next
-        else next) := by
-    split
-    · cases active.write.target <;> exact stable
-    · exact stable
-  have logged (before after : State) (action : MessageAction)
-      (proof : MessageRows before.queued action after.queued) (stable : fields after) :
-      fields (journal before after turn action proof) := stable
-  apply finish
-  apply occupy
-  apply logged
-  repeat' first | exact ⟨rfl, rfl⟩ | split
-
-attribute [spec_entry] stopNotification_advance stopNotification_fields stop_fence_advance
+attribute [spec_entry] stopNotification_advance stop_fence_advance
 
 end Runner

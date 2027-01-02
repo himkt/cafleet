@@ -44,29 +44,6 @@ private theorem ReservationCoherent.pendingOfActive {state : State} (consistent 
     rw [unfrozen] at backing
     contradiction
 
-@[spec_entry] theorem create_coherent (created : create scenario = .ok state) :
-    ReservationCoherent state := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause => simp [create, invalid, terminal] at created; contradiction
-  | ok frame =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause => simp [create, invalid, terminal, outer] at created; contradiction
-    | ok configured =>
-      simp [create, invalid, terminal, outer] at created
-      let expected : State :=
-        { scenario
-          terminal := frame
-          outer := configured
-          requestChannel := scenario.invocation
-          queueSnapshot := fun _ => by
-            constructor <;> simp [Messaging.sqlQueue] }
-      change Except.ok expected = Except.ok state at created
-      rw [← Except.ok.inj created]
-      exact noOperations rfl rfl
-
 @[spec_entry] theorem accounting_coherent (state : State) (pending : Accounting) (reply : Response)
     (consistent : ReservationCoherent state) (inactive : state.notification = none) :
     ReservationCoherent (applyAccounting state pending reply).1 := by
@@ -156,42 +133,54 @@ private theorem abandoned_step (state : State) (turn : Turn) (entry : RequestId 
 
 set_option maxRecDepth 4096 in
 set_option maxHeartbeats 2000000 in
-@[spec_entry] theorem stop_coherent (state : State) (turn : Turn) (active : Notification)
-    (unknown : Bool) (idle : state.pending = none) :
-    ReservationCoherent (stopNotification state turn active unknown).1 := by
+private theorem stop_fields (state : State) (turn : Turn) (active : Notification)
+    (unknown : Bool) :
+    let next := (stopNotification state turn active unknown).1
+    (state.pending = none → next.pending = none) ∧ next.notification = none ∧ next.frozen = none := by
+  dsimp only
   unfold stopNotification
   rw [Id.run]
   dsimp only
   by_cases lost : (!state.owns turn || turn.shutdown) = true
   · rw [ite_eq_left lost]
-    exact noOperations rfl rfl
+    exact ⟨fun _ => rfl, rfl, rfl⟩
   rw [ite_eq_right lost]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   by_cases missing : ((unknown || active.effective) && attempt.isNone) = true
   · rw [ite_eq_left missing]
-    exact noOperations rfl rfl
+    exact ⟨fun _ => rfl, rfl, rfl⟩
   rw [ite_eq_right missing]
   let planned := match attempt with
     | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
       Queue.uncertain state.queued active.reservation stamp)
     | none => (.release state.scenario.owner active.reservation, Queue.release state.queued active.reservation)
   let crashed := (request state turn planned.1).response == Response.processLost
-  change ReservationCoherent (if crashed then (_ : State × List Effect) else _).1
+  change let next := (if crashed then (_ : State × List Effect) else _).1
+    (state.pending = none → next.pending = none) ∧ next.notification = none ∧ next.frozen = none
   split
-  · exact noOperations rfl rfl
-  have finish (next : State) (success : List Effect) (failure : String → List Effect) (pending : next.pending = none)
-      (notification : next.notification = none) :
-      ReservationCoherent (match closeInterrupted active.write turn.now unknown with
+  · exact ⟨fun _ => rfl, rfl, rfl⟩
+  have finish (next : State) (success : List Effect) (failure : String → List Effect) (pending : state.pending = none → next.pending = none)
+      (notification : next.notification = none) (frozen : next.frozen = none) :
+      let closed := (match closeInterrupted active.write turn.now unknown with
         | .ok closing => ({ next with closing }, success)
-        | .error cause => (journalCrash next {next with status := .completed 1} turn, failure cause)).1 := by
-    split <;> exact noOperations pending notification
+        | .error cause => (journalCrash next {next with status := .completed 1} turn, failure cause)).1
+      (state.pending = none → closed.pending = none) ∧ closed.notification = none ∧ closed.frozen = none := by
+    dsimp only
+    split <;> exact ⟨pending, notification, frozen⟩
   apply finish
   all_goals
     simp only [journal]
     repeat' first
-      | exact idle
+      | exact id
+      | exact fun _ => rfl
       | rfl
       | (split <;> try dsimp only)
+
+@[spec_entry] theorem stop_coherent (state : State) (turn : Turn) (active : Notification)
+    (unknown : Bool) (idle : state.pending = none) :
+    ReservationCoherent (stopNotification state turn active unknown).1 :=
+  let fields := stop_fields state turn active unknown
+  noOperations (fields.1 idle) fields.2.1
 
 @[spec_entry] theorem resolve_literal_coherent (state : State) (turn : Turn) (active : Notification)
     (id : RequestId) (write : WriteRequest) (result : WriteResult)
@@ -339,8 +328,16 @@ theorem SameReservationFields.trans (first : SameReservationFields before middle
     (second : SameReservationFields middle after) : SameReservationFields before after :=
   ⟨second.pending.trans first.pending, second.active.trans first.active, second.frozen.trans first.frozen⟩
 
+private structure ReservationFrame (before after : State) : Prop extends SameReservationFields before after where
+  noClosing : before.closing = none → after.closing = none
+
+private theorem ReservationFrame.trans (first : ReservationFrame before middle)
+    (second : ReservationFrame middle after) : ReservationFrame before after :=
+  ⟨first.toSameReservationFields.trans second.toSameReservationFields,
+    fun absent => second.noClosing (first.noClosing absent)⟩
+
 private theorem humanWrite_fields (changed : humanWrite state accepted = .ok after) :
-    SameReservationFields state after := by
+    ReservationFrame state after := by
   unfold humanWrite at changed
   dsimp only at changed
   generalize observed : OuterInput.forward state.outer accepted _ _ = result at changed
@@ -349,7 +346,7 @@ private theorem humanWrite_fields (changed : humanWrite state accepted = .ok aft
   | ok outer =>
     simp only [Bind.bind, Except.bind] at changed
     rw [← Except.ok.inj changed]
-    exact ⟨rfl, rfl, rfl⟩
+    exact ⟨⟨rfl, rfl, rfl⟩, id⟩
 
 private theorem closingReply_fields (state : State) (turn : Turn) (closing : Closing) (id : RequestId)
     (write : WriteRequest) (result : WriteResult) :
@@ -381,97 +378,107 @@ private theorem closing_request_nonliteral {closing : Closing} {now : Nat} {writ
   · cases issued
 
 private theorem closing_fields (state : State) (turn : Turn) :
-    SameReservationFields state (serviceClosing state turn).1 := by
-  unfold serviceClosing
-  dsimp only [Id.run, Pure.pure, Bind.bind]
-  repeat' first
-    | exact ⟨rfl, rfl, rfl⟩
-    | exact ⟨(closingReply_fields _ _ _ _ _ _).pending, (closingReply_fields _ _ _ _ _ _).active,
-        (closingReply_fields _ _ _ _ _ _).frozen⟩
-    | (dsimp only)
-    | split
-  rename_i write issued crashed
-  let sent := request state turn (.ptyWrite write)
-  have frame := abandoningNonliteral_fields sent.state turn sent.id write (closing_request_nonliteral issued)
-  exact ⟨frame.pending, frame.active, frame.frozen⟩
+    ReservationFrame state (serviceClosing state turn).1 := by
+  cases current : state.closing with
+  | none =>
+    simp only [serviceClosing, Id.run, current]
+    exact ⟨⟨rfl, rfl, rfl⟩, id⟩
+  | some closer =>
+    have frame (same : SameReservationFields state (serviceClosing state turn).1) :
+        ReservationFrame state (serviceClosing state turn).1 :=
+      ⟨same, fun absent => by rw [current] at absent; cases absent⟩
+    apply frame
+    unfold serviceClosing
+    rw [Id.run, current]
+    dsimp only [Id.run, Pure.pure, Bind.bind]
+    repeat' first
+      | exact ⟨rfl, rfl, rfl⟩
+      | exact ⟨(closingReply_fields _ _ _ _ _ _).pending, (closingReply_fields _ _ _ _ _ _).active,
+          (closingReply_fields _ _ _ _ _ _).frozen⟩
+      | (dsimp only)
+      | split
+    rename_i write issued crashed
+    let sent := request state turn (.ptyWrite write)
+    have abandoned := abandoningNonliteral_fields sent.state turn sent.id write (closing_request_nonliteral issued)
+    exact ⟨abandoned.pending, abandoned.active, abandoned.frozen⟩
 
 private theorem forwarding_fields (state : State) (turn : Turn) :
-    SameReservationFields state (forwardHuman state turn).1 := by
+    ReservationFrame state (forwardHuman state turn).1 := by
   unfold forwardHuman
   dsimp only [Id.run, Pure.pure, Bind.bind]
   have human (current after : State) (count : Nat) (changed : humanWrite current count = .ok after)
-      (same : SameReservationFields state current) : SameReservationFields state after :=
+      (same : ReservationFrame state current) : ReservationFrame state after :=
     same.trans (humanWrite_fields changed)
   repeat' first
-    | exact ⟨rfl, rfl, rfl⟩
+    | exact ⟨⟨rfl, rfl, rfl⟩, id⟩
     | apply human
       · assumption
-      · exact ⟨rfl, rfl, rfl⟩
+      · exact ⟨⟨rfl, rfl, rfl⟩, id⟩
     | (dsimp only)
     | split
 
 private theorem draining_fields (state : State) (turn : Turn) :
-    SameReservationFields state (drainTransport state turn).1 := by
+    ReservationFrame state (drainTransport state turn).1 := by
   unfold drainTransport
   simp only [Id.run]
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
 
 private theorem director_begin_fields (state : State) (turn : Turn) :
-    SameReservationFields state (beginDirectorStatus state turn).1 := by
+    ReservationFrame state (beginDirectorStatus state turn).1 := by
   unfold beginDirectorStatus
   simp only [Id.run]
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
 private theorem director_finish_fields (before state : State) (turn : Turn) (drained : Bool) :
-    SameReservationFields state (finishDirectorStatus before state turn drained).1 := by
+    ReservationFrame state (finishDirectorStatus before state turn drained).1 := by
   unfold finishDirectorStatus
   simp only [Id.run]
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
 private theorem occupied_fields (state : State) (due : Due) (editor : Editor.Inspection) :
-    SameReservationFields state (inspectOccupied state due editor) := by
+    ReservationFrame state (inspectOccupied state due editor) := by
   unfold inspectOccupied
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
-theorem enter_fields (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
-    SameReservationFields state (serviceEnter state turn due editor).1 := by
+private theorem enter_frame (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
+    ReservationFrame state (serviceEnter state turn due editor).1 := by
   unfold serviceEnter
   dsimp only [Id.run, Pure.pure, Bind.bind]
   repeat' first
-    | exact ⟨rfl, rfl, rfl⟩
-    | (unfold resolveEnter; dsimp only; split <;> exact ⟨rfl, rfl, rfl⟩)
+    | exact ⟨⟨rfl, rfl, rfl⟩, id⟩
+    | (unfold resolveEnter; dsimp only; split <;> exact ⟨⟨rfl, rfl, rfl⟩, id⟩)
     | (dsimp only)
     | split
 
-theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspection)
-    (notificationOwns : Bool) : SameReservationFields state (serviceOrdinary state turn editor notificationOwns).1 := by
+private theorem ordinary_frame (state : State) (turn : Turn) (editor : Editor.Inspection)
+    (notificationOwns : Bool) : ReservationFrame state (serviceOrdinary state turn editor notificationOwns).1 := by
   unfold serviceOrdinary
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | (dsimp only) | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | (dsimp only) | split
 
-@[spec_entry] theorem prepared_fields (state : State) (turn : Turn) :
-    SameReservationFields state (prepareInbox state turn).state := by
+private theorem prepared_frame (state : State) (turn : Turn) :
+    ReservationFrame state (prepareInbox state turn).state := by
   unfold prepareInbox
   let closed := (serviceClosing state turn).1
   let forwarded := if closed.status == .running && !closed.transportStopped && !closed.processLost then
     forwardHuman closed turn else (closed, [])
   let human := forwarded.1
-  have forward : SameReservationFields closed human := by
+  have forward : ReservationFrame closed human := by
     dsimp only [human, forwarded]
     split
     · exact forwarding_fields closed turn
-    · exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨⟨rfl, rfl, rfl⟩, id⟩
   let drained := (drainInbox human turn).1
-  have drain : SameReservationFields human drained := by
+  have drain : ReservationFrame human drained := by
     unfold drained drainInbox
     split
-    · exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨⟨rfl, rfl, rfl⟩, id⟩
     · exact draining_fields human turn
   let surfaced := (beginInboxStatus drained turn).1
-  have surface : SameReservationFields drained surfaced := by
+  have surface : ReservationFrame drained surfaced := by
     unfold surfaced beginInboxStatus
     split
-    · exact ⟨rfl, rfl, rfl⟩
+    · exact ⟨⟨rfl, rfl, rfl⟩, id⟩
     · exact director_begin_fields drained turn
   have reached := (closing_fields state turn).trans
     (forward.trans (drain.trans surface))
@@ -480,11 +487,23 @@ theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspectio
   let editor := inspectEditor scheduled
   let inspected := inspectOccupied scheduled
     (schedule surfaced.deadlines (surfaced.occupied.map (fun row : Occupied => row.target)) turn.now turn.service).1 editor
-  have middle : SameReservationFields state scheduled := ⟨reached.pending, reached.active, reached.frozen⟩
-  have settled : SameReservationFields state inspected := middle.trans (occupied_fields _ _ _)
-  change SameReservationFields state (if ordinaryBarrierCleared inspected editor
+  have middle : ReservationFrame state scheduled := ⟨⟨reached.pending, reached.active, reached.frozen⟩, reached.noClosing⟩
+  have settled : ReservationFrame state inspected := middle.trans (occupied_fields _ _ _)
+  change ReservationFrame state (if ordinaryBarrierCleared inspected editor
     then { inspected with ordinaryBarrier := none } else inspected)
-  split <;> exact ⟨settled.pending, settled.active, settled.frozen⟩
+  split <;> exact ⟨⟨settled.pending, settled.active, settled.frozen⟩, settled.noClosing⟩
+
+theorem enter_fields (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
+    SameReservationFields state (serviceEnter state turn due editor).1 :=
+  (enter_frame state turn due editor).toSameReservationFields
+
+theorem ordinary_fields (state : State) (turn : Turn) (editor : Editor.Inspection)
+    (notificationOwns : Bool) : SameReservationFields state (serviceOrdinary state turn editor notificationOwns).1 :=
+  (ordinary_frame state turn editor notificationOwns).toSameReservationFields
+
+@[spec_entry] theorem prepared_fields (state : State) (turn : Turn) :
+    SameReservationFields state (prepareInbox state turn).state :=
+  (prepared_frame state turn).toSameReservationFields
 
 private theorem noNewLateActive (state : State) (turn : Turn) (reply : Reply) (allowCompletion : Bool)
     (consistent : ReservationCoherent state)
@@ -543,66 +562,82 @@ private theorem reopen_coherent (state : State) (turn : Turn) (consistent : Rese
     | split
 
 private theorem house_fields (state : State) (turn : Turn) :
-    SameReservationFields state (serviceHousekeeping state turn).1 := by
+    ReservationFrame state (serviceHousekeeping state turn).1 := by
   unfold serviceHousekeeping
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
-private theorem inset_fields (state : State) (turn : Turn) (row : Storage.MessageRow) :
-    SameReservationFields state (insertMessage state turn row).1 := by
+private theorem insert_fields (state : State) (turn : Turn) (row : Storage.MessageRow) :
+    ReservationFrame state (insertMessage state turn row).1 := by
   unfold insertMessage
-  repeat' first | exact ⟨rfl, rfl, rfl⟩ | split
+  repeat' first | exact ⟨⟨rfl, rfl, rfl⟩, id⟩ | split
 
 private theorem insertAll_fields (rows : List Storage.MessageRow) (turn : Turn)
     (previous : State × List Effect) :
-    SameReservationFields previous.1 (rows.foldl (fun (accumulated : State × List Effect) row =>
+    ReservationFrame previous.1 (rows.foldl (fun (accumulated : State × List Effect) row =>
       let emitted := insertMessage accumulated.1 turn row
       (emitted.1, accumulated.2 ++ emitted.2)) previous).1 := by
   induction rows generalizing previous with
-  | nil => exact ⟨rfl, rfl, rfl⟩
+  | nil => exact ⟨⟨rfl, rfl, rfl⟩, id⟩
   | cons row rest ih =>
     let first := insertMessage previous.1 turn row
-    exact (inset_fields previous.1 turn row).trans (ih (first.1, previous.2 ++ first.2))
+    exact (insert_fields previous.1 turn row).trans (ih (first.1, previous.2 ++ first.2))
 
-private theorem replyAll_coherent (replies : List Reply) (turn : Turn) (allowCompletion : Bool)
-    (previous : State × List Effect) (consistent : ReservationCoherent previous.1) :
-    let after := (replies.foldl (fun (accumulated : State × List Effect) reply =>
-      let emitted := lateReply accumulated.1 turn reply allowCompletion
-      (emitted.1, accumulated.2 ++ emitted.2)) previous).1
-    ReservationCoherent after ∧ (previous.1.notification = none → after.notification = none) := by
-  induction replies generalizing previous with
-  | nil => exact ⟨consistent, fun inactive => inactive⟩
-  | cons item rest ih =>
-    let next := lateReply previous.1 turn item allowCompletion
-    have onwards := ih (next.1, previous.2 ++ next.2)
-      (late_reply_coherent previous.1 turn item allowCompletion consistent)
-    exact ⟨onwards.1, fun inactive => onwards.2 (noNewLateActive previous.1 turn item allowCompletion consistent inactive)⟩
+private def transportReplyInput (state : State) (turn : Turn) : State :=
+  let opened := (reopen state turn).1
+  let housed := (serviceHousekeeping opened turn).1
+  let output := (ingest housed turn).1
+  let ready := if observedLost output turn then {output with input := InputService.retire output.input}
+    else output
+  (turn.inserts.foldl (fun (accumulated : State × List Effect) row =>
+    let emitted := insertMessage accumulated.1 turn row
+    (emitted.1, accumulated.2 ++ emitted.2)) (ready, [])).1
 
-@[spec_entry] theorem transport_coherent (state : State) (turn : Turn) (consistent : ReservationCoherent state) :
-    ReservationCoherent (prepareTransport state turn).1 ∧
-      (state.notification = none → (prepareTransport state turn).1.notification = none) := by
+private theorem transportInput_frame (state : State) (turn : Turn) :
+    ReservationFrame (reopen state turn).1 (transportReplyInput state turn) := by
+  unfold transportReplyInput
   let opening := (reopen state turn).1
-  have first := reopen_coherent state turn consistent
   let housed := (serviceHousekeeping opening turn).1
   let output := (ingest housed turn).1
   let continued := if observedLost output turn then {output with input := InputService.retire output.input}
     else output
-  have ingestFields : SameReservationFields housed output := ⟨rfl, rfl, rfl⟩
-  have continuedFields : SameReservationFields output continued := by
+  have ingestFields : ReservationFrame housed output := ⟨⟨rfl, rfl, rfl⟩, id⟩
+  have continuedFields : ReservationFrame output continued := by
     dsimp only [continued]
-    split <;> exact ⟨rfl, rfl, rfl⟩
+    split <;> exact ⟨⟨rfl, rfl, rfl⟩, id⟩
   have fixed := (house_fields opening turn).trans (ingestFields.trans continuedFields)
-  let inserted := turn.inserts.foldl (fun (accumulated : State × List Effect) row =>
-    let emitted := insertMessage accumulated.1 turn row
-    (emitted.1, accumulated.2 ++ emitted.2)) (continued, [])
-  have ingested : SameReservationFields opening inserted.1 :=
-    fixed.trans (insertAll_fields turn.inserts turn (continued, []))
-  have final := replyAll_coherent turn.replies turn state.pending.isNone (inserted.1, [])
-    (ingested.coherent first.1)
+  exact fixed.trans (insertAll_fields turn.inserts turn (continued, []))
+
+private theorem transport_preserves (state : State) (turn : Turn) (invariant : State → Prop)
+    (frame : ∀ {before after}, ReservationFrame before after → invariant before → invariant after)
+    (opened : invariant (reopen state turn).1)
+    (reply : ∀ current item, invariant current →
+      invariant (lateReply current turn item state.pending.isNone).1) :
+    invariant (prepareTransport state turn).1 := by
+  have fold (items : List Reply) (current : State × List Effect) (valid : invariant current.1) :
+      invariant (items.foldl (fun accumulated item =>
+        let handled := lateReply accumulated.1 turn item state.pending.isNone
+        (handled.1, accumulated.2 ++ handled.2)) current).1 := by
+    induction items generalizing current with
+    | nil => exact valid
+    | cons item rest ih => exact ih _ (reply current.1 item valid)
+  have ready := frame (transportInput_frame state turn) opened
   unfold prepareTransport
   dsimp only
   split
-  · exact first
-  · exact ⟨final.1, fun inactive => final.2 (ingested.active.trans (first.2 inactive))⟩
+  · exact opened
+  · exact fold turn.replies (transportReplyInput state turn, []) ready
+
+@[spec_entry] theorem transport_coherent (state : State) (turn : Turn) (consistent : ReservationCoherent state) :
+    ReservationCoherent (prepareTransport state turn).1 ∧
+      (state.notification = none → (prepareTransport state turn).1.notification = none) := by
+  apply transport_preserves state turn
+    (fun current => ReservationCoherent current ∧ (state.notification = none → current.notification = none))
+  · intro before after frame prior
+    exact ⟨frame.toSameReservationFields.coherent prior.1, fun inactive => frame.active.trans (prior.2 inactive)⟩
+  · exact reopen_coherent state turn consistent
+  · intro current reply prior
+    exact ⟨late_reply_coherent current turn reply state.pending.isNone prior.1,
+      fun inactive => noNewLateActive current turn reply state.pending.isNone prior.1 (prior.2 inactive)⟩
 
 private theorem shutdown_coherent (state : State) (turn : Turn) :
     ReservationCoherent (shutdown state turn).1 := by
@@ -696,17 +731,213 @@ private theorem finish_prepared_coherent (before state : State) (turn : Turn) (d
     exact mandatory_coherent prepared turn pending ready (fields.active.trans (prior.2 inactive))
   · exact inbox_coherent prepared turn ready
 
-@[spec_entry] theorem Reachable.reservation_coherent (reached : Reachable turns effects state) :
-    ReservationCoherent state := by
-  induction reached with
-  | initial created => exact create_coherent created
-  | @extend previousTurns previousEffects before turn emitted after prior advanced ih =>
+private def ClosingSeparate (state : State) : Prop :=
+  state.closing = none ∨ state.frozen = none
+
+private theorem ReservationFrame.closingSeparate (frame : ReservationFrame before after)
+    (safe : ClosingSeparate before) : ClosingSeparate after :=
+  safe.elim (fun absent => .inl (frame.noClosing absent))
+    (fun empty => .inr (frame.frozen.trans empty))
+
+private theorem account_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (applyAccounting state pending reply).1 := by
+  unfold applyAccounting
+  repeat' first | exact safe | exact Or.inr rfl | split
+
+private theorem complete_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (completeNotification state turn active target).1 := by
+  unfold completeNotification
+  dsimp only
+  split
+  · exact account_closingSeparate safe
+  · exact safe
+
+private theorem abandonStep_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (abandonOutstandingStep turn state entry) := by
+  obtain ⟨id, request⟩ := entry
+  unfold abandonOutstandingStep
+  dsimp only
+  split <;> try exact safe
+  split <;> exact safe
+
+private theorem stop_closingSeparate (state : State) (turn : Turn) (active : Notification) (unknown : Bool) :
+    ClosingSeparate (stopNotification state turn active unknown).1 :=
+  .inr (stop_fields state turn active unknown).2.2
+
+private theorem resolveLiteral_closingSeparate {id : RequestId} (safe : ClosingSeparate state) :
+    ClosingSeparate (resolveNotificationWrite state turn active id write result).1 := by
+  unfold resolveNotificationWrite
+  split
+  · exact safe
+  · dsimp only
+    split
+    · exact complete_closingSeparate safe
+    · exact safe
+  · exact stop_closingSeparate _ _ _ _
+  · exact stop_closingSeparate _ _ _ _
+
+private theorem advance_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (advanceNotification state turn active echoChecked).1 := by
+  apply advanceNotification_preserves state turn active echoChecked ClosingSeparate safe
+  · exact .inr rfl
+  · exact stop_closingSeparate _ _ _ _
+  · intro stamped write preview _ _ _ _ sent
+    have next : ClosingSeparate sent.state := safe
+    exact ⟨next, abandonStep_closingSeparate next, fun _ => resolveLiteral_closingSeparate next⟩
+
+private theorem start_closingSeparate (absent : state.closing = none) :
+    ClosingSeparate (startNotification state turn editor).1 := by
+  unfold startNotification
+  dsimp only [Id.run, Pure.pure, Bind.bind]
+  repeat' first
+    | exact Or.inl absent
+    | exact Or.inr rfl
+    | (unfold startLiteral; exact advance_closingSeparate (.inl absent))
+    | split
+
+private theorem abandon_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (abandonOutstanding state turn) := by
+  have fold (items : List (RequestId × Request)) (current : State) (valid : ClosingSeparate current) :
+      ClosingSeparate (items.foldl (abandonOutstandingStep turn) current) := by
+    induction items generalizing current with
+    | nil => exact valid
+    | cons item rest ih => exact ih _ (abandonStep_closingSeparate valid)
+  exact fold state.awaiting {state with awaiting := []} safe
+
+private theorem reopen_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (reopen state turn).1 := by
+  have abandoned := abandon_closingSeparate (turn := turn) safe
+  unfold reopen
+  simp only [Id.run]
+  repeat' first | exact safe | exact abandoned | exact Or.inr rfl | split
+
+private theorem closingReply_closingSeparate {id : RequestId} (safe : ClosingSeparate state)
+    (installed : state.closing = some closing) :
+    ClosingSeparate (resolveClosing state turn closing id write result).1 := by
+  have empty : state.frozen = none :=
+    safe.resolve_left (by simp [installed])
+  exact .inr ((closingReply_fields _ _ _ _ _ _).frozen.trans empty)
+
+private theorem late_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (lateReply state turn reply allowCompletion).1 := by
+  unfold lateReply
+  dsimp only [Id.run, Pure.pure, Bind.bind]
+  let filtered := {state with awaiting := state.awaiting.filter (· != (reply.id, reply.request))}
+  have filteredSafe : ClosingSeparate filtered := safe
+  repeat' first
+    | exact safe
+    | exact abandonStep_closingSeparate safe
+    | exact resolveLiteral_closingSeparate safe
+    | exact closingReply_closingSeparate (state := filtered) filteredSafe (by assumption)
+    | (apply ReservationFrame.closingSeparate (humanWrite_fields (by assumption)); exact safe)
+    | (unfold resolveEnter; dsimp only; split <;> exact safe)
+    | (dsimp only)
+    | split
+
+private theorem transport_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (prepareTransport state turn).1 :=
+  transport_preserves state turn ClosingSeparate ReservationFrame.closingSeparate
+    (reopen_closingSeparate safe) (fun _ _ prior => late_closingSeparate prior)
+
+private theorem pending_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (servicePending state turn due).1 := by
+  unfold servicePending
+  dsimp only [Id.run, Pure.pure, Bind.bind]
+  repeat' first | exact safe | exact Or.inr rfl | exact account_closingSeparate safe | split
+
+private theorem mandatory_closingSeparate {prepared : PreparedInbox} (safe : ClosingSeparate prepared.state) :
+    ClosingSeparate (serviceMandatory prepared turn pending).1 := by
+  unfold serviceMandatory
+  exact (ordinary_frame _ _ _ _).closingSeparate (account_closingSeparate safe)
+
+private theorem inbox_closingSeparate {prepared : PreparedInbox} (safe : ClosingSeparate prepared.state) :
+    ClosingSeparate (serviceInbox prepared turn).1 := by
+  unfold serviceInbox
+  rcases prepared with ⟨state, effects, due, editor, released, drainReady⟩
+  dsimp only [Id.run, Pure.pure, Bind.bind, Id.instMonad]
+  split
+  · exact safe
+  split
+  · exact (ordinary_frame _ _ _ _).closingSeparate (pending_closingSeparate safe)
+  split
+  · split
+    · exact (ordinary_frame _ _ _ _).closingSeparate safe
+    · exact safe
+  rename_i ready
+  have noCloser : state.closing = none := by
+    cases held : state.closing with
+    | none => rfl
+    | some closer => simp [held] at ready
+  split
+  · exact (ordinary_frame _ _ _ _).closingSeparate safe
+  let entered := (serviceEnter state turn due editor).1
+  have entering := enter_frame state turn due editor
+  have enteredSafe : ClosingSeparate entered := entering.closingSeparate safe
+  split
+  · exact enteredSafe
+  let served := (serviceOrdinary entered turn editor entered.notificationOwns).1
+  have fields := entering.trans (ordinary_frame entered turn editor entered.notificationOwns)
+  have servedSafe : ClosingSeparate served := fields.closingSeparate safe
+  split
+  · exact servedSafe
+  split
+  · exact advance_closingSeparate servedSafe
+  split
+  · exact start_closingSeparate (fields.noClosing noCloser)
+  · exact servedSafe
+
+private theorem finish_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (finishPrepared before state turn drained).1 := by
+  unfold finishPrepared
+  split
+  · exact .inr rfl
+  split
+  · exact (director_begin_fields state {turn with shutdown := true}).closingSeparate safe
+  · exact (director_finish_fields before state turn drained).closingSeparate safe
+
+private theorem shutdown_closingSeparate (state : State) (turn : Turn) :
+    ClosingSeparate (shutdown state turn).1 := by
+  unfold shutdown
+  dsimp only
+  repeat' first | exact Or.inr rfl | split
+
+private theorem service_closingSeparate (safe : ClosingSeparate state) :
+    ClosingSeparate (service state turn).1 := by
+  unfold service
+  dsimp only
+  have transported := transport_closingSeparate (turn := turn) safe
+  split
+  · exact .inr rfl
+  split
+  · exact shutdown_closingSeparate _ _
+  have prepared := (prepared_frame _ turn).closingSeparate transported
+  apply finish_closingSeparate
+  split
+  · exact mandatory_closingSeparate prepared
+  · exact inbox_closingSeparate prepared
+
+private theorem reachable_reservation_invariants (history : Reachable turns effects state) :
+    ReservationCoherent state ∧ ClosingSeparate state := by
+  induction history with
+  | initial created =>
+    obtain ⟨_, _, rfl⟩ := create_eq created
+    exact ⟨noOperations rfl rfl, .inl rfl⟩
+  | @extend priorTurns priorEffects before turn emitted after prior advanced ih =>
     by_cases allowed : admissible before turn = true
-    · have evaluated : Except.ok (ε := String) (service before turn) = .ok (after, emitted) := by
+    · have success : (Except.ok (service before turn) : Except String (State × List Effect)) =
+          .ok (after, emitted) := by
         simpa only [step, evaluate, allowed, ite_true] using advanced
-      have equal : (service before turn).1 = after := congrArg Prod.fst (Except.ok.inj evaluated)
-      rw [← equal]
-      exact service_reservation_coherent before turn ih
+      have same : (service before turn).1 = after := congrArg Prod.fst (Except.ok.inj success)
+      rw [← same]
+      exact ⟨service_reservation_coherent before turn ih.1, service_closingSeparate ih.2⟩
     · simp [step, evaluate, allowed] at advanced
+
+@[spec_entry] theorem Reachable.reservation_coherent (reached : Reachable turns effects state) :
+    ReservationCoherent state :=
+  (reachable_reservation_invariants reached).1
+
+theorem Reachable.closing_or_frozen_none (history : Reachable turns effects state) :
+    state.closing = none ∨ state.frozen = none :=
+  (reachable_reservation_invariants history).2
 
 end Runner

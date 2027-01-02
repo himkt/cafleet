@@ -2,55 +2,13 @@ import Spec.Runner.FrameEffects
 
 namespace Runner.Frame
 
-private structure Quiet (state : State) (result : State × List Effect) : Prop where
-  stable : Stable state result.1
-  writes : ordinaryWrites result.1.writes = ordinaryWrites state.writes
-  requests : ordinaryRequests result.2 = []
-
-private theorem Quiet.same {state after : State} {effects : List Effect}
-    (messages : after.messages = state.messages) (writes : after.writes = state.writes)
-    (input : after.input = state.input) (requests : ordinaryRequests effects = []) :
-    Quiet state (after, effects) :=
-  ⟨.same messages writes input, congrArg ordinaryWrites writes, requests⟩
-
-private theorem Quiet.append {state middle after : State} {beforeEffects afterEffects : List Effect}
-    (before : Quiet state (middle, beforeEffects)) (following : Quiet middle (after, afterEffects)) :
-    Quiet state (after, beforeEffects ++ afterEffects) :=
-  ⟨before.stable.trans following.stable, following.writes.trans before.writes,
-    by rw [ordinaryRequests_append]; simp [before.requests, following.requests]⟩
-
-private theorem Quiet.journal {state after source : State} {effects : List Effect}
-    (quiet : Quiet state (after, effects)) (turn : Turn) (action : MessageAction)
-    {rowEffect : MessageRows source.queued action after.queued} :
-    Quiet state (Runner.journal source after turn action rowEffect, effects) :=
-  ⟨quiet.stable.journal source turn action, quiet.writes, quiet.requests⟩
-
-private theorem Quiet.request (state : State) (turn : Turn) (operation : Request)
+private theorem request_quiet (state : State) (turn : Turn) (operation : Request)
     (legal : NonordinaryRequest operation)
     (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) := none)
     (due : Due := ⟨false, false⟩) :
     let sent := Runner.request state turn operation preview (due := due)
     Quiet state (sent.state, [sent.effect]) :=
   ⟨Stable.same rfl rfl rfl, rfl, request_ordinary_empty (state := state) (turn := turn) legal⟩
-
-private theorem Quiet.fence (state : State) (turn : Turn) (owner : Lifecycle.Ownership) :
-    let fenced := Runner.fence state owner
-    Quiet state (Runner.journal state fenced.1 turn .fence, fenced.2) := by
-  apply Quiet.journal
-  exact Quiet.same rfl rfl rfl rfl
-
-private theorem Quiet.reframe {state after next : State} {effects : List Effect}
-    (quiet : Quiet state (after, effects)) (messages : next.messages = after.messages)
-    (writes : next.writes = after.writes) (input : next.input = after.input) :
-    Quiet state (next, effects) :=
-  ⟨quiet.stable.reframe messages writes input, (congrArg ordinaryWrites writes).trans quiet.writes,
-    quiet.requests⟩
-
-private theorem accounting_quiet (state : State) (pending : Accounting) (response : Response) :
-    Quiet state (applyAccounting state pending response) := by
-  refine ⟨applyAccounting_stable state pending response, ?_, ?_⟩
-  all_goals unfold applyAccounting
-  all_goals repeat' first | rfl | split
 
 private theorem accountingRequest_legal
     (supplied : accountingRequest state turn due = some operation) :
@@ -73,98 +31,10 @@ private theorem pending_quiet (state : State) (turn : Turn) (due : Due) :
     · exact Quiet.fence _ _ _
     · split
       · rename_i operation supplied
-        exact ((Quiet.request state turn operation (accountingRequest_legal supplied)).append
-          (accounting_quiet _ _ _)).journal turn _
+        exact ((request_quiet state turn operation (accountingRequest_legal supplied)).append
+          (applyAccounting_quiet _ _ _)).journal turn _
       · exact Quiet.same rfl rfl rfl rfl
   · exact Quiet.same rfl rfl rfl rfl
-
-private theorem complete_quiet (state : State) (turn : Turn) (active : Notification)
-    (target : MessageTarget) : Quiet state (completeNotification state turn active target) := by
-  refine ⟨completeNotification_stable state turn active target, ?_, ?_⟩
-  all_goals simp only [completeNotification]
-  all_goals split
-  · exact (accounting_quiet _ _ _).writes
-  · rfl
-  · exact (accounting_quiet _ _ _).requests
-  · rfl
-
-private theorem stop_quiet (state : State) (turn : Turn) (active : Notification)
-    (unknown : Bool) : Quiet state (stopNotification state turn active unknown) := by
-  unfold stopNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  by_cases retired : (!state.owns turn || turn.shutdown) = true
-  · rw [ite_eq_left retired]
-    exact Quiet.fence _ _ _
-  rw [ite_eq_right retired]
-  by_cases missing : ((unknown || active.effective) &&
-      (if unknown || active.effective then active.attemptedAt else none).isNone) = true
-  · rw [ite_eq_left missing]
-    apply Quiet.journal
-    exact Quiet.same rfl rfl rfl rfl
-  rw [ite_eq_right missing]
-  let attempt := if unknown || active.effective then active.attemptedAt else none
-  let planned := match attempt with
-    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
-        Queue.uncertain state.queued active.reservation stamp)
-    | none => (.release state.scenario.owner active.reservation,
-        Queue.release state.queued active.reservation)
-  have legal : NonordinaryRequest planned.1 := by
-    unfold planned
-    cases attempt <;> trivial
-  let sent := request state turn planned.1
-  change Quiet state (if sent.response == .processLost then (_ : State × List Effect) else _)
-  split
-  · apply Quiet.journal
-    exact (Quiet.request state turn planned.1 legal).reframe rfl rfl rfl
-  have retained (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
-      Quiet state ((if unknown || active.effective then
-        match active.write.target with
-        | .message target => { next with occupied := some {target}, enter := none }
-        | _ => next
-        else next), sent.effect :: recorded) := by
-    split
-    · cases active.write.target <;> exact quiet.reframe rfl rfl rfl
-    · exact quiet
-  have finish (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
-      Quiet state (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: recorded)
-        | .error cause => (journalCrash next { next with status := .completed 1 } turn,
-            sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])) := by
-    split
-    · exact quiet.reframe rfl rfl rfl
-    · apply Quiet.journal
-      apply Quiet.append quiet
-      exact Quiet.same rfl rfl rfl rfl
-  apply finish
-  apply retained
-  apply Quiet.journal
-  repeat' first
-    | (apply Quiet.append (Quiet.request state turn planned.1 legal)
-       exact Quiet.same rfl rfl rfl rfl)
-    | split
-
-private theorem resolved_quiet (state : State) (turn : Turn) (active : Notification)
-    (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (legal : NonordinaryTarget write.target) :
-    Quiet state (resolveNotificationWrite state turn active id write result) := by
-  have recorded := record_ordinary_unchanged (state := state) (id := id) (result := result) legal
-  refine ⟨resolveNotificationWrite_stable state turn active id write result, ?_, ?_⟩
-  · simp only [resolveNotificationWrite]
-    split
-    · exact recorded
-    · split
-      · exact (complete_quiet _ _ _ _).writes.trans recorded
-      · exact recorded
-    · exact (stop_quiet _ _ _ _).writes.trans recorded
-    · exact (stop_quiet _ _ _ _).writes
-  · simp only [resolveNotificationWrite]
-    split
-    · rfl
-    · split
-      · exact (complete_quiet _ _ _ _).requests
-      · rfl
-    · exact (stop_quiet _ _ _ _).requests
-    · exact (stop_quiet _ _ _ _).requests
 
 private theorem Quiet.rebase {state middle : State} {result : State × List Effect}
     (following : Quiet middle result)
@@ -175,10 +45,8 @@ private theorem Quiet.rebase {state middle : State} {result : State × List Effe
 
 private theorem abandoned_quiet (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (legal : NonordinaryTarget write.target) :
-    Quiet state (abandonOutstandingStep turn state (id, .ptyWrite write), []) := by
-  refine ⟨abandonOutstandingStep_stable _ _ _, ?_, rfl⟩
-  have unchanged := record_ordinary_unchanged (state := state) (id := id) (result := .possibleIO) legal
-  cases target : write.target <;> simpa only [abandonOutstandingStep, target, journal] using unchanged
+    Quiet state (abandonOutstandingStep turn state (id, .ptyWrite write), []) :=
+  ⟨abandonOutstandingStep_stable _ _ _, abandonStep_ordinary state (id, .ptyWrite write) legal, rfl⟩
 
 private theorem Quiet.choose {condition : Prop} [Decidable condition]
     (selected : Quiet state before) (fallback : Quiet state after) :
@@ -198,7 +66,7 @@ private theorem advance_quiet (state : State) (turn : Turn) (active : Notificati
     · exact Quiet.same rfl rfl rfl rfl
   split
   · split
-    · exact stop_quiet _ _ _ _
+    · exact stopNotification_quiet _ _ _ _
     · exact Quiet.same rfl rfl rfl rfl
   split
   · apply Quiet.journal
@@ -218,20 +86,20 @@ private theorem advance_quiet (state : State) (turn : Turn) (active : Notificati
         NonordinaryTarget write.target := by
       rwa [(ActiveWrite.request_matches issued).1, same]
     repeat' first
-      | exact stop_quiet _ _ _ _
-      | (apply Quiet.rebase (Quiet.request _ _ (.ptyWrite _) (by
+      | exact stopNotification_quiet _ _ _ _
+      | (apply Quiet.rebase (request_quiet _ _ (.ptyWrite _) (by
            first | exact permitted rfl (by assumption)
                  | exact permitted (echoedWrite (by assumption)) (by assumption)) _) <;> rfl)
-      | (apply Quiet.rebase ((Quiet.request _ _ (.ptyWrite _) (by
+      | (apply Quiet.rebase ((request_quiet _ _ (.ptyWrite _) (by
            first | exact permitted rfl (by assumption)
                  | exact permitted (echoedWrite (by assumption)) (by assumption)) _).append
            (abandoned_quiet _ _ _ _ (by
              first | exact permitted rfl (by assumption)
                    | exact permitted (echoedWrite (by assumption)) (by assumption)))) <;> rfl)
-      | (apply Quiet.rebase ((Quiet.request _ _ (.ptyWrite _) (by
+      | (apply Quiet.rebase ((request_quiet _ _ (.ptyWrite _) (by
            first | exact permitted rfl (by assumption)
                  | exact permitted (echoedWrite (by assumption)) (by assumption)) _).append
-           (resolved_quiet _ _ _ _ _ _ (by
+           (resolveNotificationWrite_nonordinary _ _ _ _ _ _ (by
              first | exact permitted rfl (by assumption)
                    | exact permitted (echoedWrite (by assumption)) (by assumption)))) <;> rfl)
       | apply Quiet.choose
@@ -256,7 +124,7 @@ private theorem startReserved_quiet (state next : State) (turn : Turn)
   have retained : Quiet sent.state (next, []) := Quiet.same messages writes input rfl
   have staged := startLiteral_quiet (journal sent.state next turn (.reserve reservation outcome) rowEffect)
     turn frozen insertion
-  exact ((Quiet.request state turn (.reserve state.scenario.owner reservation) trivial).append
+  exact ((request_quiet state turn (.reserve state.scenario.owner reservation) trivial).append
     (retained.journal turn (.reserve reservation outcome) (rowEffect := rowEffect))).append staged
 
 private theorem start_quiet (state : State) (turn : Turn) (editor : Editor.Inspection) :
@@ -265,10 +133,10 @@ private theorem start_quiet (state : State) (turn : Turn) (editor : Editor.Inspe
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact Quiet.same rfl rfl rfl rfl
-    | exact Quiet.request _ _ (.reserve _ _) trivial
+    | exact request_quiet _ _ (.reserve _ _) trivial
     | (apply startReserved_quiet <;> rfl)
     | (apply Quiet.journal
-       apply Quiet.append (Quiet.request _ _ (.reserve _ _) trivial)
+       apply Quiet.append (request_quiet _ _ (.reserve _ _) trivial)
        exact Quiet.same rfl rfl rfl rfl)
     | split
 
@@ -287,8 +155,8 @@ private theorem enter_quiet (state : State) (turn : Turn) (due : Due) (editor : 
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact Quiet.same rfl rfl rfl rfl
-    | exact Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)
-    | exact (Quiet.request _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)).append
+    | exact request_quiet _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)
+    | exact (request_quiet _ _ (.ptyWrite ⟨.message _, _, _, _, _⟩) trivial (due := due)).append
         (enterResult_quiet _ _ _ _ _ trivial)
     | split
 
@@ -347,8 +215,8 @@ theorem serviceMandatory_factor (prepared : PreparedInbox) (turn : Turn) (pendin
   let accounted := applyAccounting sent.state pending sent.response
   let staged := journal sent.state accounted.1 turn (.account pending sent.response)
     (applyAccounting_rowEffect sent.state pending sent.response)
-  have prefixReady := ((Quiet.request prepared.state turn (.account pending 0) trivial).append
-    (accounting_quiet sent.state pending sent.response)).journal turn (.account pending sent.response)
+  have prefixReady := ((request_quiet prepared.state turn (.account pending 0) trivial).append
+    (applyAccounting_quiet sent.state pending sent.response)).journal turn (.account pending sent.response)
       (rowEffect := applyAccounting_rowEffect sent.state pending sent.response)
   exact EndFactor.prepend (left := sent.effect :: accounted.2) prefixReady
     (ordinary_factor staged turn prepared.editor true)

@@ -81,59 +81,6 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
   singleLiteral := lineage.singleLiteral
   messageWriteOrder := lineage.messageWriteOrder
 
-@[spec_entry] theorem startNotification_messageLineage (state : State) (turn : Turn) (editor : Editor.Inspection)
-    (lineage : MessageLineage state) (idleAccounting : state.pending = none) (idle : state.notification = none)
-    (startLiteralLineage : ∀ (ready : State) (frozen : FrozenNotification) (insertion : String),
-      MessageLineage ready → ready.frozen = some frozen → ready.pending = none → ready.notification = none →
-      MessageLineage (startLiteral ready turn frozen insertion).1) :
-    MessageLineage (startNotification state turn editor).1 := by
-  unfold startNotification
-  simp only [Id.run, Pure.pure]
-  split
-  · exact lineage
-  split
-  · exact lineage
-  split
-  · exact lineage
-  · split
-    · rename_i id selected
-      split
-      · rename_i row found
-        have matchesRow := List.find?_some found
-        have recipient : row.recipient = state.scenario.recipient :=
-          beq_iff_eq.mp (Bool.and_eq_true_iff.mp matchesRow).2
-        split
-        · rename_i plan planned
-          split
-          · rename_i insertion inserted
-            let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
-            let sent := request state turn (.reserve state.scenario.owner reservation)
-            have issued := requestReserve_messageLineage state turn reservation lineage
-            split
-            · exact lineage
-            · rename_i stored committed
-              split
-              · rename_i outcome responded
-                split
-                · rename_i persisted
-                  let frozen : FrozenNotification := ⟨reservation, plan⟩
-                  let next := { sent.state with
-                    queued := stored
-                    queueSnapshot := fun key =>
-                      Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed
-                    frozen := some frozen }
-                  have validated := (reserve_result (state.queueSnapshot reservation.recipient) committed)
-                  have secured : MessageLineage next := installedReserve_messageLineage issued idle recipient validated
-                  split
-                  · exact startLiteralLineage _ frozen insertion secured.journal rfl idleAccounting idle
-                  · exact (fence_messageLineage secured (secured.noAwaitingLiteral idle)).journal
-                · exact issued
-              · exact issued
-          · exact lineage
-        · exact lineage
-      · exact lineage
-    · exact lineage
-
 @[spec_entry] theorem startNotification_supported (projection : MessageProjection) (state : State)
     (turn : Turn) (editor : Editor.Inspection) (lineage : MessageLineage state)
     (frontier : state.authorityFrontier) (idleAccounting : state.pending = none) (idle : state.notification = none)

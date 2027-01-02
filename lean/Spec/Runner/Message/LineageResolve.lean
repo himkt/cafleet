@@ -84,61 +84,6 @@ theorem notificationRecord_lineage (state : State) (turn : Turn) (active next : 
       subst entry
       exact ⟨attempt, Or.inr ⟨channel, past⟩⟩
 
-private theorem pendingWrite_data (active : Notification) (write : WriteRequest) (result : WriteResult)
-    (next : ActiveWrite) (id : RequestId) (prior : 0 < active.write.offset → active.effective = true)
-    (pin : LiteralPin active write) (valid : Response.matches (.ptyWrite write) (.write result) = true)
-    (produced : active.write.advance write result = .ok (.pending next)) :
-    next.target = active.write.target ∧ next.attempt = active.write.attempt ∧
-      (0 < next.offset → (active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective) = true) := by
-  obtain ⟨target, stage, attempt, offset, bytes⟩ := pin
-  cases result with
-  | noIO =>
-    cases shape : active.write.target <;> simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, shape] at produced
-    all_goals cases produced <;> exact ⟨shape, rfl, fun progress => by simp [prior progress]⟩
-  | failed | possibleIO =>
-    simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
-    cases produced
-  | accepted count =>
-    have fits : count ≤ write.bytes.length := by simpa [Response.matches] using valid
-    have within : ¬active.write.literal.bytes.length - active.write.offset < count := by
-      simpa only [bytes, List.length_drop] using Nat.not_lt.mpr fits
-    by_cases zero : count = 0
-    · subst count
-      simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
-      cases produced
-      exact ⟨rfl, rfl, fun progress => by simp [prior progress]⟩
-    · simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, zero, within] at produced
-      split at produced
-      · cases produced
-      · cases produced
-        exact ⟨rfl, rfl, fun _ => by simp [WriteRecord.possiblyEffective, Nat.pos_of_ne_zero zero]⟩
-
-private theorem completeWrite_data (active : Notification) (write : WriteRequest) (result : WriteResult)
-    (next : ActiveWrite) (pin : LiteralPin active write) (valid : Response.matches (.ptyWrite write) (.write result) = true)
-    (produced : active.write.advance write result = .ok (.complete next)) :
-    next.target = active.write.target ∧ next.attempt = active.write.attempt := by
-  obtain ⟨target, stage, attempt, offset, bytes⟩ := pin
-  cases result with
-  | noIO =>
-    cases shape : active.write.target <;> simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, shape] at produced
-    all_goals cases produced
-  | failed | possibleIO =>
-    simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
-    cases produced
-  | accepted count =>
-    have fits : count ≤ write.bytes.length := by simpa [Response.matches] using valid
-    have within : ¬active.write.literal.bytes.length - active.write.offset < count := by
-      simpa only [bytes, List.length_drop] using Nat.not_lt.mpr fits
-    by_cases zero : count = 0
-    · subst count
-      simp [ActiveWrite.advance, target, stage, attempt, offset, bytes] at produced
-      cases produced
-    · simp [ActiveWrite.advance, target, stage, attempt, offset, bytes, zero, within] at produced
-      split at produced
-      · cases produced
-        exact ⟨rfl, rfl⟩
-      · cases produced
-
 theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active : Notification)
     (id : RequestId) (write : WriteRequest) (result : WriteResult)
     (safe : MessageLineage state) (coherent : ReservationCoherent state)
@@ -157,20 +102,22 @@ theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active :
   have logged := notificationRecord_lineage state turn active (id := id) (write := write) (result := result)
   cases advanced with
   | pending next =>
-    obtain ⟨target, attemptEq, progress⟩ := pendingWrite_data active write result next id
-      (safe.activeProgress active installed) pinned valid observed
+    obtain ⟨target, attemptEq, offset⟩ := ActiveWrite.advance_fields observed
+    have progress (positive : 0 < next.offset) : (active.effective || record.possiblyEffective) = true := by
+      rcases offset with same | effective
+      · exact Bool.or_eq_true_iff.mpr (.inl (safe.activeProgress active installed (same ▸ positive)))
+      · exact Bool.or_eq_true_iff.mpr (.inr (effective id))
     simp only [resolveNotificationWrite, observed]
     exact logged { active with write := next, effective := active.effective || record.possiblyEffective }
       safe installed pinned channel past attempt unawaited rfl target attemptEq rfl progress
   | complete next =>
-    have wrote := activeWrite_complete_has_effect active.write write result next id observed
+    obtain ⟨target, attemptEq, effective⟩ := ActiveWrite.advance_fields observed
     let completed := { active with write := next, effective := true }
     let written := notificationRecord state turn id write result completed
-    have targetAndAttempt := completeWrite_data active write result next pinned valid observed
     have carried : MessageLineage written := logged completed safe installed pinned channel past attempt unawaited
-      rfl targetAndAttempt.1 targetAndAttempt.2 (by
+      rfl target attemptEq (by
         change true = (active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective)
-        rw [wrote, Bool.or_true]) (fun _ => rfl)
+        rw [effective id, Bool.or_true]) (fun _ => rfl)
     have same : ∀ pin, written.frozen = some pin → pin.reservation = completed.reservation := by
       intro pin frozen
       obtain ⟨actual, present, same⟩ := coherent.activeFrozen active installed
@@ -178,7 +125,7 @@ theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active :
       simpa only [← equal] using same
     simp only [resolveNotificationWrite, observed, addressed]
     exact completeNotification_messageLineage written turn completed notificationDestination carried rfl rfl
-      (targetAndAttempt.1.trans (safe.activeTarget active installed)) unawaited same
+      (target.trans (safe.activeTarget active installed)) unawaited same
   | stopped unknown =>
     let stopped := { active with effective := active.effective || record.possiblyEffective }
     let written := notificationRecord state turn id write result stopped

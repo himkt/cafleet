@@ -8,6 +8,8 @@ import Spec.Extension
 import Spec.Runner
 import Spec.Runner.Delivery
 import Spec.Runner.Checked
+import Spec.Runner.InputProjection
+import Spec.Runner.Message.History
 import Spec.Runtime
 
 namespace Conformance
@@ -221,13 +223,6 @@ theorem runner_iff (invocation : Runner.Scenario) (start : Runner.Checked.State)
     | cons x xs ih => cases ys <;> simp [ih]
   simp [Accepts, same]
 
-theorem runner_check_iff (invocation : Runner.Scenario) (start : Runner.Checked.State)
-    (turns : List Runner.Checked.Turn) (observed : Runner.Observation) (prior : Runner.Checked.Reachable start) :
-    Runner.Checked.check invocation start turns observed = .ok () ↔
-      Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner observed) := by
-  rw [runner_iff]
-  exact ⟨fun checked => ⟨prior, checked⟩, fun accepted => accepted.2⟩
-
 theorem runner_history {invocation : Runner.Scenario} {start : Runner.Checked.State}
     {turns : List Runner.Checked.Turn} {observed : Runner.Observation}
     (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner)
@@ -238,23 +233,34 @@ theorem runner_history {invocation : Runner.Scenario} {start : Runner.Checked.St
   exact ⟨final.runner, Runner.Planning.run_runner (Runner.Checked.run_checked checked).1,
     reached.runner, visible, status⟩
 
-theorem runner_rejects_changed_effects {invocation : Runner.Scenario} {start : Runner.Checked.State}
-    {turns : List Runner.Checked.Turn} {observed altered : Runner.Observation}
-    (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner)
-      (.runner observed)) (changed : altered.effects ≠ observed.effects) :
-    ¬ Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner altered) := by
-  intro other
-  obtain ⟨_, first, _⟩ := runner_history accepted
-  obtain ⟨_, second, _⟩ := runner_history other
+theorem runner_unique {invocation : Runner.Scenario} {start : Runner.Checked.State}
+    {turns : List Runner.Checked.Turn} {observed other : Runner.Observation}
+    (accepted : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner observed))
+    (also : Accepts (.runner invocation) (.runner start) (turns.map Turn.runner) (.runner other)) :
+    observed = other := by
+  obtain ⟨_, first, _, visible, status⟩ := runner_history accepted
+  obtain ⟨_, second, _, visible', status'⟩ := runner_history also
   unfold Runner.Trace at first second
-  exact changed (congrArg Prod.snd (Except.ok.inj (second.symm.trans first)))
+  obtain ⟨rfl, effects⟩ := Prod.mk.inj (Except.ok.inj (first.symm.trans second))
+  cases observed
+  cases other
+  simp only [Runner.Observation.mk.injEq]
+  exact ⟨effects, visible.trans visible'.symm, status.trans status'.symm⟩
 
-attribute [spec_entry] Accepts deliveryTrace operationMatches World.Reachable extensionTrace agentTrace runner_iff runner_check_iff
-  runner_history runner_rejects_changed_effects planning_runner
+theorem runner_attempts {invocation : Runner.Scenario} {start : Runner.Checked.State}
+    {turns : List Turn} {observed : Runner.Observation}
+    (accepted : Accepts (.runner invocation) (.runner start) turns (.runner observed)) :
+    (∀ key id, 0 < id → Runner.countAttempts (Runner.messageTarget key id) observed.visible.writes ≤ 1) ∧
+    (∀ key : Runner.OperationKey, Runner.countAttempts key.matchesInput observed.visible.writes ≤ 1) := by
+  obtain ⟨raw, rfl, checked⟩ := accepted
+  obtain ⟨_, _, ⟨_, _, reached⟩, visible, _⟩ := runner_history ((runner_iff ..).mpr checked)
+  rw [visible]
+  exact ⟨Runner.message_attempt_bound reached, Runner.at_most_one_input_attempt reached⟩
 
-#print axioms runner_iff
-#print axioms runner_check_iff
-#print axioms runner_history
-#print axioms runner_rejects_changed_effects
+attribute [spec_entry] Accepts deliveryTrace operationMatches World.Reachable extensionTrace agentTrace
+  runner_iff runner_history runner_unique runner_attempts planning_runner
+
+#print axioms runner_unique
+#print axioms runner_attempts
 
 end Conformance

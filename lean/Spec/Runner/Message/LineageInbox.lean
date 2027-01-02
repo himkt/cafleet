@@ -323,18 +323,4 @@ private theorem closingOperational (state : State) (turn : Turn) :
   rw [(prepareInbox_afterClosing state turn).status]
   simp [serviceClosing, noClosing]
 
-@[spec_entry] theorem InboxFields.running (fields : InboxFields before after)
-    (running : after.status = .running) : before.status = .running := by
-  rcases fields.status with same | stopped
-  · exact same.symm.trans running
-  · rw [stopped] at running
-    contradiction
-
-@[spec_entry] theorem InboxFields.phase (fields : InboxFields before after) :
-    after.messagePhase = before.messagePhase ∨ after.messagePhase = .down := by
-  rcases fields.status with same | down
-  · exact .inl (by simp only [State.messagePhase, same, fields.fenced, fields.pending,
-      fields.notification, fields.frozen])
-  · exact .inr (by simp [State.messagePhase, down])
-
 end Runner

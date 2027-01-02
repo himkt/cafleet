@@ -128,10 +128,18 @@ theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage 
           Nat.lt_of_lt_of_le id frame.occurrence⟩⟩
     · exact False.elim (unrelated record appended target addressed)
 
-theorem MessageLineage.filterAwaiting {state : State} (lineage : MessageLineage state)
-    (keep : RequestId × Request → Bool) : MessageLineage { state with awaiting := state.awaiting.filter keep } :=
-  lineage.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
-    fun _ member => (List.mem_filter.mp member).1, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
+@[spec_entry] theorem MessageWriteOrder.freshPreview (ordered : MessageWriteOrder state) (notificationDestination : MessageTarget) :
+    state.previewSeen notificationDestination state.requestChannel state.occurrence = false := by
+  unfold State.previewSeen
+  apply messageAttemptSeen_fresh
+  intro prior member target channel
+  obtain ⟨attempt, issued⟩ := ordered prior member notificationDestination target
+  have earlier : prior.requestId.occurrence < state.occurrence := by
+    change prior.requestId.invocation = state.requestChannel at channel
+    rcases issued with previous | current
+    · exact False.elim (Nat.ne_of_lt previous channel)
+    · exact current.2
+  exact Nat.lt_of_le_of_lt attempt earlier
 
 theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage state)
     {id : RequestId} {write : WriteRequest} {notificationDestination : MessageTarget}
@@ -150,20 +158,10 @@ theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage 
 
 theorem create_messageLineage {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
     MessageLineage state := by
-  unfold create at created
-  split at created
-  · contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause => rw [terminal] at created; cases created
-  | ok value =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause => rw [terminal, outer] at created; cases created
-    | ok configured =>
-      rw [terminal, outer] at created
-      cases created
-      constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
+  obtain ⟨_, _, rfl⟩ := create_eq created
+  constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
 
 attribute [spec_entry] State.previewTarget State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
-  MessageLineage.filterAwaiting create_messageLineage
+  create_messageLineage
 
 end Runner

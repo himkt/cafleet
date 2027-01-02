@@ -155,15 +155,10 @@ theorem Reachable.message_targets (history : Reachable turns effects state) :
   | initial created => exact Message.Targets.createdLocal created
   | @extend priorTurns priorEffects before turn emitted after prior advanced ih =>
     have key := step_recipientKey advanced
-    by_cases allowed : admissible before turn = true
-    · have success : (Except.ok (service before turn) : Except String (State × List Effect)) =
-          .ok (after, emitted) := by
-        simpa only [step, evaluate, allowed, ite_true] using advanced
-      have target : (service before turn).1 = after := congrArg Prod.fst (Except.ok.inj success)
-      have admitted : entryAdmissible before turn = true := (Bool.and_eq_true_iff.mp allowed).1
-      have localTargets := Message.Targets.serviceLocal ih admitted
-      simpa only [target, ← key] using localTargets
-    · simp [step, evaluate, allowed] at advanced
+    obtain ⟨allowed, advanced⟩ := step_service_eq advanced
+    have target : (service before turn).1 = after := congrArg Prod.fst advanced
+    have admitted := (Bool.and_eq_true_iff.mp allowed).1
+    simpa only [target, ← key] using Message.Targets.serviceLocal ih admitted
 
 theorem Reachable.message_writes_recipient (history : Reachable turns effects state) :
     ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →

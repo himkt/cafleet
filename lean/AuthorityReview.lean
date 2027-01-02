@@ -107,9 +107,7 @@ private def checkControlSocketClient : IO Unit := do
         [connected, written, ⟨3, .read .eof⟩]),
       ("EOF midway through a control header", "truncated control frame",
         [connected, written, ⟨3, .read (.bytes (ByteArray.mk #[0, 0]))⟩, ⟨4, .read .eof⟩])] do
-    match Runtime.ControlSocket.clientExchange false socketFrame 10 samples with
-    | .error cause => expectDecision label cause expected
-    | .ok _ => throw <| IO.userError s!"{label}: control client accepted the incomplete exchange"
+    expectFailure label (Runtime.ControlSocket.clientExchange false socketFrame 10 samples) expected
   let reply ← succeed "complete control reply" (Runtime.ControlSocket.clientExchange false socketFrame 10
     [connected, written, ⟨3, .read (.bytes socketFrame)⟩])
   let some reply := reply | throw <| IO.userError "a complete control reply must be returned"
@@ -133,17 +131,6 @@ private def checkControlSocketServer : IO Unit := do
 
 #eval checkControlSocketClient
 #eval checkControlSocketServer
-
-example (samples : List Runtime.ControlSocket.ClientSample) :
-    Conformance.Accepts (.controlClient false 10) (.controlClient socketFrame)
-      (samples.map Conformance.Turn.controlClient)
-      (.controlClient (Runtime.ControlSocket.clientExchange false socketFrame 10 samples)) :=
-  ⟨samples, rfl, rfl⟩
-
-example (before : Runtime.ControlSocket.ServerState) (event : Runtime.ControlSocket.ServerEvent) :
-    Conformance.Accepts .controlServer (.controlServer before) [.controlServer event]
-      (.controlServer (Runtime.ControlSocket.serverStep before event)) :=
-  rfl
 
 private def controlNonce : String := String.ofList (List.replicate 64 'a')
 
@@ -172,15 +159,6 @@ private def rejectExchange (label : String) (run : Events.Run) (service : Contro
     (wire : ControlFrame.Conversation) : IO Unit := do
   if (ControlExchange.run run service (framedExchange wire)).isOk then
     throw <| IO.userError s!"{label}: invalid raw exchange was accepted"
-
-example (run : Events.Run) (service : ControlExchange.Service) (exchange : ControlExchange.Exchange)
-    (cause : String) (result : ControlExchange.Result)
-    (rejected : ControlExchange.run run service exchange = .error cause) :
-    ¬Conformance.Accepts .control (.control run service) [.control exchange] (.control (.ok result)) := by
-  intro accepted
-  change ControlExchange.run run service exchange = .ok result at accepted
-  rw [rejected] at accepted
-  cases accepted
 
 private def checkRawHealthExchange : IO Unit := do
   let header := "{\"protocol_version\":3,\"kind\":\"health\",\"identity\":" ++ controlIdentity ++ "}"
@@ -324,38 +302,25 @@ private def checkConflictingSubmission : IO Unit := do
   rejectExchange "conflict cannot substitute a different remote error" controlRun service
     { wire with reply := frameBytes r#"{"protocol_version":3,"error":"different error"}"#.toUTF8 }
 
-private def checkSenderAfterReceiver : IO Unit := do
-  let (scenario, turn, _, wire) ← rawQueuedSubmission
-  rejectExchange "sender sampled after the receiver and its reply" controlRun (.runner scenario [] [] [(turn, [])])
-    { wire with sender := some ⟨3000000, 3000000, 3000000⟩ }
-
-private def checkSenderAfterFirstWrite : IO Unit := do
-  let (scenario, turn, _, wire) ← rawQueuedSubmission
-  let exchange := framedExchange { wire with sender := some ⟨750000, 750000, 750000⟩ }
-  let exchange := { exchange with client :=
-    [⟨0, .connect .connected⟩, ⟨500000, .write (.accepted 1)⟩,
-      ⟨1000000, .write (.accepted (wire.request.size - 1))⟩, ⟨2000000, .read (.bytes wire.reply)⟩] }
-  if (ControlExchange.run controlRun (.runner scenario [] [] [(turn, [])]) exchange).isOk then
-    throw <| IO.userError "sender sampled after the first request byte but before frame completion"
-
-private def checkSharedMonotonicOrder : IO Unit := do
+private def checkSubmissionTiming : IO Unit := do
   let (scenario, turn, request, wire) ← rawQueuedSubmission
+  let service : ControlExchange.Service := .runner scenario [] [] [(turn, [])]
+  rejectExchange "sender sampled after the receiver and its reply" controlRun service
+    { wire with sender := some ⟨3000000, 3000000, 3000000⟩ }
   let encoded := request.replace "6000000000" "6001500000"
-  rejectExchange "receiver monotonic reading regresses behind the earlier sender sample" controlRun
-    (.runner scenario [] [] [(turn, [])])
+  rejectExchange "receiver monotonic reading regresses behind the earlier sender sample" controlRun service
     { wire with sender := some ⟨0, 1500000, 0⟩, request := frameBytes encoded.toUTF8 }
-
-private def checkServerBeforeClientWrite (split : Bool) : IO Unit := do
-  let (scenario, turn, _, wire) ← rawQueuedSubmission
-  let chunks : List Runtime.ControlSocket.ClientSample :=
-    if split then [⟨500000, .write (.accepted 1)⟩,
-      ⟨1500000, .write (.accepted (wire.request.size - 1))⟩]
-    else [⟨1500000, .write (.accepted wire.request.size)⟩]
-  let exchange := { framedExchange wire with
-    client := [⟨0, .connect .connected⟩] ++ chunks ++ [⟨2000000, .read (.bytes wire.reply)⟩] }
-  if (ControlExchange.run controlRun (.runner scenario [] [] [(turn, [])]) exchange).isOk then
-    throw <| IO.userError (if split then "server completed the frame before the last client write"
-      else "server received the frame header before the first client write")
+  let splitWrite (finished : Nat) : List Runtime.ControlSocket.ClientSample :=
+    [⟨500000, .write (.accepted 1)⟩, ⟨finished, .write (.accepted (wire.request.size - 1))⟩]
+  for (label, senderWire, writes) in [
+      ("sender sampled after the first request byte but before frame completion",
+        { wire with sender := some ⟨750000, 750000, 750000⟩ }, splitWrite 1000000),
+      ("server received the frame header before the first client write",
+        wire, [⟨1500000, .write (.accepted wire.request.size)⟩]),
+      ("server completed the frame before the last client write", wire, splitWrite 1500000)] do
+    let exchange := { framedExchange senderWire with
+      client := [⟨0, .connect .connected⟩] ++ writes ++ [⟨2000000, .read (.bytes wire.reply)⟩] }
+    require label (!(ControlExchange.run controlRun service exchange).isOk)
 
 private def checkRawRunnerBackend : IO Unit := do
   let (scenario, turn, request, wire) ← rawQueuedSubmission
@@ -495,11 +460,7 @@ private def checkRawPermissionExchange : IO Unit := do
 #eval checkRawSubmissionExchange
 #eval checkRawPermissionExchange
 #eval checkConflictingSubmission
-#eval checkSenderAfterReceiver
-#eval checkSenderAfterFirstWrite
-#eval checkSharedMonotonicOrder
-#eval checkServerBeforeClientWrite false
-#eval checkServerBeforeClientWrite true
+#eval checkSubmissionTiming
 #eval checkRawRunnerBackend
 #eval checkRawShutdownExchange
 #eval checkDegradedSubmission

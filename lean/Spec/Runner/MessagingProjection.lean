@@ -343,56 +343,6 @@ theorem RequestAuthority.matches_after_inserts (projection : MessageProjection) 
   exact reservationMatches projection.key (projection.owner authority.owner) checked.reservation (authority.messageObservation projection)
     target owns (move.beforeSnapshot _) validated
 
-theorem MessageMove.writeFirst (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
-    {rows : List Storage.MessageRow} {records : List WriteRecord} {record : WriteRecord}
-    (target : r.recipient = key.recipient) (positive : 0 < r.id)
-    (first : firstMessageEffect key records record = some r.id)
-    (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (validated : Queue.validate rows r = .ok ()) :
-    MessageMove key (MessageView.ofRows key rows (.planned (r.plan owner))) records
-      (some (.write r.id.toNat))
-      (MessageView.ofRows key rows (.writing (r.plan owner))) (records ++ [record]) := by
-  obtain ⟨_, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
-  exact .firstWrite positive first (.write matched)
-
-theorem MessageProjection.first_write_move (projection : MessageProjection) (move : MessageMicrostep)
-    (writes : List WriteRecord) (record : WriteRecord) (authority : RequestAuthority)
-    (checked : ValidatedPreview authority.owner authority.observedOwner authority.paneLocked)
-    (action : move.action = .write record) (owner : authority.owner = move.owner)
-    (database : move.owner.database = projection.key.database)
-    (recipient : move.recipient = projection.key.recipient) (sameOwner : move.afterOwner = move.owner)
-    (target : checked.reservation.recipient = projection.key.recipient) (positive : 0 < checked.reservation.id)
-    (beforePhase : move.beforePhase = .reserved checked.reservation)
-    (afterPhase : move.afterPhase = .writing checked.reservation) (sameRows : move.afterRows = move.beforeRows)
-    (earlierRows : ∃ inserted, move.beforeRows = checked.rows ++ inserted)
-    (stamp : move.priorWrites = writes)
-    (first : firstMessageEffect projection.key writes record = some checked.reservation.id) :
-    MessageMove projection.key (projection.microstepView move false) writes
-      (projection.eventsAt move) (projection.microstepView move true) (writes ++ [record]) := by
-  have matchedAuthority : ∃ timestamp, Messaging.Matches projection.key.recipient.toNat
-      (Queue.projectedRows projection.key.recipient move.beforeRows)
-      (checked.reservation.plan (projection.owner move.owner))
-      timestamp (authority.messageObservation projection) := by
-    rw [← owner]
-    exact authority.matches_after_inserts projection checked earlierRows target
-  obtain ⟨_, matched⟩ := matchedAuthority
-  have event : projection.eventsAt move = some (.write checked.reservation.id.toNat) := by
-    simp [MessageProjection.eventsAt, stamp, action, database, recipient, first, guard]
-  rw [event]
-  simp [MessageProjection.microstepView, recipient, sameOwner, beforePhase, afterPhase, sameRows,
-    MessageProjection.phase, MessageView.ofRows]
-  exact .firstWrite positive first (.write matched)
-
-theorem MessageMove.writeSuffix (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
-    {rows : List Storage.MessageRow} {records : List WriteRecord} {record : WriteRecord}
-    (target : r.recipient = key.recipient) (sameAttempt : firstMessageEffect key records record = none)
-    (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
-    (validated : Queue.validate rows r = .ok ()) :
-    let view := MessageView.ofRows key rows (.writing (r.plan owner))
-    MessageMove key view records (some .suffix) view (records ++ [record]) := by
-  obtain ⟨_, matched⟩ := reservationMatches key owner r obs target owns snapshot validated
-  exact .laterWrite sameAttempt (.suffix matched)
-
 theorem MessageMove.complete (key : RecipientKey) (owner : Nat) (r : Queue.Reservation) (obs : Messaging.Observation)
     (completedAt : String) {rows : List Storage.MessageRow} {records : List WriteRecord}
     (target : r.recipient = key.recipient) (owns : obs.owns owner) (snapshot : Queue.Snapshot rows r.recipient)
@@ -591,42 +541,6 @@ theorem messaging_attempt_count {key : RecipientKey} {history : List Messaging.E
         simp
       · simp [equal, Ne.symm equal]
 
-theorem at_most_one_message_attempt {key : RecipientKey} {history : List Messaging.Event}
-    {view : MessageView} {records : List WriteRecord} (journal : MessageJournal key history view records)
-    (id : Int) (positive : 0 < id) : countAttempts (messageTarget key id) records ≤ 1 := by
-  rw [messaging_attempt_count journal id positive]
-  exact Messaging.at_most_one_attempt (messaging_projection journal) id.toNat
-
-theorem insertMessage_projects (projection : MessageProjection) (state : State) (turn : Turn)
-    (row : Storage.MessageRow) (database : projection.key.database = state.scenario.owner.database) :
-    let next := (insertMessage state turn row).1
-    ∃ event, MessageMove projection.key (projection.view state) state.writes event
-      (projection.view next) state.writes := by
-  dsimp only
-  obtain ⟨scenario, phase, _, rejected | inserted⟩ := insertMessage_journal state turn row
-  · unfold MessageProjection.view
-    rw [scenario, phase, rejected.2]
-    exact ⟨none, .stutter⟩
-  · obtain ⟨_, _, _, _, _, _, rows, positive, queued, noReservation, fresh⟩ := inserted
-    unfold MessageProjection.view
-    rw [scenario, phase, rows]
-    simp only [ite_eq_left database]
-    by_cases target : row.recipient = projection.key.recipient
-    · exact ⟨_, MessageMove.insert projection.key state.queued row _ state.writes target positive fresh queued noReservation⟩
-    · exact ⟨none, MessageMove.insertOther projection.key state.queued row _ state.writes target⟩
-
-theorem create_projects (projection : MessageProjection) {scenario : Scenario} {state : State}
-    (created : create scenario = .ok state) :
-    MessageJournal projection.key [] (projection.view state) state.writes := by
-  obtain ⟨identity, rows, writes, _, phase⟩ := create_message_fields created
-  unfold MessageProjection.view
-  rw [identity, rows, writes, phase]
-  split
-  · split
-    · exact .initial (projection.owner scenario.owner)
-    · exact .initial 0
-  · exact .initial 0
-
 def MessageProjection.Valid (projection : MessageProjection) (state : State) : Prop :=
   MessageJournal projection.key (projection.events state) (projection.view state) state.writes
 
@@ -657,10 +571,14 @@ theorem MessageProjection.Advance.trans {projection : MessageProjection} {before
 
 theorem MessageProjection.initial (projection : MessageProjection) {scenario : Scenario} {state : State}
     (created : create scenario = .ok state) : projection.Valid state := by
-  have empty := (create_message_fields created).2.2.2.1
-  unfold MessageProjection.Valid MessageProjection.events
-  rw [empty]
-  exact create_projects projection created
+  obtain ⟨_, _, rfl⟩ := create_eq created
+  unfold MessageProjection.Valid MessageProjection.view
+  dsimp only
+  split
+  · split
+    · exact .initial (projection.owner scenario.owner)
+    · exact .initial 0
+  · exact .initial 0
 
 theorem MessageProjection.Advance.valid {projection : MessageProjection} {before after : State}
     (advance : projection.Advance before after) (prior : projection.Valid before) : projection.Valid after := by
@@ -776,15 +694,6 @@ theorem insertMessages_advance (projection : MessageProjection) (turn : Turn)
     exact (insertMessage_advance projection state turn row database).trans
       (induction inserted.1 (effects ++ inserted.2) nextDatabase)
 
-theorem MessageProjection.reachable_of_advance (projection : MessageProjection)
-    {turns : List Turn} {effects : List Effect} {state : State}
-    (reachable : Reachable turns effects state)
-    (advance : ∀ {before turn emitted after}, step before turn emitted after →
-      projection.Valid before → projection.Advance before after) : projection.Valid state := by
-  induction reachable with
-  | initial created => exact projection.initial created
-  | extend _ transition previous => exact (advance transition previous).valid previous
-
 theorem recordWrite_stutter (projection : MessageProjection) (state : State) (id : RequestId)
     (request : WriteRequest) (result : WriteResult)
     (sameAttempt : firstMessageEffect projection.key state.writes ⟨id, request, result⟩ = none) :
@@ -792,32 +701,6 @@ theorem recordWrite_stutter (projection : MessageProjection) (state : State) (id
     MessageMove projection.key (projection.view state) state.writes none
       (projection.view recorded.1) recorded.1.writes := by
   exact .idleRecord sameAttempt
-
-theorem MessageSegment.unrelatedRecords (key : RecipientKey) (view : MessageView)
-    (before added : List WriteRecord)
-    (unrelated : ∀ record ∈ added, ∀ addressed, record.request.target ≠ .message addressed) :
-    MessageSegment key view before [] view (before ++ added) := by
-  induction added generalizing before with
-  | nil => simpa only [List.append_nil] using (MessageSegment.empty (key := key) (view := view) (records := before))
-  | cons record rest induction =>
-    have skipped : firstMessageEffect key before record = none := by
-      cases destination : record.request.target with
-      | message addressed => exact False.elim (unrelated record List.mem_cons_self addressed destination)
-      | ordinary _ _ | permission _ _ | human => simp [firstMessageEffect, destination]
-    let first := MessageSegment.empty.next (MessageMove.idleRecord (view := view) skipped)
-    have later := induction (before ++ [record]) (fun item member => unrelated item (List.mem_cons_of_mem _ member))
-    have combined : MessageSegment key view before [] view ((before ++ [record]) ++ rest) := first.concat later
-    simpa only [List.append_assoc, List.singleton_append] using combined
-
-theorem MessageProjection.Advance.unrelated {projection : MessageProjection} {before after : State}
-    (same : projection.view after = projection.view before) (messages : after.messages = before.messages)
-    (writes : List WriteRecord) (previousPrefix : after.writes = before.writes ++ writes)
-    (unrelated : ∀ record ∈ writes, ∀ addressed, record.request.target ≠ .message addressed) :
-    projection.Advance before after := by
-  refine ⟨[], ?_, ?_⟩
-  · exact projection.events_append before after [] (by simpa using messages)
-  · rw [same, previousPrefix]
-    exact MessageSegment.unrelatedRecords projection.key (projection.view before) before.writes writes unrelated
 
 theorem MessageSegment.foreignRecords (key : RecipientKey) (view : MessageView)
     (before added : List WriteRecord)
@@ -834,6 +717,18 @@ theorem MessageSegment.foreignRecords (key : RecipientKey) (view : MessageView)
     have later := induction (before ++ [record]) (fun item member => foreign item (List.mem_cons_of_mem _ member))
     have combined : MessageSegment key view before [] view ((before ++ [record]) ++ rest) := first.concat later
     simpa only [List.append_assoc, List.singleton_append] using combined
+
+theorem MessageProjection.Advance.unrelated {projection : MessageProjection} {before after : State}
+    (same : projection.view after = projection.view before) (messages : after.messages = before.messages)
+    (writes : List WriteRecord) (previousPrefix : after.writes = before.writes ++ writes)
+    (unrelated : ∀ record ∈ writes, ∀ addressed, record.request.target ≠ .message addressed) :
+    projection.Advance before after := by
+  refine ⟨[], ?_, ?_⟩
+  · exact projection.events_append before after [] (by simpa using messages)
+  · rw [same, previousPrefix]
+    apply MessageSegment.foreignRecords
+    intro record member addressed target
+    exact False.elim (unrelated record member addressed target)
 
 theorem MessageProjection.Advance.foreign {projection : MessageProjection} {before after : State}
     (beforeForeign : projection.key.database ≠ before.scenario.owner.database)
@@ -858,24 +753,22 @@ theorem MessageProjection.Advance.foreign {projection : MessageProjection} {befo
 
 attribute [spec_entry] messageTarget firstMessageEffect messageAttemptSeen message_count_append MessageView.ofRows
   RequestAuthority.messageObservation RequestAuthority.matches_after_inserts
-  MessageProjection.view MessageProjection.view_local create_projects
+  MessageProjection.view MessageProjection.view_local
   MessageProjection.microstepView MessageProjection.eventsAt MessageProjection.events
   MessageProjection.events_append
   MessageSegment MessageJournal.appendSegment MessageSegment.concat MessageProjection.Valid MessageProjection.Advance
   MessageProjection.Advance.refl MessageProjection.Advance.trans MessageProjection.Advance.unrelated
   MessageProjection.Advance.frame MessageProjection.Advance.foreign
-  MessageProjection.initial MessageProjection.Advance.valid MessageProjection.reachable_of_advance
+  MessageProjection.initial MessageProjection.Advance.valid
   insertMessage_advance insertMessages_advance journal_advance crashJournal_advance reserveJournal_advance
-  insertMessage_projects recordWrite_stutter MessageSegment.unrelatedRecords
-  MessageMove MessageMove.insert MessageMove.insertOther MessageMove.reserve MessageMove.writeFirst MessageMove.writeSuffix
-  MessageProjection.reserve_move MessageProjection.first_write_move MessageProjection.account_move
+  recordWrite_stutter
+  MessageMove MessageMove.insert MessageMove.insertOther MessageMove.reserve
+  MessageProjection.reserve_move MessageProjection.account_move
   MessageProjection.retire_move
   MessageMove.complete MessageMove.account MessageMove.release MessageMove.interrupt MessageMove.retire
   MessageMove.restart MessageMove.contention MessageJournal
-  messaging_projection messaging_attempt_count at_most_one_message_attempt
+  messaging_projection messaging_attempt_count
 
 #print axioms messaging_projection
 #print axioms messaging_attempt_count
-#print axioms at_most_one_message_attempt
-
 end Runner

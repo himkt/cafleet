@@ -227,13 +227,6 @@ private theorem literalReplyPreserver (turn : Turn) : LiteralReplyPreserver turn
   intro state active id write result
   exact resolveNotificationWrite_lineage state turn active id write result
 
-@[spec_entry] theorem lateReply_lineage (state : State) (turn : Turn) (reply : Reply)
-    (allowLiteralCompletion : Bool) (safe : MessageLineage state) (coherent : ReservationCoherent state)
-    (valid : Response.matches reply.request reply.response = true) :
-    MessageLineage (lateReply state turn reply allowLiteralCompletion).1 :=
-  lateReply_lineage_of_resolver state turn reply allowLiteralCompletion safe coherent valid
-    (literalReplyPreserver turn)
-
 @[spec_entry] theorem replyFold_prefix_lineage (turn : Turn) (allowLiteralCompletion : Bool)
     (processed remaining : List Reply) (initial : State × List Effect)
     (chronology : turn.replies = processed ++ remaining)

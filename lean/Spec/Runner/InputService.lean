@@ -19,21 +19,10 @@ namespace Runner.InputService
 def needsSubmittedResult (actual : Input.Row) (deferred : Bool) (selected : Input.Disposition) : Bool :=
   actual == .accepted && deferred && selected != .submitted
 
-private theorem appendTrace (first : Input.Trace identity source left middle)
-    (second : Input.Trace identity middle right target) :
-    Input.Trace identity source (left ++ right) target := by
-  induction first with
-  | nil => exact second
-  | cons step _ ih => exact .cons step (ih second)
-
 abbrev AttemptGroup := Nat × Nat
 
 def groupCount (group : Option AttemptGroup) : Nat :=
   if group.isSome then 1 else 0
-
-private theorem appendAttempts (left right : List Input.Event) :
-    Input.attempts (left ++ right) = Input.attempts left + Input.attempts right := by
-  simp [Input.attempts]
 
 private theorem groupCount_or (left right : Option AttemptGroup)
     (bounded : groupCount right + groupCount left ≤ 1) :
@@ -79,10 +68,10 @@ private def Entry.advanceGroup (entry : Entry)
     (transition : Input.Step entry.identity entry.current event next)
     (newGroup : Option AttemptGroup) (effectiveness : event.attempts = groupCount newGroup) :
     Entry := by
-  let reached := appendTrace entry.reachable (.cons transition .nil)
+  let reached := entry.reachable.append (.cons transition .nil)
   have attempts : Input.attempts (entry.history ++ [event]) =
       groupCount entry.group + groupCount newGroup := by
-    rw [appendAttempts, entry.groupExact]
+    rw [Input.attempts_append, entry.groupExact]
     simpa [Input.attempts] using effectiveness
   have bounded : groupCount entry.group + groupCount newGroup ≤ 1 :=
     attempts ▸ Input.atMostOneAttempt reached
@@ -353,7 +342,7 @@ private def EntryChange.trans (change : EntryChange old) (later : EntryChange ch
     EntryChange old := by
   have size : Input.attempts later.next.history =
       Input.attempts old.history + groupCount change.newGroup + groupCount later.newGroup := by
-    rw [later.samePrefix, change.samePrefix, appendAttempts, appendAttempts,
+    rw [later.samePrefix, change.samePrefix, Input.attempts_append, Input.attempts_append,
       change.groupAdded, later.groupAdded]
   have bounded := Input.atMostOneAttempt later.next.reachable
   rw [size] at bounded
@@ -361,10 +350,10 @@ private def EntryChange.trans (change : EntryChange old) (later : EntryChange ch
   exact ⟨later.next, change.suffix ++ later.suffix, later.sameKey.trans change.sameKey,
     later.sameIdentity.trans change.sameIdentity,
     by rw [later.samePrefix, change.samePrefix, List.append_assoc],
-    appendTrace change.trace (change.sameIdentity ▸ later.trace),
+    change.trace.append (change.sameIdentity ▸ later.trace),
     later.newGroup.or change.newGroup,
     by rw [later.groupExtended, change.groupExtended, Option.or_assoc],
-    by rw [appendAttempts, change.groupAdded, later.groupAdded, groupCount_or _ _ groupsBound]⟩
+    by rw [Input.attempts_append, change.groupAdded, later.groupAdded, groupCount_or _ _ groupsBound]⟩
 
 private def Entry.clearProgram (entry : Entry) : Entry :=
   { entry with literal := none, profile := none, pendingProgram := none }
@@ -447,7 +436,7 @@ inductive AccountingEdit (before after : State) : List WriteRecord → Prop wher
 private theorem EntryChange.noPrevious (edit : EntryChange old)
     (started : edit.newGroup = some group) : old.group = none := by
   have bounded := Input.atMostOneAttempt edit.next.reachable
-  rw [edit.samePrefix, appendAttempts, old.groupExact, edit.groupAdded, started] at bounded
+  rw [edit.samePrefix, Input.attempts_append, old.groupExact, edit.groupAdded, started] at bounded
   cases prior : old.group
   · rfl
   · simp [prior, groupCount] at bounded
@@ -1459,12 +1448,17 @@ private def serviceWriting (state : State) (context : Context) (turn : Turn) (en
   if canContinue || (!drained && context.fatalDrain.isNone) then return .same state
   return interrupt "composer_unreadable"
 
+theorem Entry.retire_key (entry : Entry) : entry.retire.key = entry.key := by
+  unfold Entry.retire
+  split <;> rfl
+
+theorem Entry.retire_group (entry : Entry) : entry.retire.group = entry.group := by
+  unfold Entry.retire
+  split <;> rfl
+
 theorem retire_entry (state : State) (key : OperationKey) :
     (retire state).entry key = (state.entry key).map Entry.retire := by
-  have sameKey (entry : Entry) : entry.retire.key = entry.key := by
-    unfold Entry.retire
-    split <;> rfl
-  simp [retire, State.entry, List.find?_map, Function.comp_def, sameKey]
+  simp [retire, State.entry, List.find?_map, Function.comp_def, Entry.retire_key]
 
 theorem retire_fragment (entry : Entry) :
     entry.retire.key = entry.key ∧ entry.retire.identity = entry.identity ∧

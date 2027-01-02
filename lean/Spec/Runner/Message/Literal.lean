@@ -72,24 +72,6 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
       simp only [beforePhase, afterPhase, unseen, noEffect, Bool.false_or, Bool.false_eq_true, ite_false, event]
       exact .idleRecord first
 
-theorem activeWrite_complete_has_effect (active : ActiveWrite) (write : WriteRequest)
-    (result : WriteResult) (next : ActiveWrite) (id : RequestId)
-    (accepted : active.advance write result = .ok (.complete next)) :
-    (⟨id, write, result⟩ : WriteRecord).possiblyEffective = true := by
-  cases result with
-  | possibleIO => rfl
-  | accepted count =>
-    by_cases empty : count = 0
-    · simp only [ActiveWrite.advance, empty, ite_true] at accepted
-      split at accepted <;> (first | contradiction | cases accepted)
-    · simp [WriteRecord.possiblyEffective, Nat.pos_of_ne_zero empty]
-  | failed =>
-    simp only [ActiveWrite.advance] at accepted
-    split at accepted <;> (first | contradiction | cases accepted)
-  | noIO =>
-    cases target : active.target <;> simp [ActiveWrite.advance, target] at accepted <;>
-      split at accepted <;> cases accepted
-
 def notificationRecord (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) (next : Notification) : State :=
   let logged := recordWrite state id write result
@@ -184,7 +166,7 @@ theorem resolveNotificationWrite_advance (projection : MessageProjection) (state
     exact recorded updated rfl rfl
   | complete next =>
     simp only [resolveNotificationWrite, observed, target]
-    have effective := activeWrite_complete_has_effect active.write write result next id observed
+    have effective := (ActiveWrite.advance_fields observed).2.2 id
     exact (recorded { active with write := next, effective := true } rfl
       (by simp only [effective, Bool.or_true])).trans (completion next observed)
   | stopped unknown =>

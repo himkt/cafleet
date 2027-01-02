@@ -19,29 +19,29 @@ theorem record_ordinary_unchanged {state : State} {id : RequestId} {write : Writ
     ordinaryWrites (recordWrite state id write result).1.writes = ordinaryWrites state.writes := by
   simp [recordWrite, ordinaryWrites, nonordinary_false safe]
 
+private theorem ordinaryRequests_map_eq_nil {α : Type} (items : List α) (emit : α → Effect)
+    (excluded : ∀ item, InputService.writeRequestOfEffect (emit item) = none) :
+    ordinaryRequests (items.map emit) = [] := by
+  have empty : (items.map emit).filterMap InputService.writeRequestOfEffect = [] := by
+    rw [List.filterMap_map, List.filterMap_eq_nil_iff]
+    exact fun item _ => excluded item
+  simp [ordinaryRequests, empty]
+
 private theorem ordinary_diagnostics (causes : List String) :
-    ordinaryRequests (causes.map .diagnostic) = [] := by
-  induction causes with
-  | nil => rfl
-  | cons cause rest ih => exact ih
+    ordinaryRequests (causes.map .diagnostic) = [] :=
+  ordinaryRequests_map_eq_nil causes .diagnostic (fun _ => rfl)
 
 private theorem ordinary_forwarded (reads : List (List UInt8)) :
-    ordinaryRequests (reads.map .forwardedOutput) = [] := by
-  induction reads with
-  | nil => rfl
-  | cons bytes rest ih => exact ih
+    ordinaryRequests (reads.map .forwardedOutput) = [] :=
+  ordinaryRequests_map_eq_nil reads .forwardedOutput (fun _ => rfl)
 
 private theorem ordinary_housekeeping (actions : List Housekeeping.Action) :
-    ordinaryRequests (actions.map .housekeeping) = [] := by
-  induction actions with
-  | nil => rfl
-  | cons action rest ih => exact ih
+    ordinaryRequests (actions.map .housekeeping) = [] :=
+  ordinaryRequests_map_eq_nil actions .housekeeping (fun _ => rfl)
 
 private theorem ordinary_status (effects : List DirectorStatus.Effect) :
-    ordinaryRequests (effects.map .directorStatus) = [] := by
-  induction effects with
-  | nil => rfl
-  | cons effect rest ih => exact ih
+    ordinaryRequests (effects.map .directorStatus) = [] :=
+  ordinaryRequests_map_eq_nil effects .directorStatus (fun _ => rfl)
 
 theorem beginDirectorStatus_ordinary (state : State) (turn : Turn) :
     ordinaryRequests (beginDirectorStatus state turn).2 = [] := by
@@ -52,9 +52,6 @@ theorem finishDirectorStatus_ordinary (before state : State) (turn : Turn) (read
     ordinaryRequests (finishDirectorStatus before state turn ready).2 = [] := by
   simp only [finishDirectorStatus, Id.run]
   repeat' first | rfl | apply ordinary_status | split
-
-def OrdinaryClean (before : State) (output : State × List Effect) : Prop :=
-  ordinaryWrites output.1.writes = ordinaryWrites before.writes ∧ ordinaryRequests output.2 = []
 
 private theorem resolveClosing_ordinary (state : State) (turn : Turn) (closing : Closing)
     (id : RequestId) (write : WriteRequest) (result : WriteResult)
@@ -192,13 +189,8 @@ private theorem abandonOutstanding_ordinary (state : State) (turn : Turn) (safe 
   exact fold state.awaiting { state with awaiting := [] } safe.awaiting
 
 private theorem ordinary_shutdownEffects (effects : List ShutdownInputEffect) :
-    ordinaryRequests (effects.map ShutdownInputEffect.toEffect) = [] := by
-  induction effects with
-  | nil => rfl
-  | cons effect remaining ih =>
-    cases effect <;>
-      simpa only [List.map_cons, ShutdownInputEffect.toEffect, ordinaryRequests,
-        List.filterMap_cons, InputService.writeRequestOfEffect] using ih
+    ordinaryRequests (effects.map ShutdownInputEffect.toEffect) = [] :=
+  ordinaryRequests_map_eq_nil effects ShutdownInputEffect.toEffect (by intro effect; cases effect <;> rfl)
 
 theorem shutdown_ordinary (state : State) (turn : Turn) (safe : Nonordinary state) :
     OrdinaryClean state (shutdown state turn) := by
@@ -228,119 +220,11 @@ theorem shutdown_ordinary (state : State) (turn : Turn) (safe : Nonordinary stat
     OrdinaryClean state (finishProcessLoss state turn, []) :=
   ⟨abandonOutstanding_ordinary state turn safe, rfl⟩
 
-private theorem account_ordinary (state : State) (pending : Accounting) (response : Response) :
-    OrdinaryClean state (applyAccounting state pending response) := by
-  simp only [OrdinaryClean, applyAccounting, fence]
-  repeat' first | exact ⟨rfl, rfl⟩ | split
-
-private theorem accountExchange_ordinary (state : State) (turn : Turn) (pending : Accounting) :
-    let sent := request state turn (.account pending 0)
-    let accounted := applyAccounting sent.state pending sent.response
-    OrdinaryClean state (accounted.1, sent.effect :: accounted.2) := by
-  let sent := request state turn (.account pending 0)
-  have clean := account_ordinary sent.state pending sent.response
-  refine ⟨clean.1, ?_⟩
-  change ordinaryRequests ([sent.effect] ++ _) = []
-  rw [ordinaryRequests_append, request_ordinary_empty (state := state) (turn := turn)
-    (operation := .account pending 0) trivial, clean.2]
-  rfl
-
-private theorem completeNotification_ordinary (state : State) (turn : Turn)
-    (active : Notification) (target : MessageTarget) :
-    OrdinaryClean state (completeNotification state turn active target) := by
-  unfold completeNotification
-  dsimp only
-  split
-  · let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-    apply accountExchange_ordinary _ turn pending
-  · exact ⟨rfl, rfl⟩
-
-set_option maxHeartbeats 800000 in
-private theorem stopNotification_ordinary (state : State) (turn : Turn)
-    (active : Notification) (unknown : Bool) :
-    OrdinaryClean state (stopNotification state turn active unknown) := by
-  unfold stopNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  by_cases unowned : (!state.owns turn || turn.shutdown) = true
-  · rw [ite_eq_left unowned]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right unowned]
-  by_cases missing : ((unknown || active.effective) &&
-      (if unknown || active.effective then active.attemptedAt else none).isNone) = true
-  · rw [ite_eq_left missing]
-    exact ⟨rfl, rfl⟩
-  rw [ite_eq_right missing]
-  let attempt := if unknown || active.effective then active.attemptedAt else none
-  let planned := match attempt with
-    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
-        Queue.uncertain state.queued active.reservation stamp)
-    | none => (.release state.scenario.owner active.reservation,
-        Queue.release state.queued active.reservation)
-  let sent := request state turn planned.1
-  have empty : ordinaryRequests [sent.effect] = [] := by
-    apply request_ordinary_empty
-    unfold planned
-    cases attempt <;> trivial
-  by_cases lost : (sent.response == .processLost) = true
-  · dsimp only [sent, planned, attempt] at lost
-    erw [ite_eq_left lost]
-    exact ⟨rfl, empty⟩
-  dsimp only [sent, planned, attempt] at lost
-  erw [ite_eq_right lost]
-  have occupiedStable (next : State) (same : ordinaryWrites next.writes = ordinaryWrites state.writes) :
-      ordinaryWrites (if unknown || active.effective then
-        match active.write.target with
-        | .message target => {next with occupied := some {target}, enter := none}
-        | _ => next
-        else next).writes = ordinaryWrites state.writes := by
-    split
-    · cases active.write.target <;> exact same
-    · exact same
-  have journalStable (before next : State) (action : MessageAction)
-      (rows : MessageRows before.queued action next.queued)
-      (same : ordinaryWrites next.writes = ordinaryWrites state.writes) :
-      ordinaryWrites (journal before next turn action rows).writes = ordinaryWrites state.writes := same
-  have finish (next : State) (recorded : List Effect)
-      (same : ordinaryWrites next.writes = ordinaryWrites state.writes)
-      (clean : ordinaryRequests recorded = []) :
-      OrdinaryClean state (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({next with closing}, sent.effect :: recorded)
-        | .error cause => (journalCrash next {next with status := .completed 1} turn,
-            sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])) := by
-    split
-    · refine ⟨same, ?_⟩
-      change ordinaryRequests ([sent.effect] ++ recorded) = []
-      rw [ordinaryRequests_append, empty, clean]
-      rfl
-    · refine ⟨same, ?_⟩
-      change ordinaryRequests ([sent.effect] ++ (recorded ++ _)) = []
-      rw [ordinaryRequests_append, ordinaryRequests_append, empty, clean]
-      rfl
-  apply finish
-  · apply occupiedStable
-    apply journalStable
-    repeat' first | rfl | split
-  · repeat' first | rfl | split
-
-set_option maxHeartbeats 400000 in
-private theorem resolveNotificationWrite_ordinary (state : State) (turn : Turn)
+theorem resolveNotificationWrite_nonordinary (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
     (target : NonordinaryTarget write.target) :
-    OrdinaryClean state (resolveNotificationWrite state turn active id write result) := by
-  have recorded := record_ordinary_unchanged (state := state) (id := id) (result := result) target
-  have compose {intermediate : State} {outcome : State × List Effect}
-      (same : ordinaryWrites intermediate.writes = ordinaryWrites state.writes)
-      (clean : OrdinaryClean intermediate outcome) : OrdinaryClean state outcome :=
-    ⟨clean.1.trans same, clean.2⟩
-  simp only [resolveNotificationWrite, journal]
-  repeat' first
-    | exact ⟨recorded, rfl⟩
-    | exact compose recorded (completeNotification_ordinary _ _ _ _)
-    | exact compose recorded (stopNotification_ordinary _ _ _ _)
-    | split
-  all_goals
-    have later := stopNotification_ordinary state turn active true
-    exact ⟨later.1, later.2⟩
+    Quiet state (resolveNotificationWrite state turn active id write result) :=
+  resolveNotificationWrite_quiet state turn active id write result (nonordinary_false target)
 
 private theorem resolveEnter_ordinary (state : State) (turn : Turn) (id : RequestId)
     (write : WriteRequest) (result : WriteResult) (target : NonordinaryTarget write.target) :
@@ -368,7 +252,7 @@ private theorem lateReply_ordinary (state : State) (turn : Turn) (reply : Reply)
       simpa only [issued, NonordinaryRequest] using requestSafe
     repeat' first
       | exact ⟨rfl, rfl⟩
-      | exact resolveNotificationWrite_ordinary _ _ _ _ _ _ target
+      | exact (resolveNotificationWrite_nonordinary _ _ _ _ _ _ target).clean
       | exact resolveClosing_ordinary _ _ _ _ _ _ target
       | exact ⟨resolveEnter_ordinary _ _ _ _ _ target, rfl⟩
       | exact ⟨record_ordinary_unchanged target, rfl⟩

@@ -81,11 +81,7 @@ theorem verify_at_cutoff (verification : Verification) (acquiredAt outputSeq : N
     verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed := by
   simp [verifySubmit]
 
-theorem submit_margin_boundary (now : Nat) :
-    submitHasMargin now (now + 2250) = true ∧ submitHasMargin now (now + 2249) = false := by
-  simp [submitHasMargin]
-
 attribute [spec_entry] schedule attemptDeadline literalCutoff submitHasMargin verificationCutoff
-  verifySubmit verify_at_cutoff submit_margin_boundary
+  verifySubmit verify_at_cutoff
 
 end Runner

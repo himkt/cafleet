@@ -19,44 +19,6 @@ private theorem request_excludes_human (state : State) (turn : Turn) (operation 
       exact excluded write human (congrArg Prod.snd same).symm
   · exact previous id write human member
 
-private theorem advance_preserves_target (active next : ActiveWrite) (write : WriteRequest) (result : WriteResult) :
-    (active.advance write result = .ok (.pending next) → next.target = active.target) ∧
-      (active.advance write result = .ok (.complete next) → next.target = active.target) := by
-  constructor <;> intro advanced <;> unfold ActiveWrite.advance at advanced
-  all_goals repeat' first | contradiction | split at advanced
-  all_goals
-    simp only [Pure.pure, Except.pure, Except.ok.injEq, WriteAdvance.pending.injEq,
-      WriteAdvance.complete.injEq, reduceCtorEq] at advanced <;> subst next <;> rfl
-
-@[spec_entry] theorem resolveNotificationWrite_notificationIsolated (state : State) (turn : Turn)
-    (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (installed : state.notification = some active) (isolated : NotificationIsolated state) :
-    NotificationIsolated (resolveNotificationWrite state turn active id write result).1 := by
-  obtain ⟨available, target, excluded⟩ := isolated active installed
-  unfold resolveNotificationWrite
-  split
-  · rename_i next advanced
-    have sameTarget := (advance_preserves_target active.write next write result).1 advanced
-    intro current present
-    let updated : Notification := { active with
-      write := next
-      effective := active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective }
-    have same : updated = current := Option.some.inj present
-    subst current
-    exact ⟨available, fun human => target (sameTarget.symm.trans human), excluded⟩
-  · rename_i next advanced
-    have sameTarget := (advance_preserves_target active.write next write result).2 advanced
-    cases write.target
-    all_goals first
-      | exact NotificationIsolated.empty complete_notification_none
-      | (intro current present
-         let updated : Notification := { active with write := next, effective := true }
-         have same : updated = current := Option.some.inj present
-         subst current
-         exact ⟨available, fun human => target (sameTarget.symm.trans human), excluded⟩)
-  · exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
-  · exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
-
 private theorem literalRequest_notificationIsolated (state : State) (turn : Turn)
     (active : Notification) (write : WriteRequest) (evidence : Option Queue.Attempt)
     (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)

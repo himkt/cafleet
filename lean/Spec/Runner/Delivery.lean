@@ -223,6 +223,22 @@ theorem preserves_attempt (result : advance active obs request written = .ok adv
     rw [← same]
     exact ⟨checked.attempt, checked.target⟩
 
+theorem short_submit_stops {active : Active} {obs : StageObservation} {request : WriteRequest}
+    {stage : Stage} {count : Nat} (authority : nextRequest active obs = .write request)
+    (scheduled : active.program.stages[active.cursor]? = some stage) (submit : stage.kind = .submit)
+    (positive : 0 < count) (short : count < request.bytes.length) :
+    ∃ advanced, advance active obs request (.accepted count) = .ok advanced ∧
+      advanced.next.written = active.written + count ∧
+      ∀ later, nextRequest advanced.next later = .stop "short_write" := by
+  cases count with
+  | zero => contradiction
+  | succ count =>
+    let next := { active with written := active.written + (count + 1), stopped := some "short_write" }
+    let progress := if active.written == 0 then Progress.firstBytes (count + 1) else .suffix (count + 1)
+    refine ⟨⟨next, progress⟩, ?_, rfl, fun _ => rfl⟩
+    simp [advance, advanceChecked, authority, scheduled, submit, Nat.le_of_lt short,
+      Nat.ne_of_lt short, next, progress, Except.map, Pure.pure, Except.pure]
+
 structure Turn where
   observation : StageObservation
   reply : Option (WriteRequest × WriteResult) := none
@@ -253,6 +269,6 @@ def replay (start : Active) : List Turn → Except String (List StepView)
     return observed :: (← replay next rest)
 
 attribute [spec_entry] productionCapability select Program.minimumAttemptMs Active.start Active.holdsPane
-  nextRequest advance preserves_attempt step replay
+  nextRequest advance preserves_attempt short_submit_stops step replay
 
 end Runner.Delivery

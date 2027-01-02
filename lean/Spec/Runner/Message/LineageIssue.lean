@@ -146,14 +146,7 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     have eq : active = current := Option.some.inj selected
     subst current
     change false = state.previewSeen (state.previewTarget reservation) state.requestChannel state.occurrence
-    symm
-    apply messageAttemptSeen_fresh
-    intro prior member target sameChannel
-    obtain ⟨within, past⟩ := lineage.messageWriteOrder prior member (state.previewTarget reservation) target
-    simp only [RequestId.precedes, State.nextId] at past
-    change prior.requestId.invocation = state.requestChannel at sameChannel
-    change prior.request.attempt < state.occurrence
-    omega
+    exact (lineage.messageWriteOrder.freshPreview (state.previewTarget reservation)).symm
   · intro current selected progress
     have eq : active = current := Option.some.inj selected
     subst current

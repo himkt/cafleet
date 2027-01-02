@@ -541,22 +541,7 @@ theorem abandonOutstanding_active_provenance (projection : MessageProjection) (s
       · rw [ite_eq_right stage] at backed ⊢
         exact backed
 
-theorem abandonOutstanding_provenance (projection : MessageProjection) (state : State) (turn : Turn)
-    (lineage : MessageLineage state)
-    (running : state.status = .running) (unfenced : state.fenced = false) (noPending : state.pending = none)
-    (database : projection.key.database = state.scenario.owner.database)
-    (recipient : projection.key.recipient = state.scenario.recipient)
-    (localReservation : ∀ active, state.notification = some active →
-      active.reservation.recipient = projection.key.recipient)
-    (prior : List (RequestId × Request)) (entry : RequestId × Request) (later : List (RequestId × Request))
-    (split : state.awaiting = prior ++ entry :: later) :
-    AbandonEntryProvenance projection
-      (prior.foldl (abandonOutstandingStep turn) { state with awaiting := [] }) entry :=
-  abandonOutstanding_active_provenance projection state turn lineage database recipient
-    (fun active installed => ⟨running, unfenced, noPending, localReservation active installed⟩)
-    prior entry later split
-
 attribute [spec_entry] stopNotification_lineage abandonOutstanding_lineage AbandonEntryProvenance.of_lineage
-  abandonOutstanding_active_provenance abandonOutstanding_provenance
+  abandonOutstanding_active_provenance
 
 end Runner

@@ -222,14 +222,6 @@ def journal (before after : State) (turn : Turn) (action : MessageAction)
     (rowEffect : MessageRows before.queued action after.queued := by exact .unchanged) : State :=
   { after with messages := after.messages ++ [messageMicrostep before after turn action rowEffect] }
 
-theorem journal_fields (before after : State) (turn : Turn) (action : MessageAction)
-    (rowEffect : MessageRows before.queued action after.queued) :
-    let next := journal before after turn action rowEffect
-    next.messages = after.messages ++ [messageMicrostep before after turn action rowEffect] ∧
-      next.queued = after.queued ∧ next.messagePhase = after.messagePhase ∧
-      next.writes = after.writes ∧ next.scenario = after.scenario :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
-
 def journalCrash (before after : State) (turn : Turn) (same : after.queued = before.queued := by rfl) : State :=
   journal before after turn .crash (same.symm ▸ MessageRows.unchanged)
 
@@ -239,28 +231,20 @@ def create (scenario : Scenario) : Except String State := do
   let outer ← OuterInput.configureSubmit {} [13]
   return { scenario, terminal, outer, requestChannel := scenario.invocation }
 
-theorem create_message_fields {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
-    state.scenario = scenario ∧ state.queued = [] ∧ state.writes = [] ∧
-      state.messages = [] ∧ state.messagePhase = .idle := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
+theorem create_eq {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
+    ∃ terminal outer, state = { scenario, terminal, outer, requestChannel := scenario.invocation } := by
+  unfold create at created
+  split at created
+  · contradiction
   cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause =>
-    simp [create, invalid, terminal] at created
-    contradiction
+  | error cause => rw [terminal] at created; cases created
   | ok value =>
     cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause =>
-      simp [create, invalid, terminal, outer] at created
-      contradiction
-    | ok outerState =>
-      simp [create, invalid, terminal, outer] at created
-      let expected : State := { scenario := scenario, terminal := value, outer := outerState, requestChannel := scenario.invocation }
-      change Except.ok expected = Except.ok state at created
-      have assigned := (Except.ok.inj created).symm
-      rw [assigned]
-      exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    | error cause => rw [terminal, outer] at created; cases created
+    | ok configured =>
+      rw [terminal, outer] at created
+      cases created
+      exact ⟨value, configured, rfl⟩
 
 def State.owns (state : State) (turn : Turn) : Bool :=
   turn.owner == .verified state.scenario.owner && !state.fenced
@@ -700,6 +684,15 @@ private def humanPending (entry : RequestId × Request) : Bool :=
 
 @[spec_entry] def transportDrainReady (state : State) (turn : Turn) : Bool :=
   !state.awaiting.any humanPending && quiescentDrain state turn
+
+@[spec_entry] theorem transportDrainReady_resize {state : State} {turn : Turn}
+    (ready : transportDrainReady state turn = true) :
+    turn.resizePending = false ∧ (0 < state.resizeSeq → state.resizeSeq < state.childOutputWatermark) := by
+  simp only [transportDrainReady, Bool.and_eq_true] at ready
+  have current := ready.2
+  cases transport : state.drainState <;> cases proof : state.drainProof <;> cases input : turn.drain <;>
+    simp [quiescentDrain, transport, proof, input, resizeOutputCurrent] at current
+  exact ⟨current.1.1.1.1, fun changed => current.1.1.1.2.resolve_left (Nat.ne_of_gt changed)⟩
 
 @[spec_entry] def State.retainedInteraction (state : State) : Delivery.Interaction :=
   if state.interactionEpisodes.candidate.isSome then .candidate
@@ -2064,22 +2057,6 @@ theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accoun
     simpa using serviceMandatory_single_request prepared turn pending
   · simp [valid] at advanced
 
-theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Accounting)
-    (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
-    (owner : turn.owner = .verified state.scenario.owner)
-    (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
-    (active : state.status = .running) (running : turn.shutdown = false)
-    (transportLive : (prepareTransport state turn).1.processLost = false)
-    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
-    (advanced : step state turn effects next) :
-    ∃ id, Effect.request id (.account pending 0) ∈ effects := by
-  obtain ⟨id, exactEffects⟩ := pending_accounting_exact state turn pending waiting regular owner
-    original live active running transportLive inboxLive advanced
-  have selected : Effect.request id (.account pending 0) ∈ effects.filter isZeroWaitAccounting := by
-    rw [exactEffects]
-    exact List.mem_cons_self
-  exact ⟨id, (List.mem_filter.mp selected).1⟩
-
 def run (state : State) : List Turn → Except String (State × List Effect)
   | [] => .ok (state, [])
   | turn :: turns => do
@@ -2089,6 +2066,31 @@ def run (state : State) : List Turn → Except String (State × List Effect)
 
 def Trace (state : State) (turns : List Turn) (effects : List Effect) (next : State) : Prop :=
   run state turns = .ok (next, effects)
+
+theorem Trace.cons_cases (following : Trace start (turn :: turns) effects last) :
+    ∃ next emitted rest, step start turn emitted next ∧
+      Trace next turns rest last ∧ effects = emitted ++ rest := by
+  unfold Trace run at following
+  cases advanced : evaluate start turn with
+  | error cause =>
+    rw [advanced] at following
+    cases following
+  | ok outcome =>
+    obtain ⟨next, emitted⟩ := outcome
+    rw [advanced] at following
+    change (do
+      let (finish, rest) ← run next turns
+      pure (finish, emitted ++ rest)) = .ok (last, effects) at following
+    cases remaining : run next turns with
+    | error cause =>
+      rw [remaining] at following
+      cases following
+    | ok outcome =>
+      obtain ⟨finish, rest⟩ := outcome
+      rw [remaining] at following
+      have equal : (finish, emitted ++ rest) = (last, effects) := Except.ok.inj following
+      cases equal
+      exact ⟨next, emitted, rest, advanced, remaining, rfl⟩
 
 inductive Reachable : List Turn → List Effect → State → Prop where
   | initial (created : create scenario = .ok state) : Reachable [] [] state
@@ -2104,27 +2106,8 @@ theorem Reachable.extend_trace (previous : Reachable before priorEffects start)
     cases one
     simpa using previous
   | cons turn turns ih =>
-    unfold Trace run at following
-    cases advanced : evaluate start turn with
-    | error cause =>
-      rw [advanced] at following
-      cases following
-    | ok pair =>
-      obtain ⟨next, emitted⟩ := pair
-      rw [advanced] at following
-      change (do
-        let (finish, rest) ← run next turns
-        pure (finish, emitted ++ rest)) = .ok (last, effects) at following
-      cases remaining : run next turns with
-      | error cause =>
-        rw [remaining] at following
-        cases following
-      | ok pair =>
-        obtain ⟨finish, rest⟩ := pair
-        rw [remaining] at following
-        have equal : (finish, emitted ++ rest) = (last, effects) := Except.ok.inj following
-        cases equal
-        simpa [List.append_assoc] using ih (.extend previous advanced) remaining
+    obtain ⟨_, _, _, advanced, remaining, rfl⟩ := following.cons_cases
+    simpa [List.append_assoc] using ih (.extend previous advanced) remaining
 
 def Start (scenario : Scenario) (before after : State) (effects : List Effect) : Prop :=
   (before.scenario = scenario ∧ after = before ∧ effects = []) ∨
@@ -2303,7 +2286,7 @@ attribute [spec_entry] State Observation create entryAdmissible correlatedRespon
   MessageMicrostep State.messagePhase canReopen accountingRequest accountingRequest_completed applyAccounting
   beginDirectorStatus finishDirectorStatus finishPrepared ordinaryRequestTurn serviceHousekeeping
   deliveryCapability
-  servicePending pending_accounting_due entryDue pending_accounting_evaluate isZeroWaitAccounting
+  servicePending pending_accounting_due entryDue isZeroWaitAccounting
   serviceMandatory_single_request pending_accounting_exact
   evaluate step run Trace Reachable Reachable.extend_trace
   Start step_exists check Accepts Witness.pendingAccounting

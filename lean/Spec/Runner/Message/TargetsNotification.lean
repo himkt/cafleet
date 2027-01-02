@@ -29,17 +29,6 @@ theorem completeLocal {active : Notification} {notificationDestination : Message
   · exact accounted
   · exact installedLocal
 
-private theorem interruptedTarget {active : ActiveWrite} {closer : Closing}
-    {now : Nat} {unknown : Bool}
-    (built : closeInterrupted active now unknown = .ok (some closer)) :
-    closer.target = active.target := by
-  unfold closeInterrupted at built
-  repeat' first
-    | contradiction
-    | exact (congrArg Closing.target built).symm
-    | (simp [Pure.pure, Except.pure] at built <;> exact (congrArg Closing.target built).symm)
-    | (split at built <;> try simp_all [Bind.bind, Except.bind, Pure.pure, Except.pure, throw])
-
 set_option maxHeartbeats 800000 in
 theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
     {turn : Turn} {unknown : Bool} (safe : At key state)
@@ -94,7 +83,7 @@ theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
     · rename_i result accepted
       cases result with
       | none => exact withNoClosing stable
-      | some closer => exact withClosing stable (by rwa [interruptedTarget accepted])
+      | some closer => exact withClosing stable (by rwa [closeInterrupted_target accepted])
     · exact stable
   apply finish
   apply occupiedStable
@@ -113,22 +102,6 @@ theorem stopLocal {active : Notification} {state : State} {key : RecipientKey}
        exact next)
     | split
 
-private theorem pendingTarget {active next : ActiveWrite} {write : WriteRequest} {result : WriteResult}
-    (advanced : active.advance write result = .ok (.pending next)) : next.target = active.target := by
-  unfold ActiveWrite.advance at advanced
-  repeat' first | contradiction | split at advanced
-  all_goals
-    simp only [Pure.pure, Except.pure, Except.ok.injEq, WriteAdvance.pending.injEq, reduceCtorEq] at advanced <;>
-      subst next <;> rfl
-
-private theorem completedTarget {active next : ActiveWrite} {write : WriteRequest} {result : WriteResult}
-    (advanced : active.advance write result = .ok (.complete next)) : next.target = active.target := by
-  unfold ActiveWrite.advance at advanced
-  repeat' first | contradiction | split at advanced
-  all_goals
-    simp only [Pure.pure, Except.pure, Except.ok.injEq, WriteAdvance.complete.injEq, reduceCtorEq] at advanced <;>
-      subst next <;> rfl
-
 theorem resolveNotificationLocal {key : RecipientKey} {state : State} {turn : Turn}
     {active : Notification} {id : RequestId} {write : WriteRequest} {result : WriteResult}
     (safe : At key state) (activeSafe : TargetLocal key active.write.target)
@@ -142,14 +115,14 @@ theorem resolveNotificationLocal {key : RecipientKey} {state : State} {turn : Tu
     let updated := {active with write := next, effective := active.effective || logged.2.possiblyEffective}
     have nextSafe : TargetLocal key updated.write.target := by
       change TargetLocal key next.target
-      rwa [pendingTarget advanced]
+      rwa [(ActiveWrite.advance_fields advanced).1]
     exact journalLocal (withNotification (state := logged.1) (active := updated) written nextSafe)
   · rename_i next advanced
     let updated := {active with write := next, effective := true}
     let staged := journal state {logged.1 with notification := some updated} turn (.write logged.2)
     have nextSafe : TargetLocal key updated.write.target := by
       change TargetLocal key next.target
-      rwa [completedTarget advanced]
+      rwa [(ActiveWrite.advance_fields advanced).1]
     have preserved : At key staged :=
       journalLocal (withNotification (state := logged.1) (active := updated) written nextSafe)
     cases target : write.target

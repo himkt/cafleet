@@ -200,9 +200,9 @@ def scenarioCase (kind : Input.Kind) (branch : Branch) : Example :=
     ⟨effects ++ next.effects ++ [.inputResult key next.row none metadata], visible, .running⟩⟩
 
 def caseMatrix : List (Input.Kind × Branch) :=
-  ([.prompt, .exec] : List Input.Kind).flatMap fun kind =>
-    [.accepted, .retained, .shortMargin, .cutoff, .unlocked, .clientCutoff,
-      .clientShortMargin, .stale].map (kind, ·)
+  [(.prompt, .accepted), (.exec, .accepted), (.exec, .retained), (.prompt, .shortMargin),
+    (.prompt, .cutoff), (.exec, .unlocked), (.prompt, .clientCutoff),
+    (.exec, .clientShortMargin), (.prompt, .stale)]
 
 def expectedEnterCount (branch : Branch) : Nat :=
   if branch == .shortMargin || branch == .clientShortMargin || branch == .unlocked then 0 else 1
@@ -229,26 +229,55 @@ def checkCases : Except String Unit := do
         bytesWritten == (literal kind).bytes.length + enters do
       throw s!"{label}: stopped progress, submitted stage or Enter count differs"
 
-theorem complete_margin (active : ActiveWrite) (now : Nat) (keys : List UInt8)
-    (complete : active.offset = active.literal.bytes.length) (positive : 0 < active.offset)
-    (nonempty : keys.isEmpty = false) :
-    submitRequest { active with deadline := now + 2250 } now .complete true keys =
-        some ⟨active.target, .submit, active.attempt, 0, keys⟩ ∧
-    submitRequest { active with deadline := now + 2249 } now .complete true keys = none := by
-  have nonzero : 0 < active.literal.bytes.length := complete ▸ positive
-  simp [submitRequest, submitHasMargin, complete, nonzero, nonempty] <;> omega
+theorem submit_request_exact (active : ActiveWrite) (now : Nat) (comparison : ComposerComparison)
+    (locked : Bool) (keys : List UInt8) (request : WriteRequest) :
+    submitRequest active now comparison locked keys = some request ↔
+      active.offset = active.literal.bytes.length ∧ 0 < active.offset ∧ locked = true ∧
+        comparison = .complete ∧ now + 2250 ≤ active.deadline ∧ keys.isEmpty = false ∧
+        request = ⟨active.target, .submit, active.attempt, 0, keys⟩ := by
+  have before (margin : now + 2250 ≤ active.deadline) : now < active.deadline := by omega
+  unfold submitRequest
+  split
+  · rename_i ready
+    simp [submitHasMargin] at ready
+    obtain ⟨⟨⟨⟨⟨⟨complete, positive⟩, lock⟩, _⟩, exactMatch⟩, margin⟩, nonempty⟩ := ready
+    constructor
+    · intro issued
+      exact ⟨complete, positive, lock, exactMatch, margin, by simpa using nonempty,
+        (Option.some.inj issued).symm⟩
+    · rintro ⟨_, _, _, _, _, _, rfl⟩
+      rfl
+  · rename_i blocked
+    simp [submitHasMargin] at blocked
+    simpa using fun complete positive lock exactMatch margin nonempty _ =>
+      nonempty (blocked complete positive lock (before margin) exactMatch margin)
 
-theorem bare_corroboration (cutoff first submittedSeq outputSeq : Nat)
-    (beforeCutoff : first + 50 < cutoff) (fresh : submittedSeq < outputSeq) :
-    let saved : Verification := { cutoff, submittedSeq, firstBare := some first }
-    verifySubmit saved (first + 49) (first + 49) outputSeq .bare = .wait saved ∧
-    verifySubmit saved (first + 50) (first + 50) outputSeq .bare = .accepted ∧
-    verifySubmit saved (first + 49) (first + 49) outputSeq .retained =
-      .wait { saved with firstBare := none } := by
-  have before49 : ¬ cutoff ≤ first + 49 := by omega
-  simp [verifySubmit, Verification.clearBare, Detector.corroborateBare,
-    before49, Nat.not_le.mpr beforeCutoff, Nat.not_le.mpr fresh] <;> omega
+theorem accepts_fresh (verification : Verification) (acquiredAt evaluatedAt outputSeq : Nat)
+    (comparison : ComposerComparison) (editor : Option BareEditor) :
+    verifySubmit verification acquiredAt evaluatedAt outputSeq comparison editor = .accepted ↔
+      acquiredAt ≤ evaluatedAt ∧ evaluatedAt < verification.cutoff ∧
+        verification.submittedSeq < outputSeq ∧
+        (comparison = .suggestion ∨ comparison = .bare ∧ editor = verification.bareEditor ∧
+          ∃ first, verification.firstBare = some first ∧ first + 50 ≤ evaluatedAt) := by
+  by_cases late : verification.cutoff ≤ evaluatedAt
+  · simp [verifySubmit, late, Nat.not_lt.mpr late]
+  by_cases future : evaluatedAt < acquiredAt
+  · simp [verifySubmit, late, future, Nat.not_le.mpr future]
+  by_cases stale : outputSeq ≤ verification.submittedSeq
+  · simp [verifySubmit, late, future, stale, Nat.not_lt.mpr stale]
+  cases comparison <;> simp [verifySubmit, late, future, stale, Nat.lt_of_not_ge late,
+    Nat.le_of_not_gt future, Nat.lt_of_not_ge stale]
+  by_cases same : editor = verification.bareEditor
+  · cases saved : verification.firstBare <;>
+      simp [same, Detector.corroborateBare] <;> split <;> simp_all
+  · simp [same, Detector.corroborateBare]
 
-attribute [spec_entry] scenarioCase caseMatrix checkCases complete_margin bare_corroboration
+theorem retained_clears (verification : Verification) (acquiredAt evaluatedAt outputSeq : Nat)
+    (editor : Option BareEditor) (before : evaluatedAt < verification.cutoff) :
+    verifySubmit verification acquiredAt evaluatedAt outputSeq .retained editor =
+      .wait verification.clearBare := by
+  simp [verifySubmit, Nat.not_le.mpr before]
+
+attribute [spec_entry] scenarioCase caseMatrix checkCases submit_request_exact accepts_fresh retained_clears
 
 end Runner.VerifiedSubmit

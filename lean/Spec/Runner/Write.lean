@@ -123,6 +123,21 @@ def WriteRecord.possiblyEffective (event : WriteRecord) : Bool :=
   | .accepted n => n > 0
   | _ => false
 
+theorem ActiveWrite.advance_fields {active : ActiveWrite} {write : WriteRequest} {result : WriteResult}
+    {outcome : WriteAdvance} (advanced : active.advance write result = .ok outcome) :
+    let effective := ∀ id, (⟨id, write, result⟩ : WriteRecord).possiblyEffective = true
+    match outcome with
+    | .pending next => next.target = active.target ∧ next.attempt = active.attempt ∧
+        (next.offset = active.offset ∨ effective)
+    | .complete next => next.target = active.target ∧ next.attempt = active.attempt ∧ effective
+    | .stopped _ => True := by
+  unfold ActiveWrite.advance at advanced
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at advanced
+  split at advanced
+  · cases advanced
+  · repeat' first | contradiction | split at advanced
+    all_goals cases advanced <;> simp_all [WriteRecord.possiblyEffective, Nat.pos_iff_ne_zero]
+
 def countAttempts (matchesTarget : WriteTarget → Bool) (history : List WriteRecord) : Nat :=
   ((history.filterMap fun record =>
     if matchesTarget record.request.target && record.possiblyEffective then

@@ -128,36 +128,9 @@ private theorem inspectedLocal (safe : At key state) : At key (inspectOccupied s
   · exact safe
 
 theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state turn).state := by
-  unfold prepareInbox
-  let closed := serviceClosing state turn
-  have first : At key closed.1 := closeLocal safe
-  let forwarded := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost then
-    forwardHuman closed.1 turn else (closed.1, [])
-  have second : At key forwarded.1 := by
-    unfold forwarded
-    split
-    · exact forwardLocal first
-    · exact first
-  let drained := drainInbox forwarded.1 turn
-  have third : At key drained.1 := by
-    unfold drained drainInbox
-    split
-    · exact second
-    · exact drainedLocal second
-  let status := beginInboxStatus drained.1 turn
-  have ready : At key status.1 := by
-    unfold status beginInboxStatus
-    split
-    · exact third
-    · exact beginDirectorLocal third
-  let deadlines := schedule status.1.deadlines (status.1.occupied.map (·.target)) turn.now turn.service
-  let scheduled := {status.1 with deadlines := deadlines.2}
-  let editor := inspectEditor scheduled
-  let inspected := inspectOccupied scheduled deadlines.1 editor
-  have fourth : At key inspected := inspectedLocal ready
-  change At key (if ordinaryBarrierCleared inspected editor
-    then {inspected with ordinaryBarrier := none} else inspected)
-  split <;> exact fourth
+  exact prepareInbox_preserves (At key) safe (fun _ => closeLocal)
+    (fun _ => forwardLocal) (fun _ => drainedLocal) (fun _ => beginDirectorLocal)
+    (fun _ _ valid => valid) (fun _ _ _ => inspectedLocal) (fun _ valid => valid)
 
 private theorem withEnter {entry : EnterAuthority} (safe : At key state)
     (recipient : entry.target.key = key) : At key {state with enter := some entry} := by

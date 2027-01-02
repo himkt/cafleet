@@ -1,5 +1,4 @@
-import Spec.Runner.Message.Dispatch
-import Spec.Runner.Message.Requests
+import Spec.Runner.Message.LineageFresh
 
 namespace Runner
 
@@ -26,37 +25,34 @@ private theorem Frontier.journal {before after : State} (safe : Frontier after)
     {rows : MessageRows before.queued action after.queued} :
     Frontier (journal before after turn action rows) := ⟨safe.fresh, safe.channel⟩
 
-private theorem abandonStepFrontier (safe : Frontier state) :
-    Frontier (abandonOutstandingStep turn state entry) := by
+private def FrontierFields (before after : State) : Prop :=
+  after.requestAuthorities = before.requestAuthorities ∧
+    after.nextId = before.nextId ∧
+    after.scenario.invocation = before.scenario.invocation
+
+private theorem abandonStepFields (state : State) (turn : Turn) (entry : RequestId × Request) :
+    FrontierFields state (abandonOutstandingStep turn state entry) := by
   rcases entry with ⟨id, operation⟩
-  have preserved : (abandonOutstandingStep turn state (id, operation)).requestAuthorities = state.requestAuthorities ∧
-      (abandonOutstandingStep turn state (id, operation)).requestChannel = state.requestChannel ∧
-      (abandonOutstandingStep turn state (id, operation)).occurrence = state.occurrence ∧
-      (abandonOutstandingStep turn state (id, operation)).scenario.invocation = state.scenario.invocation := by
-    unfold abandonOutstandingStep
-    split
-    · rename_i write
-      cases write.target <;> exact ⟨rfl, rfl, rfl, rfl⟩
-    · exact ⟨rfl, rfl, rfl, rfl⟩
-  exact safe.same preserved.1 preserved.2.1 preserved.2.2.1 (Nat.le_of_eq preserved.2.2.2.symm)
+  unfold abandonOutstandingStep
+  split
+  · rename_i write
+    cases write.target <;> exact ⟨rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl⟩
+
+private theorem Frontier.ofFields {before after : State} (safe : Frontier before)
+    (fields : FrontierFields before after) : Frontier after := by
+  have channel : after.requestChannel = before.requestChannel := congrArg RequestId.invocation fields.2.1
+  refine ⟨authorityFrontier_transport safe.fresh fields.1 (.inl fields.2.1.symm), ?_⟩
+  rw [channel, fields.2.2]
+  exact safe.channel
+
+private theorem abandonStepFrontier (safe : Frontier state) :
+    Frontier (abandonOutstandingStep turn state entry) :=
+  safe.ofFields (abandonStepFields state turn entry)
 
 private theorem Frontier.created (created : create scenario = .ok state) : Frontier state := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
-  cases frame : Terminal.initial scenario.rows scenario.cols with
-  | error cause =>
-    simp [create, invalid, frame] at created
-    contradiction
-  | ok terminal =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause =>
-      simp [create, invalid, frame, outer] at created
-      contradiction
-    | ok initial =>
-      simp [create, invalid, frame, outer] at created
-      cases created
-      exact ⟨by simp [State.authorityFrontier], Nat.le_refl _⟩
+  obtain ⟨_, _, rfl⟩ := create_eq created
+  exact ⟨by simp [State.authorityFrontier], Nat.le_refl _⟩
 
 private theorem accountingFrontier (safe : Frontier state) :
     Frontier (applyAccounting state pending response).1 := by
@@ -77,15 +73,8 @@ private theorem ordinaryFrontier (safe : Frontier state) :
   | ok result =>
     rcases result with ⟨input, effects, writes⟩
     rw [serviceOrdinary, ite_eq_right blocked, serviced]
-    refine ⟨authorityFrontier_transport safe.fresh rfl ?_, safe.channel⟩
-    let count := effects.countP (fun effect => match effect with | .request .. => true | _ => false)
-    change state.nextId = ⟨state.requestChannel, state.occurrence + count⟩ ∨
-      state.nextId.precedes ⟨state.requestChannel, state.occurrence + count⟩
-    by_cases empty : count = 0
-    · exact .inl (by simp [State.nextId, empty])
-    · exact .inr (.inr ⟨rfl, by
-        change state.occurrence < state.occurrence + count
-        omega⟩)
+    exact ⟨authorityFrontier_transport safe.fresh rfl (nextId_progress rfl (Nat.le_add_right _ _)),
+      safe.channel⟩
 
 private theorem humanFrontier (safe : Frontier state) (written : humanWrite state count = .ok next) :
     Frontier next := by
@@ -272,56 +261,28 @@ private theorem lateFrontier (safe : Frontier state) :
     | (apply humanFrontier _ (by assumption); exact safe.same rfl rfl rfl (Nat.le_refl _))
     | split
 
-private def FrontierFields (before after : State) : Prop :=
-  after.requestAuthorities = before.requestAuthorities ∧
-    after.requestChannel = before.requestChannel ∧
-    after.occurrence = before.occurrence ∧
-    after.scenario.invocation = before.scenario.invocation
-
 private theorem abandonFields (state : State) (turn : Turn) :
     FrontierFields state (abandonOutstanding state turn) := by
-  have preserves (current : State) (entry : RequestId × Request) :
-      FrontierFields current (abandonOutstandingStep turn current entry) := by
-    obtain ⟨id, operation⟩ := entry
-    unfold abandonOutstandingStep
-    split
-    · rename_i write
-      cases write.target <;> exact ⟨rfl, rfl, rfl, rfl⟩
-    · exact ⟨rfl, rfl, rfl, rfl⟩
-  have fold (entries : List (RequestId × Request)) (current : State) :
-      FrontierFields current (entries.foldl (abandonOutstandingStep turn) current) := by
-    induction entries generalizing current with
-    | nil => exact ⟨rfl, rfl, rfl, rfl⟩
-    | cons entry rest ih =>
-      obtain ⟨authority₁, channel₁, occurrence₁, invocation₁⟩ := preserves current entry
-      obtain ⟨authority₂, channel₂, occurrence₂, invocation₂⟩ :=
-        ih (abandonOutstandingStep turn current entry)
-      exact ⟨authority₂.trans authority₁, channel₂.trans channel₁,
-        occurrence₂.trans occurrence₁, invocation₂.trans invocation₁⟩
-  exact fold state.awaiting { state with awaiting := [] }
+  unfold abandonOutstanding
+  apply List.foldlRecOn (motive := FrontierFields state)
+  · exact ⟨rfl, rfl, rfl⟩
+  · intro current prior entry _
+    obtain ⟨authorities, nextId, invocation⟩ := abandonStepFields current turn entry
+    exact ⟨authorities.trans prior.1, nextId.trans prior.2.1, invocation.trans prior.2.2⟩
 
-private theorem abandonFrontier (safe : Frontier state) : Frontier (abandonOutstanding state turn) := by
-  obtain ⟨authority, channel, occurrence, invocation⟩ := abandonFields state turn
-  exact safe.same authority channel occurrence (Nat.le_of_eq invocation.symm)
+private theorem abandonFrontier (safe : Frontier state) : Frontier (abandonOutstanding state turn) :=
+  safe.ofFields (abandonFields state turn)
 
 private theorem finishLossFrontier (safe : Frontier state) : Frontier (finishProcessLoss state turn) := by
   unfold finishProcessLoss
   exact (abandonFrontier (turn := turn) safe).same rfl rfl rfl (Nat.le_refl _)
-
-private theorem reopenInvocation (admitted : entryAdmissible state turn = true)
-    (opened : turn.reopen = some scenario) : state.scenario.invocation < scenario.invocation := by
-  have allowed : canReopen state scenario turn = true := by
-    simp only [entryAdmissible, opened, Bool.and_eq_true] at admitted
-    exact admitted.1.1.1.1.1.1.1
-  simp only [canReopen, Bool.and_eq_true, decide_eq_true_eq] at allowed
-  exact allowed.1.2
 
 private theorem reopenFrontier (safe : Frontier state) (admitted : entryAdmissible state turn = true) :
     Frontier (reopen state turn).1 := by
   cases opened : turn.reopen with
   | none => simpa only [reopen, opened, Id.run, Pure.pure] using safe
   | some scenario =>
-    have later := reopenInvocation admitted opened
+    have later := entryAdmissible_reopenInvocation admitted opened
     have abandoned := abandonFrontier (turn := turn) safe
     have fields := abandonFields state turn
     have replacement : state.nextId.precedes ⟨scenario.invocation, 0⟩ :=
@@ -331,7 +292,7 @@ private theorem reopenFrontier (safe : Frontier state) (admitted : entryAdmissib
     · split
       · exact safe.same rfl rfl rfl (Nat.le_of_lt later)
       · have future : (abandonOutstanding state turn).scenario.invocation ≤ scenario.invocation :=
-          Nat.le_trans (Nat.le_of_eq fields.2.2.2) (Nat.le_of_lt later)
+          Nat.le_trans (Nat.le_of_eq fields.2.2) (Nat.le_of_lt later)
         repeat' first
           | exact abandoned.same rfl rfl rfl (Nat.le_refl _)
           | exact abandoned.same rfl rfl rfl future
@@ -347,10 +308,8 @@ private theorem shutdownFrontier (safe : Frontier state) : Frontier (shutdown st
   let next := { retired with input := settled.input, occurrence := settled.occurrence }
   have abandoned := abandonFrontier (turn := turn) safe
   have monotone : retired.occurrence ≤ settled.occurrence := shutdownOrdinary_occurrence retired turn
-  have advanced : retired.nextId = next.nextId ∨ retired.nextId.precedes next.nextId := by
-    rcases Nat.eq_or_lt_of_le monotone with same | later
-    · exact .inl (congrArg (RequestId.mk retired.requestChannel) same)
-    · exact .inr (.inr ⟨rfl, later⟩)
+  have advanced : retired.nextId = next.nextId ∨ retired.nextId.precedes next.nextId :=
+    nextId_progress rfl monotone
   have nextSafe : Frontier next := ⟨authorityFrontier_transport abandoned.fresh rfl advanced, abandoned.channel⟩
   unfold shutdown
   dsimp only
@@ -367,31 +326,14 @@ private theorem insertFrontier (safe : Frontier state) : Frontier (insertMessage
   unfold insertMessage
   split <;> exact safe.same rfl rfl rfl (Nat.le_refl _)
 
-private theorem foldFrontier {α : Type} (perform : State → α → State × List Effect)
-    (stepSafe : ∀ state item, Frontier state → Frontier (perform state item).1)
-    (items : List α) (before : State × List Effect) (safe : Frontier before.1) :
-    Frontier (items.foldl (fun acc item =>
-      let emitted := perform acc.1 item
-      (emitted.1, acc.2 ++ emitted.2)) before).1 := by
-  induction items generalizing before with
-  | nil => exact safe
-  | cons item rest ih => exact ih _ (stepSafe before.1 item safe)
-
 private theorem transportFrontier (safe : Frontier state) (admitted : entryAdmissible state turn = true) :
-    Frontier (prepareTransport state turn).1 := by
-  have opened := reopenFrontier safe admitted
-  by_cases lost : (reopen state turn).1.processLost = true
-  · simpa only [prepareTransport, lost, ite_true] using opened
-  simp [prepareTransport, lost]
-  apply foldFrontier (fun state reply => lateReply state turn reply _) (fun _ _ => lateFrontier)
-  apply foldFrontier (fun state row => insertMessage state turn row) (fun _ _ => insertFrontier)
-  have prepared := housekeepingFrontier (turn := turn) opened
-  split <;> exact prepared.same rfl rfl rfl (Nat.le_refl _)
+    Frontier (prepareTransport state turn).1 :=
+  prepareTransport_preserves Frontier (reopenFrontier safe admitted)
+    (fun _ => housekeepingFrontier) (fun _ valid => valid.same rfl rfl rfl (Nat.le_refl _))
+    (fun _ valid => valid.same rfl rfl rfl (Nat.le_refl _))
+    (fun _ _ => insertFrontier) (fun _ _ => lateFrontier)
 
-private theorem drainFrontier (safe : Frontier state) : Frontier (drainInbox state turn).1 := by
-  unfold drainInbox
-  split
-  · exact safe
+private theorem drainFrontier (safe : Frontier state) : Frontier (drainTransport state turn).1 := by
   unfold drainTransport
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first | exact safe.same rfl rfl rfl (Nat.le_refl _) | split
@@ -416,33 +358,10 @@ private theorem inspectFrontier (safe : Frontier state) : Frontier (inspectOccup
   unfold inspectOccupied
   repeat' first | exact safe.same rfl rfl rfl (Nat.le_refl _) | split
 
-private theorem prepareFrontier (safe : Frontier state) : Frontier (prepareInbox state turn).state := by
-  unfold prepareInbox
-  let closed := serviceClosing state turn
-  let human := if closed.1.status == .running && !closed.1.transportStopped && !closed.1.processLost
-    then forwardHuman closed.1 turn else (closed.1, [])
-  have closedSafe := closingFrontier (turn := turn) safe
-  have humanSafe : Frontier human.1 := by
-    unfold human
-    split
-    · exact forwardFrontier closedSafe
-    · exact closedSafe
-  let drained := drainInbox human.1 turn
-  have drainedSafe : Frontier drained.1 := drainFrontier humanSafe
-  have begun : Frontier (beginInboxStatus drained.1 turn).1 := by
-    unfold beginInboxStatus
-    split
-    · exact drainedSafe
-    · exact beginStatusFrontier drainedSafe
-  let status := (beginInboxStatus drained.1 turn).1
-  let scheduled := schedule status.deadlines (status.occupied.map (·.target)) turn.now turn.service
-  let prepared := { status with deadlines := scheduled.2 }
-  let editor := inspectEditor prepared
-  let inspected := inspectOccupied prepared scheduled.1 editor
-  have inspectedSafe : Frontier inspected := inspectFrontier (begun.same rfl rfl rfl (Nat.le_refl _))
-  change Frontier (if ordinaryBarrierCleared inspected editor
-    then { inspected with ordinaryBarrier := none } else inspected)
-  split <;> exact inspectedSafe.same rfl rfl rfl (Nat.le_refl _)
+private theorem prepareFrontier (safe : Frontier state) : Frontier (prepareInbox state turn).state :=
+  prepareInbox_preserves Frontier safe (fun _ => closingFrontier) (fun _ => forwardFrontier)
+    (fun _ => drainFrontier) (fun _ => beginStatusFrontier) (fun _ _ valid => valid.same rfl rfl rfl (Nat.le_refl _))
+    (fun _ _ _ => inspectFrontier) (fun _ valid => valid.same rfl rfl rfl (Nat.le_refl _))
 
 private theorem pendingFrontier (safe : Frontier state) : Frontier (servicePending state turn due).1 := by
   unfold servicePending
@@ -458,33 +377,9 @@ private theorem mandatoryFrontier {prepared : PreparedInbox} (safe : Frontier pr
   exact ordinaryFrontier (accountingFrontier safe.request).journal
 
 private theorem inboxFrontier {prepared : PreparedInbox} (safe : Frontier prepared.state) :
-    Frontier (serviceInbox prepared turn).1 := by
-  rcases prepared with ⟨state, effects, due, editor, released, drainReady⟩
-  simp only [serviceInbox, Id.run, Pure.pure]
-  split
-  · exact safe
-  split
-  · exact ordinaryFrontier (pendingFrontier safe)
-  split
-  · split
-    · exact ordinaryFrontier safe
-    · exact safe
-  split
-  · exact ordinaryFrontier safe
-  have entered := enterFrontier (turn := turn) (due := due) (editor := editor) safe
-  split
-  · exact entered
-  have served := ordinaryFrontier (turn := turn) (editor := editor)
-    (notificationOwns := (serviceEnter state turn due editor).1.notification.isSome ||
-      (serviceEnter state turn due editor).1.occupied.isSome ||
-      (serviceEnter state turn due editor).1.frozen.isSome) entered
-  split
-  · exact served
-  split
-  · exact advanceFrontier served
-  split
-  · exact startFrontier served
-  · exact served
+    Frontier (serviceInbox prepared turn).1 :=
+  serviceInbox_preserves Frontier (fun _ _ => pendingFrontier) (fun _ _ _ => ordinaryFrontier)
+    (fun _ _ _ => enterFrontier) (fun _ _ _ => advanceFrontier) (fun _ _ => startFrontier) safe
 
 private theorem serviceFrontier (safe : Frontier state) (admitted : entryAdmissible state turn = true) :
     Frontier (service state turn).1 := by
@@ -507,16 +402,9 @@ private theorem reachableFrontier (reached : Reachable turns effects state) : Fr
   induction reached with
   | initial created => exact Frontier.created created
   | @extend previousTurns previousEffects before turn emitted after prior advanced ih =>
-    by_cases allowed : admissible before turn = true
-    · have stepped : (Except.ok (service before turn) : Except String (State × List Effect)) =
-          .ok (after, emitted) := by
-        simpa only [step, evaluate, allowed, ite_true] using advanced
-      have admitted : entryAdmissible before turn = true := by
-        simp only [admissible, Bool.and_eq_true] at allowed
-        exact allowed.1
-      have target : (service before turn).1 = after := congrArg Prod.fst (Except.ok.inj stepped)
-      exact target ▸ serviceFrontier ih admitted
-    · simp [step, evaluate, allowed] at advanced
+    obtain ⟨admitted, result⟩ := step_service_eq advanced
+    have target : (service before turn).1 = after := congrArg Prod.fst result
+    exact target ▸ serviceFrontier ih (Bool.and_eq_true_iff.mp admitted).1
 
 theorem reachable_authorityFrontier (reached : Reachable turns effects state) : state.authorityFrontier :=
   (reachableFrontier reached).fresh

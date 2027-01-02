@@ -17,6 +17,12 @@ def expectSuccess [DecidableEq α] [Repr α] [Repr ε] (label : String)
   | .ok result => expectExact label result expected
   | .error cause => throw <| IO.userError s!"{label}: expected {repr expected}, got error {repr cause}"
 
+def expectFailure [DecidableEq ε] [Repr ε] (label : String)
+    (actual : Except ε α) (expected : ε) : IO Unit := do
+  match actual with
+  | .error cause => expectExact label cause expected
+  | .ok _ => throw <| IO.userError s!"{label}: expected error {repr expected}, got success"
+
 def succeed (label : String) (result : Except String α) : IO α :=
   match result with
   | .ok value => pure value

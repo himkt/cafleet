@@ -52,7 +52,9 @@ Use the [backend bindings and eligibility](assets/skills/cafleet/coding-agents.m
 
 The Director uses `member create` with a fleet ID, member name, optional `--description` and one nonblank UTF-8 prompt. The member inherits the Director's backend unless explicitly selected. CAFleet resolves the executable, launch policy and native arguments before spawning. The startup prompt begins with generated identity, backend, database and ready-command lines, then a blank line and the literal prompt body. Use the generated IDs and database for broker commands.
 
-The layout lock serializes fleet placement. CAFleet checks managed anchors and live geometry, fills eligible stacks or creates an overflow window. The [member creation reference](assets/skills/cafleet/cli.md#member-create) describes layout, arguments and failure compensation. Inspect any pane or process named in a cleanup failure before retrying. The [layout contract](lean/Spec/Layout.lean) defines selection and placement.
+The layout lock serializes fleet placement. CAFleet checks managed anchors and live geometry, fills eligible stacks or creates an overflow window. To open a new window, CAFleet checks that the stored ordinal is at least as high as every managed window ordinal, then increments it by one. A stale ordinal blocks allocation.
+
+Publish the placement and send Start for that pane before attempting to spawn the native child. The [creation contract](lean/Spec/Runtime.lean) applies even when the spawn fails. The [member creation reference](assets/skills/cafleet/cli.md#member-create) describes layout, arguments and failure compensation. Inspect any pane or process named in a cleanup failure before retrying. The [layout contract](lean/Spec/Layout.lean) defines selection and placement.
 
 Use `member list` for the active roster and message activity and `member show` for one member's placement and runtime health. Use `member capture` to read the live pane tail. Pass `--ansi` to retain escape sequences. The Director uses `member delete` to end the member's runner, close its owned pane and retire the registration. Diagnose a failed or incomplete shutdown before retrying. For the Director's own registration, use `fleet delete`. See [member commands](assets/skills/cafleet/cli.md#member-commands) and the [lifecycle contract](lean/Spec/Lifecycle.lean).
 
@@ -82,7 +84,7 @@ An answer is bound to the current run, interaction, evidence and native activity
 
 A stale binding requires fresh inspection. Once a potentially effective answer has begun, the runner refuses another answer for that episode. On `uncertain`, inspect the pane for the native outcome. Closure can release deferred work. Verify the decision, any command result and continuation separately.
 
-The [permission reference](assets/skills/cafleet/cli.md#permission-inspect) gives the inspection and response inputs and outcomes. The [permission contract](lean/Spec/Permission.lean) bounds answers through `Permission.atMostOneAttempt`, and the [agent contract](lean/Spec/Agent.lean) defines event consumption and inherited response authority.
+Count each first-stage write with positive or unknown progress as an answer attempt. A write known to have transferred zero bytes contributes nothing. Later stages continue the same attempt. The [permission reference](assets/skills/cafleet/cli.md#permission-inspect) gives the inspection and response inputs and outcomes. The [permission contract](lean/Spec/Permission.lean) bounds answers through `Permission.atMostOneAttempt`, and the [agent contract](lean/Spec/Agent.lean) defines event consumption and inherited response authority.
 
 ## Deliver terminal input
 
@@ -112,7 +114,9 @@ A recognized interaction selects a rule from the backend's measured layouts. The
 
 ## Conformance
 
-[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. The [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) maps Go CLI tests and native behavior checks to these contracts.
+[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. The [conformance contract](lean/Spec/Conformance.lean) relates observations to executions. For a given starting state and sequence of checked turns, an accepted runner observation is unique. `Conformance.runner_attempts` bounds potentially effective attempts in its visible write records to one per message and one per input operation. A partial write and its suffix share an attempt. The bound covers a runner history from creation, including reopen with inherited state.
+
+The model takes host observations as evidence. Supply a complete inventory of approval forms for the selected default mode, verify the Director's goal capabilities, and bind raw terminal relay observations to the current owner and PTY. The [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) describes how to check the host assumptions and runtime behavior.
 
 ## Database schema
 

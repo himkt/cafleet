@@ -53,18 +53,8 @@ theorem crash_passive {before after : State} {same : after.queued = before.queue
 
 theorem created_passive (created : create scenario = .ok state)
     (different : state.scenario.recipient ≠ recipient) : Passive recipient state := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause => simp [create, invalid, terminal] at created; contradiction
-  | ok frame =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause => simp [create, invalid, terminal, outer] at created; contradiction
-    | ok initial =>
-      simp [create, invalid, terminal, outer] at created
-      cases created
-      exact ⟨different, by simp, by simp, by simp, rfl, .empty⟩
+  obtain ⟨_, _, rfl⟩ := create_eq created
+  exact ⟨different, by simp, by simp, by simp, rfl, .empty⟩
 
 theorem insertMessage_passive (safe : Passive recipient state) :
     Passive recipient (insertMessage state turn row).1 := by

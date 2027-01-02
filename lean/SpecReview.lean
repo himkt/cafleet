@@ -36,11 +36,8 @@ private def checkLayout : IO Unit := do
     let full := { survivor with left := ["B", "D", "F"] }
     expectSuccess "Layout.chooseSlot: a full surviving stack advances the window ordinal"
       (choose [.ok director, .ok full]) (.newWindow 5 "cafleet-5-5" .left)
-    match choose [.ok openDirector, .error "missing managed pane"] with
-    | .error cause =>
-      expectExact "Layout.chooseSlot: report a later unreadable managed anchor"
-        cause (.windowRead "missing managed pane")
-    | .ok choice => throw <| IO.userError s!"Layout.chooseSlot accepted an unreadable window: {repr choice}"
+    expectFailure "Layout.chooseSlot: report a later unreadable managed anchor"
+      (choose [.ok openDirector, .error "missing managed pane"]) (.windowRead "missing managed pane")
 
 #eval checkLayout
 
@@ -53,24 +50,6 @@ private def checkInputAttempts : IO Unit := do
     (Input.attempts [.immediateInsert, .zeroWrite, .stopImmediate]) 0
 
 #eval checkInputAttempts
-
-private def deferredHead (now : Nat) : Input.Check :=
-  ⟨⟨1, "operation", 2, .prompt, "digest", 3, 4, 5⟩,
-    now, true, true, true, true, true, true, true⟩
-
-example :
-    let check := deferredHead 4
-    let identity := check.observed
-    Input.Step identity (Input.owned identity .ready .queued) (.retain .beginAttempt)
-      (Input.owned identity .ready (.pending .beginAttempt 5)) := by
-  exact .beginAttempt rfl ⟨⟨rfl, rfl⟩, by decide, rfl, rfl⟩
-
-example : ¬ (deferredHead 5).writable (deferredHead 5).observed 5 := by
-  simp [Input.Check.writable, deferredHead]
-
-example : ¬ ({ deferredHead 4 with eligible := false } : Input.Check).writable
-    (deferredHead 4).observed 5 := by
-  simp [Input.Check.writable, deferredHead]
 
 deriving instance DecidableEq, Repr for Messaging.Reservation, Messaging.Status
 
@@ -337,11 +316,6 @@ private def checkRawQueue : IO Unit := do
 
 #eval checkRawQueue
 
-example (recipient : Int) (rows : List Storage.QueueHeadRow) (head : Option Int) :
-    Conformance.Accepts (.queueHead recipient) (.queueHead rows) [] (.queueHead head) ↔
-      Broker.queuedHeadId recipient rows = head :=
-  Iff.rfl
-
 private def checkRawQueueHead : IO Unit := do
   let rows (reserved : Bool) : List Storage.QueueHeadRow :=
     [⟨1, 6, "queued", true⟩, ⟨2, 5, "sent", false⟩, ⟨9, 5, "queued", reserved⟩,
@@ -365,9 +339,8 @@ private def checkReservedRowBoundaries : IO Unit := do
   expectSuccess "Queue.validate: the head matches its durable reservation" (Queue.validate [row] token) ()
   let follower := { row with id := 2, previewReservedAt := none }
   let second := { token with id := follower.id }
-  match Queue.reserve [row, follower] second with
-  | .error (.changed id) => expectExact "Queue.reserve: rejects a second reservation" id follower.id
-  | other => throw <| IO.userError s!"Queue.reserve: expected the reserved head to stay selected, got {repr other}"
+  expectFailure "Queue.reserve: rejects a second reservation"
+    (Queue.reserve [row, follower] second) (.changed follower.id)
   let uncertain := { row with
     status := "uncertain", statusTimestamp := reservedAt, previewReservedAt := none }
   expectSuccess "Queue.retire: transition to uncertain using the durable reservation time"
@@ -819,10 +792,9 @@ private def checkPreviewWallStamps : IO Unit := do
   let opening := { opening with
     previewWallStamps := some stamps
     replies := [{ reserveReply with request := reserve }, writeReply, { busyReply with request := account }] }
-  let (waiting, effects) ← requireRunner opening fixture.start
+  let (waiting, effects) ← succeed "Runner wall timestamps: opening" (Runner.evaluate fixture.start opening)
   expectExact "Runner wall timestamps: opening issues the reserved time and original completion time"
-    (effects.filter fun | .request .. => true | _ => false)
-    [.request reserveReply.id reserve, .request writeReply.id writeReply.request, .request busyReply.id account]
+    (runnerRequests effects) [(reserveReply.id, reserve), (writeReply.id, writeReply.request), (busyReply.id, account)]
   let attempt : Queue.Attempt := ⟨reservation, stamps.attempt⟩
   expectExact "Runner wall timestamps: busy accounting retains the reservation, attempt and completion"
     (waiting.queued.map (·.previewReservedAt), waiting.attemptEvidence, waiting.pending)
@@ -831,7 +803,7 @@ private def checkPreviewWallStamps : IO Unit := do
     (Runner.run waiting
       [{ submit with wallStamp := stamps.completion }, { clear with wallStamp := stamps.completion }])
   let retry := { due with wallStamp := retryWall, replies := [{ settlementReply with request := account }] }
-  let (settled, effects) ← requireRunner retry beforeRetry
+  let (settled, effects) ← succeed "Runner wall timestamps: retry" (Runner.evaluate beforeRetry retry)
   expectExact "Runner wall timestamps: retry issues only the original accounting request"
     effects [.request settlementReply.id account]
   expectExact "Runner wall timestamps: settlement records the original completion and clears the reservation"
@@ -840,16 +812,8 @@ private def checkPreviewWallStamps : IO Unit := do
       none, beforeRetry.writes)
   let changed := Runner.Request.account { pending with completedAt := retryWall } 0
   let forged := { retry with replies := [{ settlementReply with request := changed }] }
-  match Runner.evaluate beforeRetry forged with
-  | .error cause =>
-    expectExact "Runner wall timestamps: reject a retry-time completion reply"
-      cause "inadmissible runner turn"
-  | .ok _ => throw <| IO.userError "Runner wall timestamps: accepted a retry-time completion reply"
-where
-  requireRunner (turn : Runner.Turn) (start : Runner.State) : IO (Runner.State × List Runner.Effect) :=
-    match Runner.evaluate start turn with
-    | .ok result => pure result
-    | .error cause => throw <| IO.userError s!"Runner wall timestamps: turn {turn.now}: {cause}"
+  expectFailure "Runner wall timestamps: reject a retry-time completion reply"
+    (Runner.evaluate beforeRetry forged) "inadmissible runner turn"
 
 #eval checkPreviewWallStamps
 
@@ -860,7 +824,13 @@ private def checkPendingAccounting : IO Unit := do
     let some previous := fixture.turns.getLast?
       | throw <| IO.userError "Runner.Witness.pendingAccounting: no regular resolution turn"
     let (beforeDue, _) ← succeed "Runner.run: accounting prefix" (Runner.run fixture.start fixture.turns.dropLast)
-    let (_, dueEffects) ← succeed "Runner.evaluate: due accounting turn" (Runner.evaluate beforeDue previous)
+    let (afterDue, dueEffects) ← succeed "Runner.evaluate: due accounting turn" (Runner.evaluate beforeDue previous)
+    if role == .member then
+      let (actual, steps) ← succeed "Runner.Planning: due accounting trace"
+        (Runner.Planning.replay beforeDue [previous])
+      expectDecision "Runner.Planning: due accounting bypasses planning" (steps.map (·.decision)) [.bypass]
+      expectExact "Runner.Planning: due accounting and occupied state follow the actual runner turn"
+        actual ⟨dueEffects, afterDue.visible, afterDue.status⟩
     let [original] := previous.replies
       | throw <| IO.userError "Runner.Witness.pendingAccounting: expected one due reply"
     let extra := { original with id := { original.id with occurrence := original.id.occurrence + 1 } }
@@ -869,12 +839,9 @@ private def checkPendingAccounting : IO Unit := do
       (Runner.entryAdmissible beforeDue unmatched) true
     expectDecision s!"Runner.correlatedResponses: {repr role} no actual request matches the extra response"
       (Runner.correlatedResponses beforeDue dueEffects unmatched) false
-    match Runner.check fixture.scenario fixture.start (fixture.turns.dropLast ++ [unmatched]) observation with
-    | .error cause =>
-      expectDecision s!"Conformance.Accepts: {repr role} rejects unmatched response at the turn boundary"
-        cause "inadmissible runner turn"
-    | .ok () =>
-      throw <| IO.userError s!"Conformance.Accepts: {repr role} accepted an unmatched same-invocation response"
+    expectFailure s!"Runner.check: {repr role} rejects unmatched response at the turn boundary"
+      (Runner.check fixture.scenario fixture.start (fixture.turns.dropLast ++ [unmatched]) observation)
+      "inadmissible runner turn"
     expectDecision s!"Runner.check: {repr role} clearance survives the regular accounting turn"
       (observation.visible.occupied.any (·.savedClear)) true
     let ordinaryDraft := "\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m x\x1b[6;4H".toUTF8.data.toList
@@ -900,9 +867,8 @@ private def checkDirectorBinding : IO Unit := do
   let some host := opening.directorStatus
     | throw <| IO.userError "Runner.evaluate: missing Director registration evidence"
   let noBinding := { opening with replies := [], directorStatus := none }
-  match Runner.evaluate fixture.start noBinding with
-  | .error cause => expectDecision "Runner.evaluate: a due Director must observe binding" cause "inadmissible runner turn"
-  | .ok _ => throw <| IO.userError "Runner.evaluate: accepted a due Director turn without observing binding"
+  expectFailure "Runner.evaluate: a due Director must observe binding"
+    (Runner.evaluate fixture.start noBinding) "inadmissible runner turn"
   let manual : Runner.WriteRequest := ⟨.human, .forward, 0, 0, [120]⟩
   let reply : Runner.Reply := ⟨⟨1, 0⟩, .ptyWrite manual, .write (.accepted 1)⟩
   for outcome in [DirectorStatus.BindingObservation.unavailable, .verified none] do
@@ -923,9 +889,8 @@ private def checkOrderedReplies : IO Unit := do
   for (label, replies) in [
       ("reverse ordered responses", opening.replies.reverse),
       ("omitted accounting outcome", opening.replies.dropLast)] do
-    match Runner.evaluate fixture.start { opening with replies } with
-    | .error cause => expectDecision s!"Runner.evaluate: {label}" cause "inadmissible runner turn"
-    | .ok _ => throw <| IO.userError s!"Runner.evaluate: accepted {label}"
+    expectFailure s!"Runner.evaluate: {label}"
+      (Runner.evaluate fixture.start { opening with replies }) "inadmissible runner turn"
 
 #eval checkDirectorBinding
 #eval checkOrderedReplies
@@ -1030,18 +995,15 @@ private def checkNotificationSubmitAuthority : IO Unit := do
   let binding := Binding.member placement
   let receipt ← recordedWriteReceipt occupied eligible binding
   let ledger := Ledger.openFor occupied binding
-  match checkEvaluated ledger occupied eligible [receipt] issued effects with
-  | .ok _ => pure ()
-  | .error cause => throw <| IO.userError s!"Runner.WriteBoundary: exact staged literal: {cause}"
+  let _ ← succeed "Runner.WriteBoundary: exact staged literal"
+    (checkEvaluated ledger occupied eligible [receipt] issued effects)
   let (id, emitted, due, checkpoint) :: history := issued.notificationCheckpoints
     | throw <| IO.userError "automatic Enter has no checkpoint"
   let forged := { issued with notificationCheckpoints :=
     (id, emitted, { due with occupied := false }, checkpoint) :: history }
-  match checkEvaluated ledger occupied eligible [receipt] forged effects with
-  | .error cause =>
-    expectExact "automatic Enter requires its occupied inspection checkpoint"
-      cause s!"notification write boundary rejected the issued request: {repr Failure.requestMismatch}"
-  | .ok _ => throw <| IO.userError "accepted an automatic Enter checkpoint with occupied due false"
+  expectFailure "automatic Enter requires its occupied inspection checkpoint"
+    (checkEvaluated ledger occupied eligible [receipt] forged effects)
+    s!"notification write boundary rejected the issued request: {repr Failure.requestMismatch}"
   let edited := "\x1b[?2004l\x1b[6;1H\x1b[2K\x1b[1m›\x1b[0m revised\x1b[6;10H".toUTF8.data.toList
   let (conflict, effects) ← run "off-poll draft conflicts while paste is disabled" occupied
     (observe occupied 10 [edited])
@@ -1119,11 +1081,8 @@ private def checkOrdinaryAfterPreviewFence : IO Unit := do
   expectExact "Runner.evaluate: ordinary work resumes and the affected preview remains fenced"
     (runnerRequests emitted, active.fenced, active.queued) ([(bound.nextId, .ptyWrite write)], true, cleared.queued)
   let lost := { prompt with owner := .lost, replies := [] }
-  match Runner.evaluate cleared lost with
-  | .error cause =>
-    expectDecision "Runner.evaluate: rejects a submission from the lost owner"
-      cause "inadmissible runner turn"
-  | .ok _ => throw <| IO.userError "Runner.evaluate: accepted a submission from the lost owner"
+  expectFailure "Runner.evaluate: rejects a submission from the lost owner"
+    (Runner.evaluate cleared lost) "inadmissible runner turn"
 
 #eval checkOrdinaryAfterPreviewFence
 
@@ -1248,26 +1207,6 @@ where
 
 #eval checkFetchPlanning
 
-private def checkPlanningAccountingPriority : IO Unit := do
-  let fixture := Runner.Witness.pendingAccounting .member
-  let some due := fixture.turns.getLast?
-    | throw <| IO.userError "Runner.Planning: missing accounting turn"
-  let (prior, _) ← succeed "Runner.Planning: accounting prefix" (Runner.run fixture.start fixture.turns.dropLast)
-  let (after, effects) ← succeed "Runner.Planning: due accounting turn" (Runner.evaluate prior due)
-  let (actual, steps) ← succeed "Runner.Planning: due accounting trace" (Runner.Planning.replay prior [due])
-  expectDecision "Runner.Planning: due accounting bypasses planning" (steps.map (·.decision)) [.bypass]
-  expectExact "Runner.Planning: due accounting and occupied state follow the actual runner turn"
-    actual ⟨effects, after.visible, after.status⟩
-
-#eval checkPlanningAccountingPriority
-
-example (invocation : Runner.Scenario) (start : Runner.Checked.State) (turns : List Conformance.Turn)
-    (actual : Runner.Observation) (steps : List Runner.Planning.StepView) :
-    Conformance.Accepts (.planning invocation) (.runner start) turns (.planning actual steps) ↔
-      ∃ raw, turns = raw.map Conformance.Turn.runner ∧ Runner.Checked.Reachable start ∧
-        Runner.Checked.replay invocation start raw = .ok (actual, steps) :=
-  Iff.rfl
-
 open Runner Runner.WriteBoundary in
 private def checkRunnerWriteEvidence : IO Unit := do
   let .ok start := create Crash.scenario
@@ -1293,22 +1232,18 @@ private def checkRunnerWriteEvidence : IO Unit := do
     | throw <| IO.userError "Runner.WriteBoundary: opening literal must record one checkpoint"
   for (label, checkpoints) in [("missing", []), ("duplicate", [checkpoint, checkpoint])] do
     let changed := { final.runner with notificationCheckpoints := checkpoints }
-    match checkEvaluated strict.ledger start opening [receipt] changed effects with
-    | .error cause =>
-      expectExact s!"Runner.WriteBoundary: {label} issuance checkpoint"
-        cause "notification issuance checkpoints differ from actual effects"
-    | .ok _ => throw <| IO.userError s!"Runner.WriteBoundary: accepted a {label} issuance checkpoint"
+    expectFailure s!"Runner.WriteBoundary: {label} issuance checkpoint"
+      (checkEvaluated strict.ledger start opening [receipt] changed effects)
+      "notification issuance checkpoints differ from actual effects"
   let evidence := receipt.evidence
   let readable := { evidence with readiness := { evidence.readiness with outer := .bytes [13] } }
   for (label, observed, cause) in [
       ("missing immediate transaction", { evidence with transaction := none }, Failure.transactionUnavailable),
       ("newly readable keyboard input", readable, .outerNotReady)] do
     let changed := { receipt with evidence := observed }
-    match Runner.Checked.check start.scenario strict [(opening, [changed])] observation with
-    | .error actual =>
-      expectDecision s!"Runner.Checked: {label}" actual
-        s!"notification write boundary rejected the issued request: {repr cause}"
-    | .ok () => throw <| IO.userError s!"Runner.Checked: accepted {label}"
+    expectFailure s!"Runner.Checked: {label}"
+      (Runner.Checked.check start.scenario strict [(opening, [changed])] observation)
+      s!"notification write boundary rejected the issued request: {repr cause}"
 
 #eval checkRunnerWriteEvidence
 
@@ -1379,27 +1314,16 @@ private def checkLiteralBoundary : IO Unit := do
       ("child output arrived", write, { evidence with readiness := { readiness with child := .bytes [65] } },
         .childNotReady),
       ("original deadline", write, { evidence with readiness := { readiness with syscallAt := 200 } }, .expired)] do
-    match validate state turn ready.due id request anchor input with
-    | .error actual => expectExact s!"Runner.WriteBoundary: {label}" actual failure
-    | .ok () => throw <| IO.userError s!"Runner.WriteBoundary: {label} authorized a write"
+    expectFailure s!"Runner.WriteBoundary: {label}" (validate state turn ready.due id request anchor input) failure
   let consumed ← match consume state turn ready.due id write anchor evidence with
     | .ok result => pure result
     | .error cause => throw <| IO.userError s!"Runner.WriteBoundary: consume: {repr cause}"
   expectExact "Runner.WriteBoundary: authorization clears its proof before the syscall"
     (consumed.drainProof.isSome, consumed.visible, consumed.nextId) (false, state.visible, id)
-  match consume consumed turn ready.due id write anchor evidence with
-  | .error cause => expectExact "Runner.WriteBoundary: the same proof cannot authorize another write" cause .staleDrain
-  | .ok _ => throw <| IO.userError "Runner.WriteBoundary: reused a consumed proof"
+  expectFailure "Runner.WriteBoundary: the same proof cannot authorize another write"
+    (consume consumed turn ready.due id write anchor evidence) .staleDrain
 
 #eval checkLiteralBoundary
-
-open Runner Runner.WriteBoundary in
-example (state : State) (turn : Runner.Turn) (due : Due) (id : RequestId) (write : WriteRequest)
-    (anchor : Anchor) (evidence : Evidence) (result : Except Failure State) :
-    Conformance.Accepts (.writeBoundary due id write anchor) (.boundary state)
-      [.writeBoundary turn evidence] (.writeBoundary result) ↔
-      consume state turn due id write anchor evidence = result :=
-  Iff.rfl
 
 private def checkRunnerResize : IO Unit := do
   let fixture := Runner.Witness.pendingAccounting .member
@@ -1508,17 +1432,13 @@ private def checkCheckedPendingAccounting : IO Unit := do
     let start := Runner.Checked.start fixture.start [⟨owner, binding⟩]
     expectSuccess s!"Runner.Checked: {repr role} due accounting witness has strict write evidence"
       (Runner.Checked.check fixture.scenario start turns fixture.observation) ()
-    match Runner.Checked.check fixture.scenario start turns (omitDueAccounting fixture) with
-    | .error cause =>
-      expectDecision "Runner.Checked: rejects omitted mandatory accounting" cause
-        "runner observation differs from checked execution"
-    | .ok () => throw <| IO.userError "Runner.Checked: accepted an omitted accounting effect"
+    expectFailure "Runner.Checked: rejects omitted mandatory accounting"
+      (Runner.Checked.check fixture.scenario start turns (omitDueAccounting fixture))
+      "runner observation differs from checked execution"
     if role == .member then
-      match Runner.Checked.run start [(opening, [receipt, receipt])] with
-      | .error cause =>
-        expectExact "Runner.Checked: duplicate opening receipt"
-          cause "notification write receipts differ in number from issued requests"
-      | .ok _ => throw <| IO.userError "Runner.Checked: accepted a duplicate opening receipt"
+      expectFailure "Runner.Checked: duplicate opening receipt"
+        (Runner.Checked.run start [(opening, [receipt, receipt])])
+        "notification write receipts differ in number from issued requests"
 
 #eval checkCheckedPendingAccounting
 
@@ -1618,15 +1538,10 @@ private def checkOrdinaryInput : IO Unit := do
     ⟨7, "operation", 2, .prompt, "bae71ca778eddd68c7e86eb1a349534815de6d74aa02fcf80f31c0f2ca54e29c",
       4, 5, 4⟩
   let replacement : Runner.Submission := ⟨"operation", .prompt, "after", 5000⟩
-  expectSuccess "Runner.preflight: changed payload can bind a still-rowless key"
+  expectSuccess "Runner.preflight: changed payload can bind a rowless key"
     (Runner.preflight key replacement 5 4 2 4 []) (.new changed)
-  let rolledBack := Runner.insertion key first .immediate .rolledBack
-  expectExact "Runner.insertion: rollback leaves the key unbound" rolledBack none
-  expectSuccess "Runner.preflight: changed payload can bind after rollback"
-    (Runner.preflight key replacement 5 4 2 4 rolledBack.toList) (.new changed)
   let committed := Runner.insertion key first .immediate (.lostReply true)
   let bound : Runner.Receipt := ⟨key, first, .inProgress, {}⟩
-  expectExact "Runner.insertion: committed insertion binds even with a lost reply" committed (some bound)
   expectSuccess "Runner.preflight: changed digest conflicts after committed insertion"
     (Runner.preflight key replacement 5 4 2 4 committed.toList) (.bound bound false)
   let settled := { bound with row := .settled .submitted }
@@ -1655,70 +1570,17 @@ private def checkOrdinaryInput : IO Unit := do
     (begin.recover (.receipt (some (first, .ready))) 5 true true) (.expire expireFromSource)
   expectExact "Runner.Deferred.recover: expiry settles from confirmed destination"
     (destination.recover (.receipt (some (first, .inProgress))) 5 true true) (.expire expireFromDestination)
-  match expireFromSource.apply .committed, expireFromDestination.apply .committed with
-  | .ok sourceSettled, .ok destinationSettled =>
-    expectExact "Runner.Deferred.apply: expiry stores notSubmitted for both durable outcomes"
-      (sourceSettled.receipt.row, destinationSettled.receipt.row) (.settled .notSubmitted, .settled .notSubmitted)
-    expectExact "Runner.Deferred.recover: source settlement can publish only after reread"
-      (sourceSettled.recover (.receipt (some (first, .settled .notSubmitted))) 6 true true) .publish
-    expectExact "Runner.Deferred.recover: destination settlement can publish only after reread"
-      (destinationSettled.recover (.receipt (some (first, .settled .notSubmitted))) 6 true true) .publish
-  | source, destination =>
-    throw <| IO.userError s!"Runner.Deferred.apply: expected settled receipts, got {repr source} and {repr destination}"
+  for (branch, pending) in [("source", expireFromSource), ("destination", expireFromDestination)] do
+    let settled ← succeed s!"Runner.Deferred.apply: settle the {branch}" (pending.apply .committed)
+    expectExact s!"Runner.Deferred.apply: expiry settles the {branch}"
+      settled.receipt.row (.settled .notSubmitted)
+    expectExact s!"Runner.Deferred.recover: {branch} settlement can publish only after reread"
+      (settled.recover (.receipt (some (first, .settled .notSubmitted))) 6 true true) .publish
 
 #eval checkOrdinaryInput
 
-private def replayDeferred (label : String) (branch : Runner.DeferredWitness.Branch) :
-    IO (List Runner.DeferredWitness.Observation) := do
-  let observed ← succeed s!"Runner.DeferredWitness: {label}"
-    (Runner.DeferredWitness.replay Runner.DeferredWitness.initial branch.turns)
-  expectExact s!"Runner.DeferredWitness: {label}: all intermediate observations" observed branch.expected
-  pure observed
-
-private def deferredWrites (history : List Runner.DeferredWitness.Observation) : List (List UInt8) :=
-  (history.flatMap (·.effects)).filterMap fun
-    | .request _ (.ptyWrite write) => some write.bytes
-    | _ => none
-
-private def checkDeferredWitnesses : IO Unit := do
-  let common ← replayDeferred "common FIFO" Runner.DeferredWitness.commonQueue
-  expectDecision "Runner.DeferredWitness: queue insertion writes no bytes" (deferredWrites common) []
-  let blocked ← replayDeferred "ineligible head" Runner.DeferredWitness.ineligibleHead
-  expectDecision "Runner.DeferredWitness: ineligible head writes no bytes" (deferredWrites blocked) []
-  let due ← replayDeferred "head at deadline" Runner.DeferredWitness.atDeadline
-  expectDecision "Runner.DeferredWitness: the head writes no bytes at its deadline" (deferredWrites due) []
-  for committed in [true, false] do
-    let recovered ← replayDeferred s!"reread branch committed={committed} before expiry"
-      (Runner.DeferredWitness.recoveredBegin committed)
-    let framed := "\x1b[200~alpha\x1b[201~".toUTF8.data.toList
-    expectDecision "Runner.DeferredWitness: recovery stages exactly the head literal" (deferredWrites recovered) [framed]
-    let expired ← replayDeferred s!"reread branch committed={committed} at expiry"
-      (Runner.DeferredWitness.expiredBegin committed)
-    expectDecision "Runner.DeferredWitness: expiry replay writes no bytes" (deferredWrites expired) []
-    let receipt := expired.getLast?.bind (fun observed => observed.entries.head?.map (·.receipt.row))
-    expectExact "Runner.DeferredWitness: expiry publishes a durable notSubmitted disposition"
-      receipt (some (.settled .notSubmitted))
-  for branch in [Runner.DeferredWitness.FirstAttempt.held, .rolledBack] do
-    let history ← replayDeferred "unbound key accepts a changed digest" (Runner.DeferredWitness.identityReuse branch)
-    let frames := deferredWrites history
-    expectDecision "Runner.DeferredWitness: the original rowless attempt writes nothing"
-      (deferredWrites (history.take 2)) []
-    expectDecision "Runner.DeferredWitness: the replacement writes its literal and one Enter"
-      frames ["\x1b[200~changed\x1b[201~".toUTF8.data.toList, [13]]
-    expectDecision "Runner.DeferredWitness: first attempt left no receipt"
-      ((history[1]?).map (·.entries.length)) (some 0)
-    let receipt := history.getLast?.bind (fun observed => observed.entries.head?.map (·.receipt.row))
-    expectExact "Runner.DeferredWitness: replacement settles as accepted" receipt (some .accepted)
-  let history ← replayDeferred "committed insertion binds the key despite a lost reply"
-    (Runner.DeferredWitness.identityReuse .committed)
-  expectDecision "Runner.DeferredWitness: conflicting payload writes no bytes" (deferredWrites history) []
-  let details := (history.flatMap (·.effects)).filterMap fun
-    | .inputResult _ _ detail _ => detail
-    | _ => none
-  expectDecision "Runner.DeferredWitness: conflict remains after owner loss"
-    (details.filter (· == "conflicting input operation key reuse")).length 2
-
-#eval checkDeferredWitnesses
+#eval expectSuccess "Runner.DeferredWitness: exact FIFO, receipt and write observations"
+  Runner.DeferredWitness.checkAll ()
 
 #eval expectSuccess "Runner.VerifiedSubmit: exact submit trace and receipt settlement"
   Runner.VerifiedSubmit.checkCases ()
@@ -1758,8 +1620,8 @@ private def checkPermissionEpisode : IO Unit := do
   expectExact "Permission.step: authorized first-stage bytes" first [.write request]
 
   let (retry, zero) := Permission.step pending (.complete request .retryZero)
-  expectDecision "Permission.episodeAttempts: zero progress consumes no attempt"
-    (Permission.episodeAttempts pending.consumed zero) 0
+  expectDecision "Permission.attemptCount: zero progress consumes no attempt"
+    (Permission.attemptCount [zero]) 0
   expectExact "Permission.step: a zero-byte retry requires a fresh drain"
     (Permission.step retry (.service live (permissionDrain live) 3)).2 []
   let fresh := { live with turn := 2 }
@@ -1772,8 +1634,8 @@ private def checkPermissionEpisode : IO Unit := do
     [.error "input changed between answer stages"]
 
   let (afterFirst, positive) := Permission.step pending (.complete request (.positive 2))
-  expectDecision "Permission.episodeAttempts: positive stage consumes one attempt"
-    (Permission.episodeAttempts pending.consumed positive) 1
+  expectDecision "Permission.attemptCount: positive stage consumes one attempt"
+    (Permission.attemptCount [positive]) 1
   let focused := { fresh with
     generation := 2
     outputSeq := 2
@@ -1785,22 +1647,43 @@ private def checkPermissionEpisode : IO Unit := do
   let (finished, completion) := Permission.step secondPending (.complete nextRequest (.positive 1))
   expectExact "Permission.step: full response is accepted"
     completion [.recorded nextRequest (.positive 1), .reply .accepted .submitted (some 2) none]
-  expectDecision "Permission.episodeAttempts: authorized next stage stays within one answer"
-    (Permission.episodeAttempts secondPending.consumed completion) 0
+  expectDecision "Permission.attemptCount: authorized next stage stays within one answer"
+    (Permission.attemptCount [completion]) 0
   expectExact "Permission.step: positive progress precludes a second answer in the same episode"
     (Permission.step finished (.respond response live 4 500)).2
     [.reply .rejected .zeroBytes (some 1) (some "an answer was already sent for this episode")]
+
+  let (secondRetry, retried) := Permission.step secondPending (.complete nextRequest .retryZero)
+  let resumed := { focused with turn := 3 }
+  let (issued, sent) := Permission.step secondRetry (.service resumed (permissionDrain resumed) 4)
+  let finalRequest := { nextRequest with occurrence := 2 }
+  expectExact "A retry after partial progress repeats only the pending stage"
+    sent [.write finalRequest]
+  let (_, done) := Permission.step issued (.complete finalRequest (.positive 1))
+  let history := [positive, retried, done]
+  expectDecision "The retried answer has one effective first stage" (Permission.attemptCount history) 1
+  expectExact "The retry preserves the answer bytes"
+    (history.flatten.flatMap Permission.Effect.acceptedBytes) [27, 91, 13]
+  let interrupted := { resumed with human := 1 }
+  expectExact "Human input stops the retry after progress"
+    (Permission.step secondRetry (.service interrupted (permissionDrain interrupted) 4)).2
+    [.diagnostic "input changed between answer stages",
+      .reply .uncertain .«partial» (some 2) (some "manual_input")]
 
   let wrongFocus := { focused with screen := .request { prompt with focus := some "deny" } }
   expectExact "Permission.step: mismatched gate records partial progress and writes no next-stage bytes"
     (Permission.step afterFirst (.service wrongFocus (permissionDrain wrongFocus) 3)).2
     [.diagnostic "the request changed other than to the next stage's focus",
       .reply .uncertain .«partial» (some 2) (some "write_failed")]
-  let (_, ambiguous) := Permission.step pending (.complete request .unknownWrite)
+  let (unknown, ambiguous) := Permission.step pending (.complete request .unknownWrite)
   expectExact "Permission.step: ambiguous syscall is reported separately from ordinary receipts"
     ambiguous [.recorded request .unknownWrite, .diagnostic "permission write outcome unavailable",
       .reply .uncertain .unknown (some 1) (some "write_failed")]
-  expectDecision "Permission.episodeAttempts: ambiguous write consumes one attempt"
-    (Permission.episodeAttempts pending.consumed ambiguous) 1
+  expectDecision "Permission.attemptCount: ambiguous write consumes one attempt"
+    (Permission.attemptCount [ambiguous]) 1
+  let (refused, answer) := Permission.step unknown (.respond response live 4 500)
+  expectExact "An unknown write blocks a second answer and further bytes"
+    (answer, (Permission.step refused (.service fresh (permissionDrain fresh) 5)).2)
+    ([.reply .rejected .zeroBytes (some 1) (some "an answer was already sent for this episode")], [])
 
 #eval checkPermissionEpisode

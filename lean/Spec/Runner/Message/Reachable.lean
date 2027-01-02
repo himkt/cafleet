@@ -254,55 +254,7 @@ theorem prepareTransport_advance (projection : MessageProjection) (state : State
     exact opening.trans ((serviceHousekeeping_advance projection opened turn).trans
       ((ingest_advance projection housekeeping turn).trans (stable.trans (inserts.trans replyAdvance))))
 
-theorem step_advance_compose (projection : MessageProjection) {before after : State} {turn : Turn}
-    {effects : List Effect} (transition : step before turn effects after)
-    (transport : projection.Advance before (prepareTransport before turn).1)
-    (transportLoss : (prepareTransport before turn).1.processLost = true →
-      projection.Advance (prepareTransport before turn).1 (finishProcessLoss (prepareTransport before turn).1 turn))
-    (shutdownPath : turn.shutdown = true →
-      let director := beginDirectorStatus (prepareTransport before turn).1 turn
-      projection.Advance director.1 (shutdown director.1 turn).1)
-    (inboxPath : turn.shutdown = false →
-      let transported := (prepareTransport before turn).1
-      let prepared := prepareInbox transported turn
-      let worked := match if prepared.state.processLost then none else accountingRequest before turn (entryDue before turn) with
-        | some (.account pending _) => serviceMandatory prepared turn pending
-        | _ => serviceInbox prepared turn
-      projection.Advance transported prepared.state ∧ projection.Advance prepared.state worked.1 ∧
-        projection.key.database = worked.1.scenario.owner.database ∧
-        (worked.1.processLost = true → projection.Advance worked.1 (finishProcessLoss worked.1 turn))) :
-    projection.Advance before after := by
-  unfold step evaluate at transition
-  split at transition
-  · have stepped : service before turn = (after, effects) := Except.ok.inj transition
-    have result : (service before turn).1 = after := congrArg Prod.fst stepped
-    rw [← result]
-    by_cases dead : (prepareTransport before turn).1.processLost = true
-    · simpa only [service, dead, ite_true] using transport.trans (transportLoss dead)
-    · unfold service
-      dsimp only
-      simp only [dead]
-      cases stopping : turn.shutdown with
-      | false =>
-        obtain ⟨prepare, work, database, lost⟩ := inboxPath stopping
-        simp only [Bool.false_eq_true, ite_false]
-        exact transport.trans (prepare.trans (work.trans (finishPrepared_advance projection before _ turn _ database lost)))
-      | true =>
-        simp only [ite_true]
-        exact transport.trans ((beginDirectorStatus_advance projection _ turn).trans (shutdownPath stopping))
-  · contradiction
-
-theorem Reachable.message_projection_of_step (projection : MessageProjection)
-    {turns : List Turn} {effects : List Effect} {state : State} (history : Reachable turns effects state)
-    (projectStep : ∀ {previousTurns previousEffects before turn emitted after},
-      Reachable previousTurns previousEffects before → step before turn emitted after →
-      projection.Valid before → projection.Advance before after) : projection.Valid state := by
-  induction history with
-  | initial created => exact projection.initial created
-  | extend before transition prior => exact (projectStep before transition prior).valid prior
-
 attribute [spec_entry] serviceOrdinary_advance forwardHuman_advance prepareInbox_advance
-  serviceMandatory_advance prepareTransport_advance finishPrepared_advance step_advance_compose
-  Reachable.message_projection_of_step
+  serviceMandatory_advance prepareTransport_advance finishPrepared_advance
 
 end Runner

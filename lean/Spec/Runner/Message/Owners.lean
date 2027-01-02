@@ -3,65 +3,6 @@ import Spec.Runner.Message.Identity
 
 namespace Runner
 
-structure JournalFields where
-  scenario : Scenario
-  pending : Option Accounting
-  notification : Option Notification
-  frozen : Option FrozenNotification
-  queued : List Storage.MessageRow
-  messages : List MessageMicrostep
-
-def journalFields (s : State) : JournalFields :=
-  ⟨s.scenario, s.pending, s.notification, s.frozen, s.queued, s.messages⟩
-
-namespace JournalFields
-
-variable {state : State} {turn : Turn}
-
-theorem human (changed : humanWrite state count = .ok next) :
-    journalFields state = journalFields next := by
-  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
-      (inspectEditor state).verifiedChat with
-  | error cause => simp [humanWrite, observed, Bind.bind, Except.bind] at changed
-  | ok view =>
-    simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
-    cases changed
-    rfl
-
-theorem forward : journalFields state = journalFields (forwardHuman state turn).1 := by
-  unfold forwardHuman
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad, recordWrite]
-  repeat' first | rfl | split
-  rename_i changed
-  have unchanged := human changed
-  exact unchanged
-
-theorem housekeeping : journalFields state = journalFields (serviceHousekeeping state turn).1 := by
-  unfold serviceHousekeeping
-  repeat' first | rfl | dsimp only | split
-
-theorem occupied : journalFields state = journalFields (inspectOccupied state due editor) := by
-  unfold inspectOccupied
-  repeat' first | rfl | dsimp only | split
-
-theorem drain : journalFields state = journalFields (drainTransport state turn).1 := by
-  unfold drainTransport
-  repeat' first | rfl | dsimp only | split
-
-theorem beginStatus : journalFields state = journalFields (beginDirectorStatus state turn).1 := by
-  unfold beginDirectorStatus
-  repeat' first | rfl | dsimp only | split
-
-theorem finishStatus : journalFields state = journalFields (finishDirectorStatus before state turn ready).1 := by
-  unfold finishDirectorStatus
-  repeat' first | rfl | dsimp only | split
-
-theorem ordinary : journalFields state = journalFields (serviceOrdinary state turn editor owns).1 := by
-  unfold serviceOrdinary
-  repeat' first | rfl | dsimp only | split
-
-end JournalFields
-
 structure LocalEntries (key : RecipientKey) (scenario : Scenario) (messages : List MessageMicrostep) : Prop where
   current : (⟨scenario.owner.database, scenario.recipient⟩ : RecipientKey) = key
   entries : ∀ entry ∈ messages, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = key
