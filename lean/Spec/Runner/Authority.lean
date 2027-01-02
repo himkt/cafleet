@@ -26,7 +26,7 @@ theorem Nonordinary.awaitingWrite {id : RequestId} (safe : Nonordinary state)
 
 private theorem createdNonordinary (result : create scenario = .ok state) : Nonordinary state := by
   obtain ⟨_, _, rfl⟩ := create_eq result
-  constructor <;> simp
+  constructor <;> simp [State.closing, State.notification, DeliveryState.closing, DeliveryState.notification]
 
 private theorem requestWithPreviewNonordinary {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (safe : Nonordinary state) (permitted : NonordinaryRequest operation) :
@@ -38,18 +38,14 @@ theorem requestNonordinary (safe : Nonordinary state) (permitted : NonordinaryRe
     Nonordinary (request state turn operation).state :=
   requestWithPreviewNonordinary safe permitted
 
-private theorem withNoNotification (safe : Nonordinary state) :
-    Nonordinary {state with notification := none} :=
-  ⟨safe.awaiting, safe.closing, by simp⟩
-
-private theorem withNoClosing (safe : Nonordinary state) :
-    Nonordinary {state with closing := none} :=
-  ⟨safe.awaiting, by simp, safe.notification⟩
+private theorem withIdleDelivery (safe : Nonordinary state) :
+    Nonordinary {state with delivery := .unreserved none} :=
+  ⟨safe.awaiting, (by intro _ impossible; cases impossible), (by intro _ impossible; cases impossible)⟩
 
 private theorem withNotification {active : Notification} (safe : Nonordinary state)
     (activeSafe : NonordinaryTarget active.write.target) :
-    Nonordinary {state with notification := some active} := by
-  refine ⟨safe.awaiting, safe.closing, ?_⟩
+    Nonordinary {state with delivery := .writing active} := by
+  refine ⟨safe.awaiting, (by intro _ impossible; cases impossible), ?_⟩
   intro other eq
   have eq := Option.some.inj eq
   subst other
@@ -57,8 +53,8 @@ private theorem withNotification {active : Notification} (safe : Nonordinary sta
 
 private theorem withClosing {closer : Closing} (safe : Nonordinary state)
     (closedSafe : NonordinaryTarget closer.target) :
-    Nonordinary {state with closing := some closer} := by
-  refine ⟨safe.awaiting, ?_, safe.notification⟩
+    Nonordinary {state with delivery := .unreserved (some closer)} := by
+  refine ⟨safe.awaiting, ?_, (by intro _ impossible; cases impossible)⟩
   intro other eq
   have eq := Option.some.inj eq
   subst other
@@ -66,7 +62,7 @@ private theorem withClosing {closer : Closing} (safe : Nonordinary state)
 
 private theorem fenceNonordinary (safe : Nonordinary state) :
     Nonordinary (fence state owner).1 :=
-  ⟨safe.awaiting, safe.closing, by simp [fence]⟩
+  ⟨safe.awaiting, safe.closing, (by intro _ impossible; cases impossible)⟩
 
 private theorem abandonStepNonordinary (safe : Nonordinary state) :
     Nonordinary (abandonOutstandingStep turn state entry) := by
@@ -76,8 +72,11 @@ private theorem abandonStepNonordinary (safe : Nonordinary state) :
   · rename_i write
     cases write.target
     all_goals try exact safe
-    · exact ⟨safe.awaiting, safe.closing,
-        fun _ => markEffective_preserves_target safe.notification⟩
+    · refine ⟨safe.awaiting, ?_, ?_⟩
+      · simpa [journal, recordWrite, State.closing] using safe.closing
+      · intro next present
+        simp only [journal, recordWrite, State.notification, DeliveryState.abandon_notification] at present
+        exact markEffective_preserves_target safe.notification present
   · exact safe
 
 private theorem abandonNonordinary (safe : Nonordinary state) :
@@ -93,7 +92,7 @@ private theorem abandonNonordinary (safe : Nonordinary state) :
 private theorem finishProcessLossNonordinary (safe : Nonordinary state) :
     Nonordinary (finishProcessLoss state turn) :=
   ⟨(abandonNonordinary (turn := turn) safe).awaiting,
-    by simp [finishProcessLoss, journalCrash, journal], by simp [finishProcessLoss, journalCrash, journal]⟩
+    (by intro _ impossible; cases impossible), (by intro _ impossible; cases impossible)⟩
 
 private theorem journalNonordinary {rows : MessageRows before.queued action after.queued}
     (safe : Nonordinary after) : Nonordinary (journal before after turn action rows) := safe
@@ -103,8 +102,11 @@ private theorem accountNonordinary (safe : Nonordinary state) :
   unfold applyAccounting
   repeat' first
     | exact fenceNonordinary (state := state) (owner := pending.owner) safe
-    | exact fenceNonordinary ⟨safe.awaiting, safe.closing, safe.notification⟩
-    | exact ⟨safe.awaiting, safe.closing, safe.notification⟩
+    | exact fenceNonordinary ⟨safe.awaiting, (by intro _ impossible; cases impossible),
+        (by intro _ impossible; cases impossible)⟩
+    | exact ⟨safe.awaiting, (by intro _ impossible; cases impossible),
+        (by intro _ impossible; cases impossible)⟩
+    | exact safe
     | split
 
 theorem serviceOrdinaryNonordinary (safe : Nonordinary state) :
@@ -166,7 +168,7 @@ private theorem resolveClosingNonordinary {closer : Closing} {id : RequestId} (s
   · rename_i next advanced
     apply withClosing ⟨safe.awaiting, safe.closing, safe.notification⟩
     rwa [Closing.advance_target advanced]
-  all_goals exact ⟨safe.awaiting, by simp [journalCrash, journal], safe.notification⟩
+  all_goals exact withIdleDelivery (state := (recordWrite state id write result).1) safe
 
 theorem serviceClosingNonordinary (safe : Nonordinary state) :
     Nonordinary (serviceClosing state turn).1 := by
@@ -177,7 +179,7 @@ theorem serviceClosingNonordinary (safe : Nonordinary state) :
     have closerSafe := safe.closing closer selected
     repeat' first
       | exact safe
-      | exact withNoClosing (state := state) safe
+      | exact withIdleDelivery (state := state) safe
       | (apply requestNonordinary safe; exact requestCloseNonordinary closerSafe (by assumption))
       | (apply resolveClosingNonordinary _ closerSafe
          apply requestNonordinary safe
@@ -232,9 +234,10 @@ private theorem completeNonordinary (safe : Nonordinary state) :
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let enter := notificationEnterAuthority state active target
   let installed := journal state
-    {state with pending := some pending, notification := none, occupied := some {target}, enter}
+    {state with delivery := .accounting pending active.plan, occupied := some {target}, enter}
     turn (.complete pending)
-  have installedSafe : Nonordinary installed := ⟨safe.awaiting, safe.closing, by simp [installed, journal]⟩
+  have installedSafe : Nonordinary installed :=
+    ⟨safe.awaiting, (by intro _ impossible; cases impossible), (by intro _ impossible; cases impossible)⟩
   let sent := request installed turn (.account pending 0)
   have sentSafe : Nonordinary sent.state := requestNonordinary (safe := installedSafe) (permitted := trivial)
   have final := accountNonordinary (pending := pending) (reply := sent.response) sentSafe
@@ -285,22 +288,27 @@ private theorem stopNonordinary {active : Notification}
     · exact stable
   have finish (next : State) (recorded : List Effect) (stable : Nonordinary next) :
       Nonordinary (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({next with closing}, sent.effect :: recorded)
+        | .ok closing => ({next with delivery := .unreserved closing }, sent.effect :: recorded)
         | .error cause => (journalCrash next {next with status := .completed 1} turn,
             sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     split
     · rename_i result accepted
       cases result with
-      | none => exact withNoClosing stable
+      | none => exact withIdleDelivery stable
       | some closer => exact withClosing stable (by rwa [closeInterrupted_target accepted])
     · exact ⟨stable.awaiting, stable.closing, stable.notification⟩
   apply finish
   apply occupiedStable
   apply journalNonordinary
+  have released := withIdleDelivery sentSafe
+  have fenced := fenceNonordinary (state := sent.state) (owner := state.scenario.owner) sentSafe
   repeat' first
-    | (have next := withNoNotification sentSafe
+    | exact released
+    | exact fenced
+    | (have next := released
+       simp only [sent, planned, attempt, *] at next
        exact next)
-    | (have next := withNoNotification sentSafe
+    | (have next := fenced
        simp only [sent, planned, attempt, *] at next
        exact next)
     | split
@@ -311,23 +319,16 @@ private theorem resolveNotificationNonordinary {active : Notification} {id : Req
   unfold resolveNotificationWrite
   split
   · rename_i next advanced
-    refine ⟨safe.awaiting, safe.closing, ?_⟩
-    intro other eq
-    have same := Option.some.inj eq
-    subst other
+    apply withNotification (state := (recordWrite state id write result).1) safe
     show NonordinaryTarget next.target
     rwa [(ActiveWrite.advance_fields advanced).1]
   · rename_i next advanced
     have target : NonordinaryTarget next.target := by rwa [(ActiveWrite.advance_fields advanced).1]
     have preserved : Nonordinary
         (journal state {(recordWrite state id write result).1 with
-          notification := some {active with write := next, effective := true}}
-          turn (.write (recordWrite state id write result).2)) := by
-      refine ⟨safe.awaiting, safe.closing, ?_⟩
-      intro other eq
-      have same := Option.some.inj eq
-      subst other
-      exact target
+          delivery := .writing {active with write := next, effective := true}}
+          turn (.write (recordWrite state id write result).2)) :=
+      withNotification (state := (recordWrite state id write result).1) safe target
     cases write.target
     all_goals first | exact preserved | exact completeNonordinary preserved
   · exact stopNonordinary (withNotification (state := (recordWrite state id write result).1) safe
@@ -365,19 +366,17 @@ private theorem startNonordinary (safe : Nonordinary state) :
   have reserved (reservation : Queue.Reservation) :
       Nonordinary (request state turn (.reserve state.scenario.owner reservation)).state :=
     reserveRequestNonordinary safe
-  have fenced (reservation : Queue.Reservation) :
-      Nonordinary (fence (request state turn (.reserve state.scenario.owner reservation)).state
-        state.scenario.owner).1 :=
-    fenceNonordinary (state := (request state turn (.reserve state.scenario.owner reservation)).state)
-      (owner := state.scenario.owner) (reserved reservation)
   repeat' first
     | exact safe
     | exact reserveRequestNonordinary safe
     | (apply startLiteralNonordinary
        apply journalNonordinary
-       exact reserved _)
+       exact ⟨(reserved _).awaiting, (by intro _ impossible; cases impossible),
+         (by intro _ impossible; cases impossible)⟩)
     | (apply journalNonordinary
-       exact fenced _)
+       apply fenceNonordinary
+       exact ⟨(reserved _).awaiting, (by intro _ impossible; cases impossible),
+         (by intro _ impossible; cases impossible)⟩)
     | split
 
 private theorem enterResultNonordinary {id : RequestId} (safe : Nonordinary state) :
@@ -434,7 +433,7 @@ private theorem shutdownNonordinary (safe : Nonordinary state) :
   split
   · exact finishProcessLossNonordinary unchanged
   repeat' first
-    | exact ⟨unchanged.awaiting, by simp [journal], by simp [journal]⟩
+    | exact withIdleDelivery (state := abandoned) unchanged
     | split
 
 theorem reopenNonordinary (safe : Nonordinary state) :
@@ -474,7 +473,7 @@ private theorem pendingNonordinary (safe : Nonordinary state) :
   split
   next waiting isPending =>
     split
-    · exact ⟨safe.awaiting, safe.closing, by simp [journal, fence]⟩
+    · exact fenceNonordinary (state := state) (owner := waiting.owner) safe
     · split
       · rename_i operation present
         have legal : NonordinaryRequest operation := by
@@ -520,9 +519,7 @@ theorem serviceInboxNonordinary {prepared : PreparedInbox} (safe : Nonordinary p
   split
   · exact entered
   have served := serviceOrdinaryNonordinary (turn := turn) (editor := editor)
-    (notificationOwns := (serviceEnter state turn due editor).1.notification.isSome ||
-      (serviceEnter state turn due editor).1.occupied.isSome ||
-      (serviceEnter state turn due editor).1.frozen.isSome) entered
+    (notificationOwns := (serviceEnter state turn due editor).1.notificationOwns) entered
   split
   · exact served
   split

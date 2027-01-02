@@ -1,11 +1,12 @@
-import Spec.Runner.Coherence
+import Spec.Runner.Message.Active
 import Spec.Runner.Message.LineageStop
+import Spec.Runner.Message.PendingClosing
 import Spec.Runner.Message.Restart
 
 namespace Runner
 
 private theorem abandonOutstanding_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (lineage : MessageLineage state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
@@ -14,47 +15,45 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
   apply abandonOutstanding_active_provenance projection state turn lineage database recipient _
   intro active installed
   obtain ⟨running, unfenced⟩ := live active installed
-  obtain ⟨frozen, present, same⟩ := coherent.activeFrozen active installed
-  have associated : active.reservation.recipient = projection.key.recipient := by
-    rw [← same, recipient]
-    exact (lineage.frozenValid frozen present).1
+  have delivery := State.delivery_eq_writing installed
+  have present : state.frozen = some ⟨active.reservation, active.plan⟩ := by
+    simp [State.frozen, delivery, DeliveryState.frozen]
+  have associated := (lineage.frozenValid _ present).1.trans recipient.symm
   have idle : state.pending = none := by
-    cases saved : state.pending with
-    | none => rfl
-    | some pending => rw [coherent.exclusive pending saved] at installed; contradiction
+    simp [State.pending, delivery, DeliveryState.pending]
   exact ⟨running, unfenced, idle, associated⟩
 
 @[spec_entry] theorem shutdown_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (lineage : MessageLineage state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (shutdown state turn).1 :=
   shutdown_advance projection state turn database.symm
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
+    (abandonOutstanding_active_advance projection state turn lineage database recipient live)
 
 @[spec_entry] theorem reopen_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (lineage : MessageLineage state)
     (admitted : Admissible state turn)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (reopen state turn).1 :=
   reopen_advance projection state turn database.symm admitted
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
+    (abandonOutstanding_active_advance projection state turn lineage database recipient live)
 
 @[spec_entry] theorem finishProcessLoss_active_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (lineage : MessageLineage state)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (live : ∀ active, state.notification = some active → state.status = .running ∧ state.fenced = false) :
     projection.Advance state (finishProcessLoss state turn) :=
   finishProcessLoss_advance projection state turn database.symm
-    (abandonOutstanding_active_advance projection state turn lineage coherent database recipient live)
+    (abandonOutstanding_active_advance projection state turn lineage database recipient live)
 
 @[spec_entry] theorem beginDirectorStatus_shutdown_active_advance
     (projection : MessageProjection) (transported : State) (turn : Turn)
-    (lineage : MessageLineage transported) (coherent : ReservationCoherent transported)
+    (lineage : MessageLineage transported)
     (database : projection.key.database = transported.scenario.owner.database)
     (recipient : projection.key.recipient = transported.scenario.recipient)
     (live : ∀ active, transported.notification = some active →
@@ -66,9 +65,6 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
       projection.Advance transported (shutdown next turn).1 := by
     apply advanced.trans
     apply shutdown_active_advance projection next turn (lineage.reframe frame)
-    · exact ⟨by simpa only [frame.pending, frame.frozen] using coherent.pendingFrozen,
-        by simpa only [frame.notification, frame.frozen] using coherent.activeFrozen,
-        by simpa only [frame.pending, frame.notification] using coherent.exclusive⟩
     · rw [frame.owner]
       exact database
     · rw [frame.recipient]
@@ -76,7 +72,7 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
     · simpa only [frame.notification, status, fenced] using live
   unfold beginDirectorStatus
   repeat' first
-    | exact shutdown_active_advance projection transported turn lineage coherent database recipient live
+    | exact shutdown_active_advance projection transported turn lineage database recipient live
     | exact finish ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, (fun _ installed => installed),
         (fun _ member => member), rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
         rfl rfl (.frame projection rfl rfl rfl rfl rfl)
@@ -86,24 +82,6 @@ private theorem abandonOutstanding_active_advance (projection : MessageProjectio
         rfl rfl (.frame projection rfl rfl rfl rfl rfl)
     | dsimp only
     | split
-
-private theorem abandon_frozen_closing (state : State) (turn : Turn) :
-    (abandonOutstanding state turn).frozen = state.frozen ∧
-    (abandonOutstanding state turn).closing = state.closing := by
-  have loop (entries : List (RequestId × Request)) (before : State) :
-      let next := entries.foldl (abandonOutstandingStep turn) before
-      next.frozen = before.frozen ∧ next.closing = before.closing := by
-    induction entries generalizing before with
-    | nil => exact ⟨rfl, rfl⟩
-    | cons entry rest ih =>
-      obtain ⟨frozen, closing⟩ := ih (abandonOutstandingStep turn before entry)
-      refine ⟨frozen.trans ?_, closing.trans ?_⟩ <;>
-        obtain ⟨id, operation⟩ := entry <;>
-        cases operation <;> try rfl
-      all_goals
-        rename_i write
-        cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
-  exact loop state.awaiting { state with awaiting := [] }
 
 private theorem abandon_active_origin {state : State} {turn : Turn} {active : Notification}
     (installed : (abandonOutstanding state turn).notification = some active) :
@@ -125,43 +103,11 @@ private theorem abandon_active_origin {state : State} {turn : Turn} {active : No
       (abandonOutstanding state turn).status = .running ∧ (abandonOutstanding state turn).fenced = false ∧
         (abandonOutstanding state turn).closing = none := by
     obtain ⟨prior, present, _⟩ := abandon_active_origin installed
-    obtain ⟨running, unfenced, noClosing⟩ := live prior present
+    obtain ⟨running, unfenced, _⟩ := live prior present
     exact ⟨context.1.trans running, context.2.1.trans unfenced,
-      (abandon_frozen_closing state turn).2.trans noClosing⟩
+      State.notification_noClosing installed⟩
   unfold reopen
   simp only [Id.run]
   repeat' first | exact live | exact old | (intro active installed; cases installed; done) | split
-
-@[spec_entry] theorem reopen_active_coherent (state : State) (turn : Turn)
-    (coherent : ReservationCoherent state) : ReservationCoherent (reopen state turn).1 := by
-  let abandoned := abandonOutstanding state turn
-  have pending : abandoned.pending = state.pending :=
-    (abandon_fold_context turn state.awaiting {state with awaiting := []}).2.2.1
-  have frozen : abandoned.frozen = state.frozen := (abandon_frozen_closing state turn).1
-  have prior : ReservationCoherent abandoned := by
-    constructor
-    · simpa only [pending, frozen] using coherent.pendingFrozen
-    · intro active installed
-      obtain ⟨original, saved, same⟩ := abandon_active_origin installed
-      obtain ⟨pin, present, backed⟩ := coherent.activeFrozen original saved
-      exact ⟨pin, frozen.trans present, backed.trans same⟩
-    · intro item waiting
-      cases found : abandoned.notification with
-      | none => rfl
-      | some active =>
-        obtain ⟨original, saved, _⟩ := abandon_active_origin found
-        rw [coherent.exclusive item (pending.symm.trans waiting)] at saved
-        contradiction
-  have cleared {next : State} (idle : next.pending = none) (inactive : next.notification = none) :
-      ReservationCoherent next := ⟨by simp [idle], by simp [inactive], by simp [idle]⟩
-  unfold reopen
-  simp only [Id.run]
-  repeat' first
-    | exact coherent
-    | exact prior
-    | exact ⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩
-    | exact ⟨prior.pendingFrozen, prior.activeFrozen, prior.exclusive⟩
-    | exact cleared rfl rfl
-    | split
 
 end Runner

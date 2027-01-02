@@ -7,6 +7,7 @@ import Spec.Runner.Message.LineageKeys
 import Spec.Runner.Message.LineageReplyFold
 import Spec.Runner.Message.LineageRestart
 import Spec.Runner.Message.NotificationClearing
+import Spec.Runner.Message.PendingClosing
 import Spec.Runner.Message.Reachable
 
 namespace Runner
@@ -42,10 +43,14 @@ theorem abandonOutstandingStep_notificationLive (state : State) (turn : Turn)
     cases write.target <;> try exact live.frame rfl rfl rfl rfl
     case message notificationDestination =>
       intro active installed
+      have noClosing := State.notification_noClosing installed
+      simp only [journal, recordWrite, State.notification, DeliveryState.abandon_notification] at installed
       change (state.notification.map _) = some active at installed
       cases saved : state.notification with
       | none => simp [saved] at installed
-      | some previous => exact live previous saved
+      | some previous =>
+        obtain ⟨running, unfenced, _⟩ := live previous saved
+        exact ⟨running, unfenced, noClosing⟩
   · exact live
 
 theorem resolve_notification_live {id : RequestId} (live : NotificationLive state)
@@ -55,25 +60,20 @@ theorem resolve_notification_live {id : RequestId} (live : NotificationLive stat
   unfold resolveNotificationWrite
   split
   · intro next present
-    exact ready
+    exact ⟨ready.1, ready.2.1, State.notification_noClosing present⟩
   · cases write.target
     all_goals first
       | exact NotificationLive.empty complete_notification_none
-      | (intro next present; exact ready)
+      | (intro next present; exact ⟨ready.1, ready.2.1, State.notification_noClosing present⟩)
   · exact NotificationLive.empty (stop_notification_none _ _ _ _)
   · exact NotificationLive.empty (stop_notification_none _ _ _ _)
 
-private theorem resolve_closing_live {id : RequestId} (live : NotificationLive state)
-    (installed : state.closing = some closing) :
+private theorem resolve_closing_live {id : RequestId} :
     NotificationLive (resolveClosing state turn closing id write result).1 := by
-  have empty : state.notification = none := by
-    cases present : state.notification with
-    | none => rfl
-    | some active => rw [(live active present).2.2] at installed; contradiction
   apply NotificationLive.empty
   unfold resolveClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split <;> exact empty
+  split <;> rfl
 
 private theorem resolve_enter_live {id : RequestId} (live : NotificationLive state) :
     NotificationLive (resolveEnter state turn id write result) := by
@@ -105,15 +105,13 @@ private theorem late_reply_live (state : State) (turn : Turn) (reply : Reply) (a
     | (apply resolve_notification_live
        · exact live.frame rfl rfl rfl rfl
        · assumption)
-    | (apply resolve_closing_live
-       · exact live.frame rfl rfl rfl rfl
-       · assumption)
+    | exact resolve_closing_live
     | exact resolve_enter_live (live.frame rfl rfl rfl rfl)
     | (apply human_live _ (by assumption); exact live.frame rfl rfl rfl rfl)
     | split
 
 private theorem activeLateReply (projection : MessageProjection) (state : State) (turn : Turn)
-    (reply : Reply) (allow : Bool) (safe : MessageLineage state) (coherent : ReservationCoherent state)
+    (reply : Reply) (allow : Bool) (safe : MessageLineage state)
     (live : NotificationLive state) (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (valid : turn.validReplySupply = true) (member : reply ∈ turn.replies) :
@@ -127,16 +125,12 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
           state.status = .running ∧ state.fenced = false ∧ state.pending = none ∧
             active.reservation.recipient = projection.key.recipient := by
         obtain ⟨runningStatus, unfenced, _⟩ := live active installed
-        obtain ⟨frozen, present, same⟩ := coherent.activeFrozen active installed
+        have delivery := State.delivery_eq_writing installed
+        have present : state.frozen = some ⟨active.reservation, active.plan⟩ := by
+          simp [State.frozen, delivery, DeliveryState.frozen]
         have idle : state.pending = none := by
-          cases saved : state.pending with
-          | none => rfl
-          | some pending =>
-            rw [coherent.exclusive pending saved] at installed
-            contradiction
-        refine ⟨runningStatus, unfenced, idle, ?_⟩
-        rw [← same, recipient]
-        exact (safe.frozenValid frozen present).1
+          simp [State.pending, delivery, DeliveryState.pending]
+        exact ⟨runningStatus, unfenced, idle, (safe.frozenValid _ present).1.trans recipient.symm⟩
       have advance := abandonOutstandingStep_advance projection state turn (reply.id, reply.request)
         (AbandonEntryProvenance.of_lineage projection safe waiting database recipient context)
       rw [lateReply_processLost state turn reply allow running waiting lost]
@@ -154,11 +148,11 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
     · intro active stage allowed installed
       obtain ⟨running, unfenced, _⟩ := live active installed
       obtain ⟨recorded, present, next⟩ := lateLiteral_advance projection state turn reply write result notificationDestination
-        safe coherent running unfenced database recipient operation waiting target stage observed valid member
+        safe running unfenced database recipient operation waiting target stage observed valid member
       have same := Option.some.inj (present.symm.trans installed)
       simpa only [same] using next
     · intro closing stage installed
-      exact resolveClosing_lineage_advance projection (key (.inl stage)) turn result database stage
+      exact resolveClosing_lineage_advance projection (key (.inl stage)) turn result database stage installed
     · intro stage
       exact resolveEnter_lineage_advance projection (key (.inr stage)) turn result stage
   · rw [lateReply_unawaited state turn reply allow waiting]
@@ -181,46 +175,6 @@ private theorem beforeReplies_scenario (state : State) (turn : Turn) :
   rw [Identity.fold_scenario _ _ _ (fun current row => insertMessage current turn row)
     (fun current row => (insertMessage_journal current turn row).1)]
   split <;> exact Identity.serviceHousekeeping_scenario _ _
-
-private theorem housekeeping_operational (state : State) (turn : Turn)
-    (live : NotificationLive state) (coherent : ReservationCoherent state) :
-    NotificationLive (serviceHousekeeping state turn).1 ∧
-      ReservationCoherent (serviceHousekeeping state turn).1 := by
-  unfold serviceHousekeeping
-  repeat' first
-    | exact ⟨live.frame rfl rfl rfl rfl, ⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩⟩
-    | (dsimp only)
-    | split
-
-private theorem inserted_operational (state : State) (turn : Turn) (row : Storage.MessageRow)
-    (live : NotificationLive state) (coherent : ReservationCoherent state) :
-    NotificationLive (insertMessage state turn row).1 ∧ ReservationCoherent (insertMessage state turn row).1 := by
-  unfold insertMessage
-  split <;> exact ⟨live.frame rfl rfl rfl rfl, ⟨coherent.pendingFrozen, coherent.activeFrozen, coherent.exclusive⟩⟩
-
-private theorem beforeReplies_operational (state : State) (turn : Turn)
-    (live : NotificationLive (reopen state turn).1) (coherent : ReservationCoherent (reopen state turn).1) :
-    NotificationLive (beforeTransportReplies state turn) ∧
-      ReservationCoherent (beforeTransportReplies state turn) := by
-  have fold (rows : List Storage.MessageRow) (initial : State × List Effect)
-      (live : NotificationLive initial.1) (coherent : ReservationCoherent initial.1) :
-      let after := (rows.foldl (fun (acc : State × List Effect) row =>
-        let emitted := insertMessage acc.1 turn row
-        (emitted.1, acc.2 ++ emitted.2)) initial).1
-      NotificationLive after ∧ ReservationCoherent after := by
-    induction rows generalizing initial with
-    | nil => exact ⟨live, coherent⟩
-    | cons row rest ih =>
-      obtain ⟨ready, valid⟩ := inserted_operational initial.1 turn row live coherent
-      exact ih _ ready valid
-  unfold beforeTransportReplies
-  dsimp only
-  split
-  · exact ⟨live, coherent⟩
-  obtain ⟨housedLive, housedCoherent⟩ := housekeeping_operational (reopen state turn).1 turn live coherent
-  apply fold
-  · split <;> exact housedLive.frame rfl rfl rfl rfl
-  · split <;> exact ⟨housedCoherent.pendingFrozen, housedCoherent.activeFrozen, housedCoherent.exclusive⟩
 
 private theorem beforeReplies_lineage (state : State) (turn : Turn) (safe : MessageLineage (reopen state turn).1) :
     MessageLineage (beforeTransportReplies state turn) := by
@@ -266,7 +220,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
     (beforeReplies_live state turn (reopen_active_live state turn live))
 
 @[spec_entry] theorem activeTransport (projection : MessageProjection) (before : State) (turn : Turn)
-    (admitted : Admissible before turn) (lineage : MessageLineage before) (coherent : ReservationCoherent before)
+    (admitted : Admissible before turn) (lineage : MessageLineage before)
     (fresh : MessageFresh before) (database : projection.key.database = before.scenario.owner.database)
     (recipient : projection.key.recipient = before.scenario.recipient)
     (live : NotificationLive before) :
@@ -278,7 +232,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
     delta entryAdmissible at entry
     simp only [Bool.and_eq_true] at entry
     exact entry.1.1.1.2
-  have reopened := reopen_active_advance projection before turn lineage coherent admitted database recipient
+  have reopened := reopen_active_advance projection before turn lineage admitted database recipient
     (fun active installed => ⟨(live active installed).1, (live active installed).2.1⟩)
   have openedKey := Identity.reopen_key before turn entry
   have openedDatabase : projection.key.database = (reopen before turn).1.scenario.owner.database :=
@@ -288,10 +242,9 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
   let initial := beforeTransportReplies before turn
   let allow := before.pending.isNone
   have initialSafe : MessageLineage initial := beforeReplies_lineage before turn (reopen_lineage before turn lineage fresh entry)
-  obtain ⟨initialLive, initialCoherent⟩ := beforeReplies_operational before turn
-    (reopen_active_live before turn live) (reopen_active_coherent before turn coherent)
-  have replies := replyFold_projection projection turn allow (initial, []) initialSafe initialCoherent valid
-    (fun processed reply remaining chronological currentSafe currentCoherent => by
+  have initialLive := beforeReplies_live before turn (reopen_active_live before turn live)
+  have replies := replyFold_projection projection turn allow (initial, []) initialSafe valid
+    (fun processed reply remaining chronological currentSafe => by
       let current := (processed.foldl (replyFoldStep turn allow) (initial, [])).1
       have member : reply ∈ turn.replies := by
         rw [chronological]
@@ -301,7 +254,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
           (fun s r => Identity.lateReply_scenario s turn r allow)).trans (beforeReplies_scenario before turn)
       have currentDatabase := openedDatabase.trans (congrArg (fun scenario : Scenario => scenario.owner.database) same).symm
       have currentRecipient := openedRecipient.trans (congrArg Scenario.recipient same).symm
-      exact activeLateReply projection current turn reply allow currentSafe currentCoherent
+      exact activeLateReply projection current turn reply allow currentSafe
         (replyFold_live turn allow processed (initial, []) initialLive)
         currentDatabase currentRecipient valid member)
   have projected : projection.Advance before (prepareTransport before turn).1 := by
@@ -315,7 +268,7 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
       rw [step]
       simpa only [initial, allow, beforeTransportReplies, stopped, Bool.false_eq_true, ite_false] using replies
   exact ⟨projected,
-    (prepareTransport_replyLineage before turn initialSafe initialCoherent valid).1,
+    prepareTransport_replyLineage before turn initialSafe valid,
     by
       rw [prepareTransport_replyFold]
       exact replyFold_live turn allow turn.replies (initial, []) initialLive⟩

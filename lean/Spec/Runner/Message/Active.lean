@@ -3,7 +3,6 @@ import Spec.Runner.Message.Accounting
 import Spec.Runner.Message.Stop
 import Spec.Runner.Message.Requests
 import Spec.Runner.Message.Lineage
-import Spec.Runner.Coherence
 
 namespace Runner
 
@@ -26,9 +25,8 @@ private theorem stopped_unknown_effect (active : ActiveWrite) (write : WriteRequ
 
 theorem resolveNotificationWrite_validated_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (running : state.status = .running) (unfenced : state.fenced = false) (idleAccounting : state.pending = none)
+    (running : state.status = .running) (unfenced : state.fenced = false)
     (inProgress : state.notification = some active)
-    (frozen : ∃ pin, state.frozen = some pin ∧ pin.reservation = active.reservation)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (authority : RequestAuthority) (checked : ValidatedPreview authority.owner authority.observedOwner authority.paneLocked)
@@ -41,6 +39,9 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
     (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
       state.writes ⟨id, write, result⟩) :
     projection.Advance state (resolveNotificationWrite state turn active id write result).1 := by
+  have delivery := State.delivery_eq_writing inProgress
+  have idleAccounting : state.pending = none := by
+    simp [State.pending, delivery, DeliveryState.pending]
   have validated : Queue.validate state.queued active.reservation = .ok () := by
     obtain ⟨added, rows⟩ := priorRows
     rw [rows, ← authorized]
@@ -53,18 +54,15 @@ theorem resolveNotificationWrite_validated_advance (projection : MessageProjecti
     let completed := { active with write := next, effective := true }
     let written := notificationRecord state turn id write result completed
     have phase : written.messagePhase = .writing completed.reservation := by
-      simp [written, completed, notificationRecord, recordWrite, journal, State.messagePhase, running, unfenced,
-        idleAccounting]
+      simp [written, completed, notificationRecord, recordWrite, journal, State.messagePhase,
+        State.pending, State.notification, DeliveryState.pending, DeliveryState.notification, running, unfenced]
     exact completeNotification_advance projection written turn completed _ database.symm recipient.symm target
       running unfenced phase validated
   · intro unknown stopped
     let updated := { active with effective := active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective }
     let written := notificationRecord state turn id write result updated
-    have pinned : state.frozen.map (·.reservation) = some active.reservation := by
-      obtain ⟨pin, installed, same⟩ := frozen
-      simp [installed, same]
     apply stopNotification_advance projection written turn updated unknown database.symm recipient.symm target running
-      unfenced idleAccounting rfl pinned validated
+      unfenced rfl rfl validated
     intro possible _
     have effective := stopped_unknown_effect active.write write result id (possible ▸ stopped)
     simp [updated, effective]
@@ -73,9 +71,8 @@ attribute [spec_entry] resolveNotificationWrite_validated_advance
 
 theorem resolveNotificationWrite_authorized_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (running : state.status = .running) (unfenced : state.fenced = false) (idleAccounting : state.pending = none)
+    (running : state.status = .running) (unfenced : state.fenced = false)
     (inProgress : state.notification = some active)
-    (frozen : ∃ pin, state.frozen = some pin ∧ pin.reservation = active.reservation)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
     (target : active.reservation.recipient = projection.key.recipient)
@@ -98,7 +95,7 @@ theorem resolveNotificationWrite_authorized_advance (projection : MessageProject
   have positive := (checked.snapshot checked.reservation.recipient).generated row member
   rw [exactId, authorized] at positive
   exact resolveNotificationWrite_validated_advance projection state turn active id write result running unfenced
-    idleAccounting inProgress frozen database recipient issued checked owner authorized target positive priorRows
+    inProgress database recipient issued checked owner authorized target positive priorRows
     stage (sameTarget.trans addressed) (activeWrite_advance_valid active.write write result sameTarget stage attempt offset bytes valid)
     effectHistory
 
@@ -106,7 +103,7 @@ attribute [spec_entry] resolveNotificationWrite_authorized_advance
 
 theorem lateLiteral_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (reply : Reply) (write : WriteRequest) (result : WriteResult) (notificationDestination : MessageTarget)
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (lineage : MessageLineage state)
     (running : state.status = .running) (unfenced : state.fenced = false)
     (database : projection.key.database = state.scenario.owner.database)
     (recipient : projection.key.recipient = state.scenario.recipient)
@@ -120,9 +117,9 @@ theorem lateLiteral_advance (projection : MessageProjection) (state : State) (tu
   have queuedReply : (reply.id, .ptyWrite write) ∈ state.awaiting := by simpa [operation] using waiting
   obtain ⟨active, installed, authority, channel, pinned⟩ := lineage.awaitingLiteral reply.id write notificationDestination
     queuedReply target stage
-  obtain ⟨pin, frozen, exactReservation⟩ := coherent.activeFrozen active installed
-  have activeRecipient := (lineage.frozenValid pin frozen).1
-  rw [exactReservation] at activeRecipient
+  have frozen : state.frozen = some ⟨active.reservation, active.plan⟩ := by
+    simp [State.frozen, State.delivery_eq_writing installed, DeliveryState.frozen]
+  have activeRecipient := (lineage.frozenValid _ frozen).1
   let projectedDestination : MessageTarget := ⟨projection.key, active.reservation.id⟩
   have projected : state.previewTarget active.reservation = projectedDestination := by
     simp only [State.previewTarget, projectedDestination]
@@ -134,17 +131,13 @@ theorem lateLiteral_advance (projection : MessageProjection) (state : State) (tu
     unfold State.previewSeen
     symm
     exact messageAttemptSeen_reissue projectedDestination state.writes _ _ channel pinned.attempt
-  have idle : state.pending = none := by
-    cases pending : state.pending with
-    | none => rfl
-    | some value => rw [coherent.exclusive value pending] at installed; contradiction
   have supplied : Response.matches (.ptyWrite write) reply.response = true := by
     have checked := (List.all_eq_true.mp (Bool.and_eq_true_iff.mp valid).2) reply present
     simpa only [operation] using checked
   have resultMatches := writeResult_matches write reply.response result supplied observed
   exact ⟨active, installed,
-    resolveNotificationWrite_authorized_advance projection _ turn active reply.id write result running unfenced idle
-      installed ⟨pin, frozen, exactReservation⟩ database recipient (activeRecipient.trans recipient.symm)
+    resolveNotificationWrite_authorized_advance projection _ turn active reply.id write result running unfenced
+      installed database recipient (activeRecipient.trans recipient.symm)
       authority stage pinned.target pinned.attempt pinned.offset pinned.bytes addressed resultMatches effective⟩
 
 attribute [spec_entry] lateLiteral_advance

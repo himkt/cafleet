@@ -25,7 +25,7 @@ private theorem literalRequest_notificationIsolated (state : State) (turn : Turn
     (running : state.transportStopped = false) (nonhuman : active.write.target ≠ .human)
     (target : write.target = active.write.target)
     (excluded : ∀ id write, write.target = .human → (id, Request.ptyWrite write) ∉ state.awaiting) :
-    let issuing := { state with notification := some active, attemptEvidence := evidence }
+    let issuing := { state with delivery := .writing active, attemptEvidence := evidence }
     let sent := request issuing turn (.ptyWrite write) (some preview)
     NotificationIsolated sent.state := by
   intro issuing sent current present

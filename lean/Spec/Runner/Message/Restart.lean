@@ -294,7 +294,7 @@ private theorem restartCompleted_advance (projection : MessageProjection) (state
     (clean : ∀ row ∈ Messaging.sqlQueue state.scenario.recipient state.queued, row.previewReservedAt = none) :
     projection.Advance state (journal state (restartCompleted state scenario) turn .restart) := by
   exact restartJournal_advance projection state (restartCompleted state scenario) turn rfl rfl rfl
-    database sameDatabase sameRecipient down (by simp [restartCompleted, State.messagePhase]) verified clean
+    database sameDatabase sameRecipient down (by rfl) verified clean
 
 theorem reopen_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (database : state.scenario.owner.database = projection.key.database)
@@ -316,7 +316,8 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
     · by_cases running : state.status = .running
       · have harmless : projection.Advance state { state with scenario } := by
           apply MessageProjection.Advance.unrelated (writes := [])
-          · simp [MessageProjection.view, sameOwner, ← sameRecipient, State.messagePhase]
+          · simp [MessageProjection.view, sameOwner, ← sameRecipient, State.messagePhase,
+              State.pending, State.notification, State.frozen]
           · rfl
           · simp
           · simp
@@ -357,10 +358,7 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
           queueSnapshot := fun recipient => Queue.retire_preserves_snapshot none
             (state.queueSnapshot recipient) committed
           status := .completed 1
-          notification := none
-          closing := none
-          frozen := none
-          pending := none }
+          delivery := .unreserved none }
         let retired := journal base old turn .retire (.retired stored)
         have down : old.messagePhase = .down := rfl
         have advanced : projection.Advance base retired :=
@@ -393,7 +391,7 @@ theorem reopen_advance (projection : MessageProjection) (state : State) (turn : 
           occurrence := 0 }
         have clean := (retirementRows (base.queueSnapshot base.scenario.recipient) stored).1
         have restarted := restartJournal_advance projection retired next turn rfl rfl rfl baseDatabase
-          nextDatabase nextRecipient down (by simp [next, retired, journal, old, State.messagePhase]) verified clean
+          nextDatabase nextRecipient down (by rfl) verified clean
         exact abandoned.trans (advanced.trans restarted)
       · exact MessageProjection.Advance.refl projection state
       · exact MessageProjection.Advance.refl projection state

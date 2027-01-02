@@ -37,6 +37,12 @@ namespace Passive
 
 variable {recipient : Int} {state : State} {turn : Turn}
 
+theorem unreserved_passive (safe : Passive recipient state) (closing : Option Closing) :
+    Passive recipient { state with delivery := .unreserved closing } :=
+  ⟨safe.active, by simp [State.pending, DeliveryState.pending],
+    by simp [State.notification, DeliveryState.notification], by simp [State.frozen, DeliveryState.frozen],
+    safe.rows, safe.valid⟩
+
 theorem journal_passive {before after : State} {action : MessageAction}
     {rows : MessageRows before.queued action after.queued}
     (safe : Passive recipient after) (other : passiveInsert recipient action = none) :
@@ -54,7 +60,9 @@ theorem crash_passive {before after : State} {same : after.queued = before.queue
 theorem created_passive (created : create scenario = .ok state)
     (different : state.scenario.recipient ≠ recipient) : Passive recipient state := by
   obtain ⟨_, _, rfl⟩ := create_eq created
-  exact ⟨different, by simp, by simp, by simp, rfl, .empty⟩
+  exact ⟨different, by simp [State.pending, DeliveryState.pending],
+    by simp [State.notification, DeliveryState.notification], by simp [State.frozen, DeliveryState.frozen],
+    rfl, .empty⟩
 
 theorem insertMessage_passive (safe : Passive recipient state) :
     Passive recipient (insertMessage state turn row).1 := by
@@ -106,19 +114,12 @@ theorem applyAccounting_passive (safe : Passive recipient state)
   · rw [rows.2.2.1]
     exact safe.active
   · unfold applyAccounting
-    repeat' first | exact safe.pending | (intro p h; contradiction) | split
+    repeat' first | exact safe.pending | (solve | simp [fence, State.pending, DeliveryState.pending]) | split
   · unfold applyAccounting
-    repeat' first | exact safe.notification | (intro n h; contradiction) | split
-  · intro f member
-    unfold applyAccounting at member
-    repeat' first | exact safe.frozen f member | contradiction | split at member
-    all_goals
-      simp only [Option.bind_eq_some_iff] at member
-      obtain ⟨prior, present, kept⟩ := member
-      split at kept
-      · cases kept
-        exact safe.frozen prior present
-      · contradiction
+    repeat' first | exact safe.notification |
+      (solve | simp [fence, State.notification, DeliveryState.notification]) | split
+  · unfold applyAccounting
+    repeat' first | exact safe.frozen | (solve | simp [fence, State.frozen, DeliveryState.frozen]) | split
 
   · rw [rows.1]
     exact safe.valid
@@ -131,7 +132,7 @@ theorem servicePending_passive (safe : Passive recipient state) :
   · rename_i pending found
     split
     · apply journal_passive
-      · exact ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], safe.rows, safe.valid⟩
+      · exact unreserved_passive safe state.closing
       · rfl
     split
     · apply journal_passive
@@ -146,16 +147,18 @@ theorem completeNotification_passive (safe : Passive recipient state)
     Passive recipient (completeNotification state turn active notificationDestination).1 := by
   have installed (enter : Option EnterAuthority) :
       Passive recipient (journal state { state with
-        pending := some ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
-        notification := none
+        delivery := .accounting ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩ active.plan
         occupied := some { target := notificationDestination }
         enter }
         turn (.complete ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩)) := by
     apply journal_passive
-    · refine ⟨safe.active, ?_, by simp, safe.frozen, safe.rows, safe.valid⟩
-      intro p member
-      cases member
-      exact different
+    · refine ⟨safe.active, ?_, by simp [State.notification, DeliveryState.notification], ?_, safe.rows, safe.valid⟩
+      · intro p member
+        cases member
+        exact different
+      · intro f member
+        cases member
+        exact different
     · rfl
   unfold completeNotification
   dsimp only
@@ -174,22 +177,31 @@ theorem resolveClosing_passive (safe : Passive recipient state) :
   have logged : Passive recipient (journal state (recordWrite state requestId write result).1 turn
       (.write (recordWrite state requestId write result).2)) := by
     apply journal_passive <;> first | exact safe | rfl
-  split <;> first | exact logged | (apply crash_passive <;> first | exact logged | rfl)
+  split <;>
+    first | exact unreserved_passive logged _ | (apply crash_passive <;> first | exact unreserved_passive logged none | rfl)
 
 theorem abandonOutstandingStep_passive {entry : RequestId × Request}
     (safe : Passive recipient state) : Passive recipient (abandonOutstandingStep turn state entry) := by
   obtain ⟨id, operation⟩ := entry
-  cases operation <;> try exact safe
-  next write =>
-    cases target : write.target <;>
-      try simpa only [abandonOutstandingStep, target, recordWrite] using safe
-    simp only [abandonOutstandingStep, target, recordWrite]
+  unfold abandonOutstandingStep
+  dsimp only
+  split
+  · rename_i write
+    cases write.target <;> try exact safe
     apply journal_passive _ rfl
-    refine ⟨safe.active, safe.pending, ?_, safe.frozen, safe.rows, safe.valid⟩
-    intro n present
-    obtain ⟨prior, saved, equal⟩ := Option.map_eq_some_iff.mp present
-    have compatible := safe.notification prior saved
-    split at equal <;> cases equal <;> exact compatible
+    refine ⟨safe.active, ?_, ?_, ?_, safe.rows, safe.valid⟩
+    · change ∀ p, (state.delivery.abandon write).pending = some p → _
+      rw [DeliveryState.abandon_pending]
+      exact safe.pending
+    · intro n present
+      simp only [State.notification, DeliveryState.abandon_notification] at present
+      obtain ⟨prior, saved, equal⟩ := Option.map_eq_some_iff.mp present
+      have compatible := safe.notification prior saved
+      split at equal <;> cases equal <;> exact compatible
+    · change ∀ f, (state.delivery.abandon write).frozen = some f → _
+      rw [DeliveryState.abandon_frozen]
+      exact safe.frozen
+  · exact safe
 
 theorem serviceClosing_passive (safe : Passive recipient state) :
     Passive recipient (serviceClosing state turn).1 := by
@@ -197,7 +209,7 @@ theorem serviceClosing_passive (safe : Passive recipient state) :
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact safe
-    | (apply crash_passive <;> first | exact safe | rfl)
+    | (apply crash_passive <;> first | exact unreserved_passive safe none | rfl)
     | (apply abandonOutstandingStep_passive; exact safe)
     | apply resolveClosing_passive
     | split

@@ -161,34 +161,26 @@ def RequestLocal (key : RecipientKey) : Request → Prop
 
 structure Fields (key : RecipientKey) (requests : List (RequestId × Request))
     (closer : Option Closing) (preview : Option Notification) (submit : Option EnterAuthority)
-    (slot : Option Occupied) (log : List WriteRecord) (plan : Option FrozenNotification) : Prop where
+    (slot : Option Occupied) (log : List WriteRecord) : Prop where
   awaiting : ∀ entry ∈ requests, RequestLocal key entry.2
   closing : ∀ closing, closer = some closing → TargetLocal key closing.target
   notification : ∀ active, preview = some active → TargetLocal key active.write.target
   enter : ∀ authority, submit = some authority → authority.target.key = key
   occupied : ∀ current, slot = some current → current.target.key = key
   writes : ∀ record ∈ log, TargetLocal key record.request.target
-  frozen : ∀ current, plan = some current → current.reservation.recipient = key.recipient
 
 abbrev At (key : RecipientKey) (state : State) : Prop :=
-  Fields key state.awaiting state.closing state.notification state.enter state.occupied state.writes state.frozen
-
-theorem emptyLocal {key : RecipientKey} {state : State}
-    (awaiting : state.awaiting = []) (closing : state.closing = none)
-    (notification : state.notification = none) (enter : state.enter = none)
-    (occupied : state.occupied = none) (writes : state.writes = [])
-    (frozen : state.frozen = none) : At key state := by
-  constructor <;> simp [awaiting, closing, notification, enter, occupied, writes, frozen]
+  Fields key state.awaiting state.closing state.notification state.enter state.occupied state.writes
 
 theorem createdLocal (result : create scenario = .ok state) : At key state := by
   obtain ⟨_, _, rfl⟩ := create_eq result
-  exact emptyLocal rfl rfl rfl rfl rfl rfl rfl
+  constructor <;> simp [State.closing, State.notification, DeliveryState.closing, DeliveryState.notification]
 
 theorem requestLocalWithDue {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (safe : At key state) (permitted : RequestLocal key operation) (due : Due) :
     At key (request state turn operation preview (due := due)).state := by
   exact ⟨request_preserves_awaiting safe.awaiting permitted due, safe.closing, safe.notification,
-    safe.enter, safe.occupied, safe.writes, safe.frozen⟩
+    safe.enter, safe.occupied, safe.writes⟩
 
 theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)}
     (safe : At key state) (permitted : RequestLocal key operation) :
@@ -197,7 +189,7 @@ theorem requestLocal {preview : Option (ValidatedPreview state.scenario.owner tu
 
 theorem recordWriteLocal {id : RequestId} (safe : At key state) (target : TargetLocal key write.target) :
     At key (recordWrite state id write result).1 := by
-  refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied, ?_, safe.frozen⟩
+  refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied, ?_⟩
   intro record member
   simp only [recordWrite, List.mem_append, List.mem_singleton] at member
   rcases member with prior | rfl
@@ -216,54 +208,53 @@ theorem abandonOutstandingStepLocal {key : RecipientKey} {state : State}
     unfold abandonOutstandingStep
     dsimp only
     split <;> try exact recorded
-    exact ⟨recorded.awaiting, recorded.closing,
-      fun _ => markEffective_preserves_target safe.notification,
-      recorded.enter, recorded.occupied, recorded.writes, recorded.frozen⟩
+    refine ⟨recorded.awaiting, ?_, ?_, recorded.enter, recorded.occupied, recorded.writes⟩
+    · simpa [journal, recordWrite, State.closing] using recorded.closing
+    · intro next present
+      simp only [journal, recordWrite, State.notification, DeliveryState.abandon_notification] at present
+      exact markEffective_preserves_target safe.notification present
 
 theorem journalLocal {rows : MessageRows before.queued action after.queued}
     (safe : At key after) : At key (journal before after turn action rows) := safe
 
+theorem withUnreserved (safe : At key state) (target : ∀ closer, closing = some closer → TargetLocal key closer.target) :
+    At key {state with delivery := .unreserved closing} :=
+  ⟨safe.awaiting, target, (by intro _ impossible; cases impossible), safe.enter, safe.occupied, safe.writes⟩
+
+theorem withIdleDelivery (safe : At key state) :
+    At key {state with delivery := .unreserved none} :=
+  withUnreserved safe (by intro _ impossible; cases impossible)
+
+theorem withNotification {active : Notification} (safe : At key state)
+    (target : TargetLocal key active.write.target) :
+    At key {state with delivery := .writing active} := by
+  refine ⟨safe.awaiting, (by intro _ impossible; cases impossible), ?_, safe.enter, safe.occupied, safe.writes⟩
+  intro other present
+  cases present
+  exact target
+
+theorem withClosing {closer : Closing} (safe : At key state) (target : TargetLocal key closer.target) :
+    At key {state with delivery := .unreserved (some closer)} :=
+  withUnreserved safe (by intro _ present; cases present; exact target)
+
 theorem fenceLocal (safe : At key state) : At key (fence state owner).1 :=
-  ⟨safe.awaiting, safe.closing, by simp [fence], by simp [fence], safe.occupied, safe.writes,
-    by simp [fence]⟩
+  ⟨safe.awaiting, safe.closing, (by intro _ impossible; cases impossible),
+    by simp [fence], safe.occupied, safe.writes⟩
 
 theorem accountLocal (safe : At key state) : At key (applyAccounting state pending reply).1 := by
   unfold applyAccounting
   repeat' first
     | exact safe
     | exact fenceLocal (state := state) (owner := pending.owner) safe
-    | exact ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied,
-        safe.writes, by simp⟩
+    | exact ⟨safe.awaiting, (by intro _ impossible; cases impossible),
+        (by intro _ impossible; cases impossible), safe.enter, safe.occupied, safe.writes⟩
+    | exact fenceLocal ⟨safe.awaiting, (by intro _ impossible; cases impossible),
+        (by intro _ impossible; cases impossible), safe.enter, safe.occupied, safe.writes⟩
     | split
-
-theorem withNoNotification (safe : At key state) :
-    At key {state with notification := none} :=
-  ⟨safe.awaiting, safe.closing, by simp, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
-
-theorem withNoClosing (safe : At key state) :
-    At key {state with closing := none} :=
-  ⟨safe.awaiting, by simp, safe.notification, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
-
-theorem withNotification {active : Notification} (safe : At key state)
-    (target : TargetLocal key active.write.target) :
-    At key {state with notification := some active} := by
-  refine ⟨safe.awaiting, safe.closing, ?_, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
-  intro other eq
-  have same := Option.some.inj eq
-  subst other
-  exact target
-
-theorem withClosing {closer : Closing} (safe : At key state) (target : TargetLocal key closer.target) :
-    At key {state with closing := some closer} := by
-  refine ⟨safe.awaiting, ?_, safe.notification, safe.enter, safe.occupied, safe.writes, safe.frozen⟩
-  intro other eq
-  have same := Option.some.inj eq
-  subst other
-  exact target
 
 theorem withOccupied {notificationDestination : MessageTarget} (safe : At key state) (target : notificationDestination.key = key) :
     At key {state with occupied := some { target := notificationDestination }, enter := none} := by
-  refine ⟨safe.awaiting, safe.closing, safe.notification, by simp, ?_, safe.writes, safe.frozen⟩
+  refine ⟨safe.awaiting, safe.closing, safe.notification, by simp, ?_, safe.writes⟩
   intro other eq
   have same := Option.some.inj eq
   subst other
@@ -277,7 +268,7 @@ theorem humanWriteLocal (safe : At key state) (changed : humanWrite state accept
   | ok view =>
     simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
     cases changed
-    refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, ?_, safe.writes, safe.frozen⟩
+    refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, ?_, safe.writes⟩
     · intro authority present
       change (if state.outer.pendingSubmits.length > view.pendingSubmits.length then none
         else state.enter) = some authority at present
@@ -313,7 +304,7 @@ theorem resolveClosingLocal {closer : Closing} {id : RequestId}
   · rename_i next advanced
     exact withClosing (state := (recordWrite state id write result).1) written
       (by rwa [Closing.advance_target advanced])
-  all_goals exact withNoClosing (state := (recordWrite state id write result).1) written
+  all_goals exact withIdleDelivery (state := (recordWrite state id write result).1) written
 
 theorem resolveEnterLocal {id : RequestId} (safe : At key state)
     (writeSafe : TargetLocal key write.target) :
@@ -324,8 +315,7 @@ theorem resolveEnterLocal {id : RequestId} (safe : At key state)
   dsimp only
   by_cases effective : (recordWrite state id write result).2.possiblyEffective = true
   · rw [ite_eq_left effective]
-    refine ⟨written.awaiting, written.closing, written.notification, ?_, ?_, written.writes,
-      written.frozen⟩
+    refine ⟨written.awaiting, written.closing, written.notification, ?_, ?_, written.writes⟩
     · intro authority impossible
       cases impossible
     ·
@@ -341,7 +331,7 @@ theorem resolveEnterLocal {id : RequestId} (safe : At key state)
         exact oldLocal
   · rw [ite_eq_right effective]
     refine ⟨written.awaiting, written.closing, written.notification, ?_, written.occupied,
-      written.writes, written.frozen⟩
+      written.writes⟩
     intro active present
     change (state.enter.bind fun authority =>
       if authority.zeroAttempts ≥ 1 then none

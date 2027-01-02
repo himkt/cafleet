@@ -182,7 +182,7 @@ private theorem stopFrontier (safe : Frontier state) :
     · exact valid
   have finish (next : State) (effects : List Effect) (valid : Frontier next) :
       Frontier (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({next with closing}, sent.effect :: effects)
+        | .ok closing => ({next with delivery := .unreserved closing }, sent.effect :: effects)
         | .error cause => (journalCrash next {next with status := .completed 1} turn,
             sent.effect :: effects ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     split <;> exact valid.same rfl rfl rfl (Nat.le_refl _)

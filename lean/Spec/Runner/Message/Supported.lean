@@ -22,7 +22,7 @@ private theorem noAwaitingLiteral_of_targetFree {state : State} {active : Notifi
 
 set_option maxHeartbeats 3000000 in
 @[spec_entry] theorem advanceNotification_supported (projection : MessageProjection) (state : State) (turn : Turn)
-    (active : Notification) (echoChecked : Bool) (lineage : MessageLineage state) (coherent : ReservationCoherent state)
+    (active : Notification) (echoChecked : Bool) (lineage : MessageLineage state)
     (frontier : state.authorityFrontier) (live : state.notification = some active)
     (order : active.write.attempt ≤ state.occurrence) (running : state.status = .running)
     (unfenced : state.fenced = false) (valid : turn.validReplySupply = true)
@@ -30,16 +30,13 @@ set_option maxHeartbeats 3000000 in
     (recipient : projection.key.recipient = state.scenario.recipient) :
     MessageLineage (advanceNotification state turn active echoChecked).1 ∧
       projection.Advance state (advanceNotification state turn active echoChecked).1 := by
-  obtain ⟨frozen, installed, frozenReservation⟩ := coherent.activeFrozen active live
-  have activeRecipient := (lineage.frozenValid frozen installed).1
-  have validated := (lineage.frozenValid frozen installed).2
-  rw [frozenReservation] at activeRecipient validated
+  have delivery := State.delivery_eq_writing live
+  have installed : state.frozen = some ⟨active.reservation, active.plan⟩ := by
+    simp [State.frozen, delivery, DeliveryState.frozen]
+  obtain ⟨activeRecipient, validated⟩ := lineage.frozenValid _ installed
   have idle : state.pending = none := by
-    cases pending : state.pending with
-    | none => rfl
-    | some selected => rw [coherent.exclusive selected pending] at live; contradiction
+    simp [State.pending, delivery, DeliveryState.pending]
   have checkedTarget := activeRecipient.trans recipient.symm
-  have frozenMap : state.frozen.map (·.reservation) = some active.reservation := by simp [installed, frozenReservation]
   apply advanceNotification_cases state turn active echoChecked
     (fun after => MessageLineage after ∧ projection.Advance state after) ⟨lineage, .refl projection state⟩
   · intro clear
@@ -49,11 +46,11 @@ set_option maxHeartbeats 3000000 in
     rw [stopNotification_echo_eq state turn active checked reservation write effective attempt]
     exact ⟨stopNotification_lineage lineage live (noAwaitingLiteral_of_targetFree lineage live clear),
       stopNotification_advance projection state turn active false database.symm recipient.symm checkedTarget running
-        unfenced idle (by simp [live]) frozenMap validated (by simp)⟩
+        unfenced idle (by simp [live]) validated (by simp)⟩
   · intro checked write preview reservation rawWrite effective _ clear requested previewReservation previewRows
     let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.previewAttemptStamp }
     let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
-    let staging := { state with notification := some stamped, attemptEvidence }
+    let staging := { state with delivery := .writing stamped, attemptEvidence }
     let sent := request staging turn (.ptyWrite write) (some preview)
     have stamps : stamped.reservation = active.reservation ∧ stamped.write = active.write ∧ stamped.effective = active.effective := by
       unfold stamped
@@ -83,7 +80,7 @@ set_option maxHeartbeats 3000000 in
     have sentActive : sent.state.notification = some stamped := rfl
     have sentRunning : sent.state.status = .running := running
     have sentUnfenced : sent.state.fenced = false := unfenced
-    have sentIdle : sent.state.pending = none := idle
+    have sentIdle : sent.state.pending = none := rfl
     have samePhase : sent.state.messagePhase = state.messagePhase := by
       simp only [State.messagePhase, sentRunning, sentUnfenced, sentIdle, sentActive, running, unfenced, idle,
         live, stamps.1, stamps.2.2]
@@ -141,9 +138,11 @@ set_option maxHeartbeats 3000000 in
         rfl rfl rfl (by change true = _; simp [WriteRecord.possiblyEffective]) (fun _ => rfl)
       have same : abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write) =
           notificationRecord sent.state turn sent.id write .possibleIO { stamped with effective := true } := by
-        simp [abandonOutstandingStep, message, addressed, stage, sentActive, notificationRecord, recordWrite]
+        have delivery : sent.state.delivery = .writing stamped := rfl
+        simp [abandonOutstandingStep, message, addressed, stage, notificationRecord, recordWrite,
+          delivery, DeliveryState.abandon]
       exact ⟨same.symm ▸ retained, advance.trans (abandonNotificationWrite_authorized_advance projection sent.state
-        turn stamped sent.id write running unfenced idle sentActive database recipient stampedTarget authority
+        turn stamped sent.id write running unfenced sentIdle sentActive database recipient stampedTarget authority
         stage address addressed (history .possibleIO))⟩
     · simp only [ite_eq_right lost]
       cases observed : writeResult sent.response with
@@ -155,21 +154,10 @@ set_option maxHeartbeats 3000000 in
           intro outstanding
           rw [outstanding] at observed
           cases observed
-        have sentCoherent : ReservationCoherent sent.state := by
-          refine ⟨?_, ?_, ?_⟩
-          · intro pending present
-            rw [sentIdle] at present
-            cases present
-          · intro current present
-            have same := Option.some.inj (sentActive.symm.trans present)
-            exact ⟨frozen, installed, frozenReservation.trans (stamps.1.symm.trans (congrArg Notification.reservation same))⟩
-          · intro pending present
-            rw [sentIdle] at present
-            cases present
         have retained := resolveNotificationWrite_lineage sent.state turn stamped sent.id write result issuedLineage
-          sentCoherent sentActive pin validResponse rfl (Nat.lt_succ_self _) sentOrder (unawaited replied)
+          sentActive pin validResponse rfl (Nat.lt_succ_self _) sentOrder (unawaited replied)
         exact ⟨retained, advance.trans (resolveNotificationWrite_authorized_advance projection sent.state turn stamped
-          sent.id write result running unfenced idle sentActive ⟨frozen, installed, frozenReservation.trans stamps.1.symm⟩
+          sent.id write result running unfenced sentActive
           database recipient stampedTarget authority stage address attempt offset bytes addressed validResponse
           (history result))⟩
 
@@ -187,28 +175,20 @@ set_option maxHeartbeats 3000000 in
       attempt := state.occurrence
       literal := Literal.pin frame (state.scenario.backend == .codex) insertion
       deadline := turn.now + 200 },
-    frame, insertion, state.outer.editorGeneration, 0, false, none⟩
-  let started := { state with notification := some active }
-  have issued := startLiteral_messageLineage state turn frozen insertion lineage idle
+    frame, insertion, state.outer.editorGeneration, 0, false, none, frozen.plan⟩
+  let started := { state with delivery := .writing active }
+  have issued := startLiteral_messageLineage state turn frozen insertion lineage idle installed
   have path : startLiteral state turn frozen insertion = advanceNotification started turn active true := issued.1
   have staged : MessageLineage started := issued.2.1
-  have coherent : ReservationCoherent started := by
-    refine ⟨?_, ?_, ?_⟩
-    · intro pending present
-      change state.pending = some pending at present
-      rw [idleAccounting] at present
-      cases present
-    · intro current present
-      have same : active = current := Option.some.inj present
-      exact ⟨frozen, installed, congrArg Notification.reservation same⟩
-    · intro pending present
-      change state.pending = some pending at present
-      rw [idleAccounting] at present
-      cases present
+  have startedIdle : started.pending = none := rfl
+  have startedActive : started.notification = some active := rfl
+  have startedRunning : started.status = .running := running
+  have startedUnfenced : started.fenced = false := unfenced
   have phase : started.messagePhase = state.messagePhase := by
-    simp [started, active, State.messagePhase, running, unfenced, idleAccounting, idle, installed]
+    simp [State.messagePhase, startedIdle, startedActive, startedRunning, startedUnfenced,
+      running, unfenced, idleAccounting, idle, installed, active]
   have setup : projection.Advance state started := .frame projection rfl rfl phase rfl rfl
-  obtain ⟨safe, advance⟩ := advanceNotification_supported projection started turn active true staged coherent frontier rfl
+  obtain ⟨safe, advance⟩ := advanceNotification_supported projection started turn active true staged frontier rfl
     (Nat.le_refl _) running unfenced valid database recipient
   rw [path]
   exact ⟨safe, setup.trans advance⟩

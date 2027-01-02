@@ -36,21 +36,11 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   have reserved (reservation : Queue.Reservation) :
       At key (request state turn (.reserve state.scenario.owner reservation)).state := requestLocal safe trivial
-  have fenced (reservation : Queue.Reservation) :
-      At key (fence (request state turn (.reserve state.scenario.owner reservation)).state state.scenario.owner).1 :=
-    fenceLocal (state := (request state turn (.reserve state.scenario.owner reservation)).state)
-      (owner := state.scenario.owner) (reserved reservation)
-  have installed (reservation : Queue.Reservation) (plan : NotificationPlan)
-      (matching : reservation.recipient = key.recipient) :
+  have installed (reservation : Queue.Reservation) (plan : NotificationPlan) :
       At key {(request state turn (.reserve state.scenario.owner reservation)).state with
-        frozen := some ⟨reservation, plan⟩} := by
-    have prior := reserved reservation
-    refine ⟨prior.awaiting, prior.closing, prior.notification, prior.enter, prior.occupied,
-      prior.writes, ?_⟩
-    intro current present
-    have same := Option.some.inj present
-    subst current
-    exact matching
+        delivery := .reserved ⟨reservation, plan⟩} :=
+    ⟨(reserved reservation).awaiting, (by intro _ impossible; cases impossible),
+      (by intro _ impossible; cases impossible), safe.enter, safe.occupied, safe.writes⟩
   have database := congrArg RecipientKey.database recipient
   split
   · exact safe
@@ -71,11 +61,11 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
           | exact reserved _
           | (apply startLiteralLocal
              · apply journalLocal
-               exact installed _ _ rowKey
+               exact installed _ _
              · exact database
              · exact rowKey)
           | (apply journalLocal
-             exact fenced _)
+             exact fenceLocal (installed _ _))
           | split
       · exact safe
     · exact safe
@@ -121,7 +111,7 @@ private theorem shutdownLocal (safe : At key state) : At key (shutdown state tur
   split
   · exact finishProcessLossLocal prior
   repeat' first
-    | (refine ⟨prior.awaiting, ?_, ?_, ?_, prior.occupied, prior.writes, ?_⟩ <;>
+    | (refine ⟨prior.awaiting, ?_, ?_, ?_, prior.occupied, prior.writes⟩ <;>
        intro _ impossible <;> cases impossible)
     | split
 

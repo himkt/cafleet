@@ -3,7 +3,7 @@ import Spec.Runner.Message.TargetsTransport
 namespace Runner.Message.Targets
 
 private theorem withNoEnter (safe : At key state) : At key {state with enter := none} :=
-  ⟨safe.awaiting, safe.closing, safe.notification, by simp, safe.occupied, safe.writes, safe.frozen⟩
+  ⟨safe.awaiting, safe.closing, safe.notification, by simp, safe.occupied, safe.writes⟩
 
 theorem beginDirectorLocal (safe : At key state) : At key (beginDirectorStatus state turn).1 := by
   unfold beginDirectorStatus
@@ -18,7 +18,7 @@ private theorem finishDirectorLocal (safe : At key state) :
 
 theorem finishProcessLossLocal (safe : At key state) : At key (finishProcessLoss state turn) := by
   have abandoned := abandonOutstandingLocal (turn := turn) safe
-  refine ⟨abandoned.awaiting, ?_, ?_, ?_, abandoned.occupied, abandoned.writes, ?_⟩ <;>
+  refine ⟨abandoned.awaiting, ?_, ?_, ?_, abandoned.occupied, abandoned.writes⟩ <;>
     intro _ impossible <;> cases impossible
 
 theorem finishPreparedLocal (safe : At key state) :
@@ -43,7 +43,7 @@ theorem ordinaryLocal (safe : At key state) :
     | ok reply =>
       rcases reply with ⟨input, effects, writes⟩
       rw [serviceOrdinary, ite_eq_right blocked, observed]
-      refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied, ?_, safe.frozen⟩
+      refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, safe.occupied, ?_⟩
       intro record present
       rcases List.mem_append.mp present with prior | emitted
       · exact safe.writes record prior
@@ -70,7 +70,7 @@ private theorem closeLocal (safe : At key state) : At key (serviceClosing state 
     have closerSafe := safe.closing closer selected
     repeat' first
       | exact safe
-      | exact withNoClosing (state := state) safe
+      | exact withIdleDelivery (state := state) safe
       | (apply requestLocal safe; exact closeRequestLocal closerSafe (by assumption))
       | split
     all_goals
@@ -103,7 +103,7 @@ private theorem drainedLocal (safe : At key state) : At key (drainTransport stat
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact safe
-    | (refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes, safe.frozen⟩
+    | (refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes⟩
        intro authority installed
        dsimp only at installed
        split at installed <;> first | contradiction | exact safe.enter authority installed)
@@ -115,15 +115,15 @@ private theorem inspectedLocal (safe : At key state) : At key (inspectOccupied s
   · rename_i current present
     have recipient := safe.occupied current present
     have cleared : At key {state with occupied := none, enter := none} :=
-      ⟨safe.awaiting, safe.closing, safe.notification, by simp, by simp, safe.writes, safe.frozen⟩
+      ⟨safe.awaiting, safe.closing, safe.notification, by simp, by simp, safe.writes⟩
     have saved : At key {state with occupied := some {current with savedClear := true}} := by
-      refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, ?_, safe.writes, safe.frozen⟩
+      refine ⟨safe.awaiting, safe.closing, safe.notification, safe.enter, ?_, safe.writes⟩
       intro next observed
       have same := Option.some.inj observed
       subst next
       exact recipient
     have disarmed : At key {state with enter := none} :=
-      ⟨safe.awaiting, safe.closing, safe.notification, by simp, safe.occupied, safe.writes, safe.frozen⟩
+      ⟨safe.awaiting, safe.closing, safe.notification, by simp, safe.occupied, safe.writes⟩
     repeat' first | exact safe | exact cleared | exact saved | exact disarmed | split
   · exact safe
 
@@ -134,7 +134,7 @@ theorem prepareInboxLocal (safe : At key state) : At key (prepareInbox state tur
 
 private theorem withEnter {entry : EnterAuthority} (safe : At key state)
     (recipient : entry.target.key = key) : At key {state with enter := some entry} := by
-  refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes, safe.frozen⟩
+  refine ⟨safe.awaiting, safe.closing, safe.notification, ?_, safe.occupied, safe.writes⟩
   intro authority present
   have same := Option.some.inj present
   subst authority

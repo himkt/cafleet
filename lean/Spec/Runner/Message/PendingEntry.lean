@@ -1,4 +1,5 @@
 import Spec.Runner.Message.LineageInbox
+import Spec.Runner.Message.PendingClosing
 import Spec.Runner.Message.PendingLate
 
 namespace Runner
@@ -145,9 +146,10 @@ theorem accountingRequest_prepareInbox_unfenced
 
 theorem accountingRequest_prepareInbox_running
     (selected : accountingRequest before turn (entryDue before turn) = some (.account pending wait))
-    (admitted : entryAdmissible before turn = true) (noClosing : before.closing = none) :
+    (admitted : entryAdmissible before turn = true) :
     (prepareInbox (prepareTransport before turn).1 turn).state.status = .running := by
-  have transported := (prepareTransport_entryFrame selected admitted).closing noClosing
+  have waiting := (accountingRequest_entryFields selected).1
+  have transported := (prepareTransport_entryFrame selected admitted).closing (State.pending_noClosing waiting)
   exact (prepareInbox_status_of_no_closing (prepareTransport before turn).1 turn transported.1).trans
     (transported.2.trans (accountingRequest_entryFields selected).2.1)
 

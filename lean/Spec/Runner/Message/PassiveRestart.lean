@@ -16,7 +16,7 @@ variable {recipient : Int} {state : State} {turn : Turn}
     Passive recipient (finishProcessLoss state turn) := by
   have prior : Passive recipient (abandonOutstanding state turn) := abandonOutstanding_passive safe
   unfold finishProcessLoss
-  exact crash_passive ⟨prior.active, by simp, by simp, by simp, prior.rows, prior.valid⟩
+  apply crash_passive <;> first | exact unreserved_passive prior none | rfl
 
 @[spec_entry] theorem shutdown_passive (safe : Passive recipient state) :
     Passive recipient (shutdown state turn).1 := by
@@ -33,9 +33,9 @@ variable {recipient : Int} {state : State} {turn : Turn}
     · simp only [authorized, ↓reduceIte]
       apply journal_passive _ rfl
       refine ⟨prior.active, ?_, ?_, ?_, ?_, prior.valid⟩
-      · simp
-      · simp
-      · simp
+      · simp [State.pending, DeliveryState.pending]
+      · simp [State.notification, DeliveryState.notification]
+      · simp [State.frozen, DeliveryState.frozen]
       · dsimp only
         split
         · rename_i queued id committed
@@ -43,13 +43,14 @@ variable {recipient : Int} {state : State} {turn : Turn}
             prior.active committed).trans prior.rows
         · exact prior.rows
     · simp only [authorized]
-      exact journal_passive ⟨prior.active, by simp, by simp, by simp, prior.rows, prior.valid⟩ rfl
+      exact journal_passive (unreserved_passive prior none) rfl
 
 private theorem restartCompleted_passive {scenario : Scenario}
     (safe : Passive recipient state) (sameRecipient : scenario.recipient = state.scenario.recipient) :
     Passive recipient (restartCompleted state scenario) :=
-  ⟨sameRecipient.symm ▸ safe.active, by simp [restartCompleted], by simp [restartCompleted],
-    by simp [restartCompleted], safe.rows, safe.valid⟩
+  ⟨sameRecipient.symm ▸ safe.active, by simp [restartCompleted, State.pending, DeliveryState.pending],
+    by simp [restartCompleted, State.notification, DeliveryState.notification],
+    by simp [restartCompleted, State.frozen, DeliveryState.frozen], safe.rows, safe.valid⟩
 
 @[spec_entry] theorem reopen_passive (safe : Passive recipient state)
     (admitted : entryAdmissible state turn = true) : Passive recipient (reopen state turn).1 := by
@@ -95,7 +96,9 @@ private theorem restartCompleted_passive {scenario : Scenario}
       split
       · rename_i queued id fresh committed created
         apply journal_passive _ rfl
-        refine ⟨?_, by simp [journal], by simp [journal], by simp [journal], ?_, ?_⟩
+        refine ⟨?_, by simp [journal, State.pending, DeliveryState.pending],
+          by simp [journal, State.notification, DeliveryState.notification],
+          by simp [journal, State.frozen, DeliveryState.frozen], ?_, ?_⟩
         · change scenario.recipient ≠ recipient
           rw [sameRecipient]
           exact safe.active

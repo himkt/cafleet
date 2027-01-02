@@ -2,12 +2,15 @@ import Spec.Runner
 
 namespace Runner
 
-private theorem closing_fields {id : RequestId} :
+private theorem closing_fields {id : RequestId} (installed : state.closing = some closing) :
     let next := (resolveClosing state turn closing id write result).1
     next.pending = state.pending ∧ next.fenced = state.fenced := by
   unfold resolveClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split <;> exact ⟨rfl, rfl⟩
+  have idle : state.pending = none := by
+    cases delivery : state.delivery <;>
+      simp_all [State.closing, State.pending, DeliveryState.closing, DeliveryState.pending]
+  split <;> exact ⟨idle.symm, rfl⟩
 
 private theorem enter_fields {id : RequestId} :
     let next := resolveEnter state turn id write result
@@ -37,7 +40,8 @@ private theorem abandon_fields (state : State) (turn : Turn) (entry : RequestId 
   case ptyWrite write =>
     unfold abandonOutstandingStep
     dsimp only
-    split <;> exact ⟨rfl, rfl, rfl, rfl⟩
+    split <;> exact ⟨by simp [recordWrite, journal, State.pending], rfl,
+      by simp [recordWrite, journal, State.closing], rfl⟩
 
 @[spec_entry] theorem lateReply_pending_false (state : State) (turn : Turn) (reply : Reply) :
     (lateReply state turn reply false).1.pending = state.pending := by
@@ -46,7 +50,7 @@ private theorem abandon_fields (state : State) (turn : Turn) (entry : RequestId 
   repeat' first
     | rfl
     | exact (abandon_fields _ _ _).1
-    | exact closing_fields.1
+    | exact (closing_fields (by assumption)).1
     | exact enter_fields.1
     | split
   rename_i accepted
@@ -63,25 +67,26 @@ private theorem abandon_fields (state : State) (turn : Turn) (entry : RequestId 
     repeat' first
       | rfl
       | exact (abandon_fields _ _ _).2.1
-      | exact closing_fields.2
+      | (unfold resolveClosing; dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]; split <;> rfl)
       | exact enter_fields.2.1
       | split
     rename_i accepted
     exact (human_fields accepted).2.1
   · intro missing
+    have noClosing : state.delivery.closing = none := missing
     unfold lateReply
     dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-    simp only [missing, Bool.false_eq_true, ↓reduceIte]
+    simp only [State.closing, noClosing, Bool.false_eq_true, ↓reduceIte]
     split
     · exact ⟨missing, rfl⟩
     · split
       · exact ⟨missing, rfl⟩
       · split
         · let filtered := { state with
-              closing := none
               processLost := true
               awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
-          exact (abandon_fields filtered turn (reply.id, reply.request)).2.2
+          obtain ⟨closing, status⟩ := (abandon_fields filtered turn (reply.id, reply.request)).2.2
+          exact ⟨closing.trans missing, status⟩
         · repeat' first
             | constructor <;> first | rfl | exact missing
             | rw [← missing]
@@ -90,6 +95,6 @@ private theorem abandon_fields (state : State) (turn : Turn) (entry : RequestId 
             | split
           rename_i accepted
           refine ⟨(human_fields accepted).2.2.1.trans ?_, (human_fields accepted).2.2.2⟩
-          dsimp only [recordWrite]
+          exact missing
 
 end Runner

@@ -42,13 +42,13 @@ private theorem inboxPending_advance (projection : MessageProjection) (state : S
 
 private structure InboxStable (before after : State) : Prop where
   scenario : after.scenario = before.scenario
-  queued : after.queued = before.queued
+  pending : after.pending = before.pending
   status : after.status = before.status
   fenced : after.fenced = before.fenced
 
 private theorem InboxStable.trans (first : InboxStable before middle) (second : InboxStable middle after) :
     InboxStable before after :=
-  ⟨second.scenario.trans first.scenario, second.queued.trans first.queued,
+  ⟨second.scenario.trans first.scenario, second.pending.trans first.pending,
     second.status.trans first.status, second.fenced.trans first.fenced⟩
 
 private theorem enter_stable (state : State) (turn : Turn) (due : Due) (editor : Editor.Inspection) :
@@ -70,7 +70,7 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   repeat' first | exact ⟨rfl, rfl, rfl, rfl⟩ | split
 
 @[spec_entry] theorem serviceInbox_supported (projection : MessageProjection) (prepared : PreparedInbox)
-    (turn : Turn) (lineage : MessageLineage prepared.state) (coherent : ReservationCoherent prepared.state)
+    (turn : Turn) (lineage : MessageLineage prepared.state)
     (fresh : MessageFresh prepared.state) (frontier : prepared.state.authorityFrontier)
     (valid : turn.validReplySupply = true)
     (database : projection.key.database = prepared.state.scenario.owner.database)
@@ -83,13 +83,8 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   split
   · let due := { prepared.due with regular := false }
     let accounted := (servicePending prepared.state turn due).1
-    have matching (pending : Accounting) (frozen : FrozenNotification)
-        (waiting : prepared.state.pending = some pending) (found : prepared.state.frozen = some frozen) :
-        frozen.reservation = pending.reservation := by
-      obtain ⟨backed, present, agrees⟩ := coherent.pendingFrozen pending waiting
-      exact (congrArg FrozenNotification.reservation (Option.some.inj (found.symm.trans present))).trans agrees
     exact ⟨serviceOrdinary_messageLineage
-        (servicePending_messageLineage prepared.state turn due lineage coherent.exclusive matching)
+        (servicePending_messageLineage prepared.state turn due lineage)
         turn prepared.editor true,
       (inboxPending_advance projection prepared.state turn prepared.due lineage database recipient).trans
         (serviceOrdinary_advance projection accounted turn prepared.editor true)⟩
@@ -125,12 +120,9 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
     enteredAdvance.trans (serviceOrdinary_advance projection entered turn prepared.editor owns)
   split
   · exact ⟨served, projected⟩
-  have reservations := (enter_fields prepared.state turn prepared.due prepared.editor).trans
-    (ordinary_fields entered turn prepared.editor owns)
   have fields := (enter_stable prepared.state turn prepared.due prepared.editor).trans
     (ordinary_stable entered turn prepared.editor owns)
-  have ordinaryCoherent : ReservationCoherent ordinary := reservations.coherent coherent
-  have ordinaryIdle : ordinary.pending = none := reservations.pending.trans idle
+  have ordinaryIdle : ordinary.pending = none := fields.pending.trans idle
   have ordinaryRunning : ordinary.status = .running := fields.status.trans running
   have ordinaryUnfenced : ordinary.fenced = false := fields.fenced.trans unfenced
   have ordinaryFresh : MessageFresh ordinary := fresh.serviceEnter.serviceOrdinary
@@ -145,7 +137,7 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   split
   next active present =>
     obtain ⟨laterLineage, laterAdvance⟩ := advanceNotification_supported projection ordinary turn active false
-      served ordinaryCoherent ordinaryFrontier present (ordinaryFresh.active active present) ordinaryRunning
+      served ordinaryFrontier present (ordinaryFresh.active active present) ordinaryRunning
       ordinaryUnfenced valid ordinaryDatabase ordinaryRecipient
     exact ⟨laterLineage, projected.trans laterAdvance⟩
   next absent =>

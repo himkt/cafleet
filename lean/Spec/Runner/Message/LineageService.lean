@@ -7,11 +7,11 @@ import Spec.Runner.Message.LineageStop
 namespace Runner
 
 theorem serviceMandatory_messageLineage (prepared : PreparedInbox) (turn : Turn) (pending : Accounting)
-    (safe : MessageLineage prepared.state) (inactive : prepared.state.notification = none)
-    (matching : ∀ frozen, prepared.state.frozen = some frozen → frozen.reservation = pending.reservation) :
+    (safe : MessageLineage prepared.state) (waiting : prepared.state.pending = some pending) :
     MessageLineage (serviceMandatory prepared turn pending).1 := by
   exact serviceOrdinary_messageLineage
-    (journalAccount_messageLineage prepared.state turn pending 0 safe inactive matching)
+    (journalAccount_messageLineage prepared.state turn pending 0 safe
+      (prepared.state.reservation_coherent.exclusive pending waiting))
     turn prepared.editor true
 
 theorem beginDirectorStatus_messageLineage {state : State} (safe : MessageLineage state) (turn : Turn) :
@@ -30,7 +30,9 @@ private theorem finishProcessLoss_messageLineage (state : State) (turn : Turn)
   have recorded := abandonOutstanding_lineage state turn safe
   constructor <;> first
     | exact recorded.messageWriteOrder
-    | simp [AwaitingMessageOrder, finishProcessLoss, journalCrash, journal, abandonOutstanding_awaiting]
+    | simp [AwaitingMessageOrder, finishProcessLoss, journalCrash, journal, abandonOutstanding_awaiting,
+        State.frozen, State.pending, State.notification, State.closing, DeliveryState.frozen,
+        DeliveryState.pending, DeliveryState.notification, DeliveryState.closing]
 
 theorem finishPrepared_messageLineage (before state : State) (turn : Turn) (drainedAtDecision : Bool)
     (safe : MessageLineage state) : MessageLineage (finishPrepared before state turn drainedAtDecision).1 := by

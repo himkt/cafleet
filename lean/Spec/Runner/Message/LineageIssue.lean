@@ -2,6 +2,13 @@ import Spec.Runner.Message.Lineage
 
 namespace Runner
 
+theorem MessageLineage.activeReservationValid (lineage : MessageLineage state)
+    (live : state.notification = some active) :
+    active.reservation.recipient = state.scenario.recipient ∧
+      Queue.validate state.queued active.reservation = .ok () := by
+  exact lineage.frozenValid ⟨active.reservation, active.plan⟩ (by
+    simp [State.frozen, State.delivery_eq_writing live, DeliveryState.frozen])
+
 theorem literalRequest_membership (state : State) (turn : Turn) (write : WriteRequest)
     (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked))
     (entry : RequestId × Request)
@@ -87,10 +94,14 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
     (lineage : MessageLineage state) (live : state.notification = some active)
     (reservation : edited.reservation = active.reservation) (write : edited.write = active.write)
     (effective : edited.effective = active.effective) :
-    MessageLineage { state with notification := some edited, attemptEvidence := evidence } := by
-  refine ⟨lineage.frozenValid, lineage.pendingOwner, ?_, ?_, ?_, ?_, lineage.awaitingKey,
-    lineage.closingSeen, lineage.enterSeen, lineage.awaitingOrder, lineage.awaitingStage,
+    MessageLineage { state with delivery := .writing edited, attemptEvidence := evidence } := by
+  refine ⟨?_, (by intro _ impossible; cases impossible), ?_, ?_, ?_, ?_, lineage.awaitingKey,
+    (by intro _ _ impossible; cases impossible), lineage.enterSeen, lineage.awaitingOrder, lineage.awaitingStage,
     lineage.singleLiteral, lineage.messageWriteOrder⟩
+  · intro frozen selected
+    have same : (⟨edited.reservation, edited.plan⟩ : FrozenNotification) = frozen := Option.some.inj selected
+    subst frozen
+    exact reservation.symm ▸ lineage.activeReservationValid live
   · intro current selected
     have same : edited = current := Option.some.inj selected
     subst current
@@ -121,7 +132,8 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
         bytes.trans (congrArg (fun active => active.literal.bytes.drop active.offset) write).symm⟩
 
 @[spec_entry] theorem startLiteral_messageLineage (state : State) (turn : Turn) (frozen : FrozenNotification)
-    (insertion : String) (lineage : MessageLineage state) (idle : state.notification = none) :
+    (insertion : String) (lineage : MessageLineage state) (idle : state.notification = none)
+    (reserved : state.frozen = some frozen) :
     let reservation := frozen.reservation
     let frame := snapshot state
     let active : Notification := ⟨reservation,
@@ -129,15 +141,19 @@ theorem notificationEdit_messageLineage (state : State) (active edited : Notific
         attempt := state.occurrence
         literal := Literal.pin frame (state.scenario.backend == .codex) insertion
         deadline := turn.now + 200 },
-      frame, insertion, state.outer.editorGeneration, 0, false, none⟩
-    let started := { state with notification := some active }
+      frame, insertion, state.outer.editorGeneration, 0, false, none, frozen.plan⟩
+    let started := { state with delivery := .writing active }
     startLiteral state turn frozen insertion = advanceNotification started turn active true ∧
       MessageLineage started ∧ active.write.attempt = started.occurrence := by
   intro reservation frame active started
   refine ⟨rfl, ?_, rfl⟩
-  refine ⟨lineage.frozenValid, lineage.pendingOwner, ?_, ?_, ?_, ?_, lineage.awaitingKey,
-    lineage.closingSeen, lineage.enterSeen, lineage.awaitingOrder, lineage.awaitingStage,
+  refine ⟨?_, (by intro _ impossible; cases impossible), ?_, ?_, ?_, ?_, lineage.awaitingKey,
+    (by intro _ _ impossible; cases impossible), lineage.enterSeen, lineage.awaitingOrder, lineage.awaitingStage,
     lineage.singleLiteral, lineage.messageWriteOrder⟩
+  · intro current selected
+    have same : frozen = current := Option.some.inj selected
+    subst current
+    exact lineage.frozenValid frozen reserved
   · intro current selected
     have eq : active = current := Option.some.inj selected
     subst current

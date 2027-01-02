@@ -93,10 +93,8 @@ private def Binding.matches (binding : Binding) (state : State) : Bool :=
 
 def validateLiteral (state : State) (write : WriteRequest) (anchor : Anchor) (transaction : Transaction)
     (syscallAt : Nat) : Except Failure Unit := do
-  let some active := state.notification | throw .requestMismatch
-  let some frozen := state.frozen | throw .changedReservation
+  let .writing active := state.delivery | throw .requestMismatch
   if state.ordinaryBarrier.isSome then throw .writeBlocked
-  if frozen.reservation ≠ active.reservation then throw .changedReservation
   let notificationDestination : MessageTarget := ⟨⟨state.scenario.owner.database, state.scenario.recipient⟩,
     active.reservation.id⟩
   if active.reservation.recipient ≠ state.scenario.recipient then throw .changedReservation

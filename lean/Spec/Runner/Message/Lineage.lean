@@ -159,7 +159,9 @@ theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage 
 theorem create_messageLineage {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
     MessageLineage state := by
   obtain ⟨_, _, rfl⟩ := create_eq created
-  constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
+  constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder, State.frozen, State.pending,
+    State.notification, State.closing, DeliveryState.frozen, DeliveryState.pending,
+    DeliveryState.notification, DeliveryState.closing]
 
 attribute [spec_entry] State.previewTarget State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
   create_messageLineage

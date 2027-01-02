@@ -1,7 +1,7 @@
 import Spec.Runner.Message.LineageAccount
+import Spec.Runner.Message.LineageIssue
 import Spec.Runner.Message.LineageStop
 import Spec.Runner.Message.Literal
-import Spec.Runner.Coherence
 
 namespace Runner
 
@@ -49,8 +49,12 @@ theorem notificationRecord_lineage (state : State) (turn : Turn) (active next : 
   have retains (notificationDestination : MessageTarget) (channel attempt : Nat) (seen : state.previewSeen notificationDestination channel attempt = true) :
       after.previewSeen notificationDestination channel attempt = true := seen_after_record notificationDestination state.writes _ record seen
   constructor
-  · exact safe.frozenValid
-  · exact safe.pendingOwner
+  · intro frozen selected
+    have same : (⟨next.reservation, next.plan⟩ : FrozenNotification) = frozen := Option.some.inj selected
+    subst frozen
+    exact sameReservation.symm ▸ safe.activeReservationValid installed
+  · intro _ impossible
+    cases impossible
   · intro current selected
     have same : next = current := Option.some.inj selected
     subst current
@@ -69,8 +73,8 @@ theorem notificationRecord_lineage (state : State) (turn : Turn) (active next : 
     exact False.elim (unawaited pendingId pendingWrite key waiting target literal)
   · intro pendingId pendingWrite key waiting target stage
     exact retains key pendingId.invocation pendingWrite.attempt (safe.awaitingKey pendingId pendingWrite key waiting target stage)
-  · intro closing key selected target
-    exact retains key state.requestChannel closing.attempt (safe.closingSeen closing key selected target)
+  · intro _ _ impossible
+    cases impossible
   · intro enter selected
     exact retains enter.target state.requestChannel enter.attempt (safe.enterSeen enter selected)
   · exact safe.awaitingOrder
@@ -86,7 +90,7 @@ theorem notificationRecord_lineage (state : State) (turn : Turn) (active next : 
 
 theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active : Notification)
     (id : RequestId) (write : WriteRequest) (result : WriteResult)
-    (safe : MessageLineage state) (coherent : ReservationCoherent state)
+    (safe : MessageLineage state)
     (installed : state.notification = some active) (pinned : LiteralPin active write)
     (valid : Response.matches (.ptyWrite write) (.write result) = true)
     (channel : id.invocation = state.requestChannel) (past : id.occurrence < state.occurrence)
@@ -118,14 +122,9 @@ theorem resolveNotificationWrite_lineage (state : State) (turn : Turn) (active :
       rfl target attemptEq (by
         change true = (active.effective || (⟨id, write, result⟩ : WriteRecord).possiblyEffective)
         rw [effective id, Bool.or_true]) (fun _ => rfl)
-    have same : ∀ pin, written.frozen = some pin → pin.reservation = completed.reservation := by
-      intro pin frozen
-      obtain ⟨actual, present, same⟩ := coherent.activeFrozen active installed
-      have equal : actual = pin := Option.some.inj (present.symm.trans frozen)
-      simpa only [← equal] using same
     simp only [resolveNotificationWrite, observed, addressed]
     exact completeNotification_messageLineage written turn completed notificationDestination carried rfl rfl
-      (target.trans (safe.activeTarget active installed)) unawaited same
+      (target.trans (safe.activeTarget active installed)) unawaited
   | stopped unknown =>
     let stopped := { active with effective := active.effective || record.possiblyEffective }
     let written := notificationRecord state turn id write result stopped

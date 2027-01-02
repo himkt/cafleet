@@ -21,11 +21,18 @@ private theorem abandonStep_notificationNone {state : State} {turn : Turn} {entr
     (inactive : state.notification = none) :
     (abandonOutstandingStep turn state entry).notification = none := by
   obtain ⟨id, operation⟩ := entry
-  cases operation <;> try exact inactive
-  case ptyWrite write =>
-    cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal, inactive]
+  unfold abandonOutstandingStep
+  dsimp only
+  split
+  · rename_i write
+    cases write.target <;> try exact inactive
+    change (state.delivery.abandon write).notification = none
+    rw [DeliveryState.abandon_notification]
+    change state.notification.map _ = none
+    simp only [inactive, Option.map_none]
+  · exact inactive
 
-private theorem closing_notification (state : State) (turn : Turn) (live : NotificationLive state) :
+private theorem closing_notification (state : State) (turn : Turn) :
     (serviceClosing state turn).1.notification = none ∨ (serviceClosing state turn).1 = state := by
   cases closing : state.closing with
   | none => simp [serviceClosing, closing]
@@ -33,17 +40,18 @@ private theorem closing_notification (state : State) (turn : Turn) (live : Notif
     have inactive : state.notification = none := by
       cases installed : state.notification with
       | none => rfl
-      | some active => rw [(live active installed).2.2] at closing; contradiction
+      | some _ => rw [State.notification_noClosing installed] at closing; contradiction
     apply Or.inl
     simp only [serviceClosing, closing, Id.run]
     repeat' first
+      | rfl
       | exact inactive
       | exact abandonStep_notificationNone (by exact inactive)
       | dsimp only
       | split
     unfold resolveClosing
     dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-    split <;> exact inactive
+    split <;> rfl
 
 private theorem humanWrite_notification {state next : State} {count : Nat}
     (written : humanWrite state count = .ok next) : next.notification = state.notification := by
@@ -83,7 +91,7 @@ private theorem inspectOccupied_notificationFrame (state : State) (due : Due) (e
   unfold inspectOccupied
   repeat' first | exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ | split
 
-private theorem prepareInbox_notification (state : State) (turn : Turn) (live : NotificationLive state) :
+private theorem prepareInbox_notification (state : State) (turn : Turn) :
     let next := (prepareInbox state turn).state
     next.notification = none ∨ InboxNotificationFrame state next := by
   let closed := (serviceClosing state turn).1
@@ -96,7 +104,7 @@ private theorem prepareInbox_notification (state : State) (turn : Turn) (live : 
   let editor := inspectEditor timed
   let inspected := inspectOccupied timed scheduled.1 editor
   have front : forwarded.notification = none ∨ forwarded = state := by
-    have closedOrSame := closing_notification state turn live
+    have closedOrSame := closing_notification state turn
     unfold forwarded
     split
     · rcases forwardHuman_notification closed turn with inactive | same
@@ -120,17 +128,17 @@ private theorem prepareInbox_notification (state : State) (turn : Turn) (live : 
 @[spec_entry] theorem prepareInbox_notificationLive (state : State) (turn : Turn)
     (live : NotificationLive state) : NotificationLive (prepareInbox state turn).state := by
   intro active installed
-  rcases prepareInbox_notification state turn live with inactive | frame
+  rcases prepareInbox_notification state turn with inactive | frame
   · rw [inactive] at installed
     contradiction
   · rw [frame.status, frame.fenced, frame.closing]
     exact live active (frame.notification.symm.trans installed)
 
 @[spec_entry] theorem prepareInbox_notificationIsolated (state : State) (turn : Turn)
-    (live : NotificationLive state) (isolated : NotificationIsolated state) :
+    (_live : NotificationLive state) (isolated : NotificationIsolated state) :
     NotificationIsolated (prepareInbox state turn).state := by
   intro active installed
-  rcases prepareInbox_notification state turn live with inactive | frame
+  rcases prepareInbox_notification state turn with inactive | frame
   · rw [inactive] at installed
     contradiction
   · rw [frame.stopped, frame.awaiting]

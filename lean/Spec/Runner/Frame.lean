@@ -139,7 +139,7 @@ theorem completeNotification_quiet (state : State) (turn : Turn) (active : Notif
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let enter := notificationEnterAuthority state active target
   let installed := journal state
-    { state with pending := some pending, notification := none, occupied := some { target }, enter }
+    { state with delivery := .accounting pending active.plan, occupied := some { target }, enter }
     turn (.complete pending)
   let sent := request installed turn (.account pending 0)
   have installedStable : Stable state installed :=
@@ -197,7 +197,7 @@ theorem stopNotification_quiet (state : State) (turn : Turn) (active : Notificat
     · exact quiet
   have finish (next : State) (recorded : List Effect) (quiet : Quiet state (next, sent.effect :: recorded)) :
       Quiet state (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: recorded)
+        | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: recorded)
         | .error cause => (journalCrash next { next with status := .completed 1 } turn,
             sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])) := by
     split
@@ -227,13 +227,13 @@ private theorem resolveNotificationWrite_frame (state : State) (turn : Turn)
     NotificationWriteFrame state write (resolveNotificationWrite state turn active id write result) := by
   let logged := recordWrite state id write result
   let written (notification : Notification) :=
-    journal state { logged.1 with notification := some notification } turn (.write logged.2)
+    journal state { logged.1 with delivery := .writing notification } turn (.write logged.2)
   have recorded (notification : Notification) {output : State × List Effect}
       (following : Quiet (written notification) output) :
       NotificationWriteFrame state write output := by
     have stable : Stable state (written notification) :=
       ((record_stable state id write result).reframe
-        (after := { logged.1 with notification := some notification }) rfl rfl rfl).journal state turn _
+        (after := { logged.1 with delivery := .writing notification }) rfl rfl rfl).journal state turn _
     refine ⟨stable.trans following.stable, fun nonordinary => ⟨?_, following.requests⟩⟩
     rw [following.writes]
     change ordinaryWrites logged.1.writes = _
@@ -581,19 +581,6 @@ theorem prepareInbox_logs (state : State) (turn : Turn) :
 theorem prepareInbox_input (state : State) (turn : Turn) :
     (prepareInbox state turn).state.input = state.input := (prepareInbox_stable state turn).2
 
-theorem serviceOrdinary_messages (state : State) (turn : Turn) (editor : Editor.Inspection)
-    (notificationOwns : Bool) :
-    (serviceOrdinary state turn editor notificationOwns).1.messages = state.messages := by
-  by_cases blocked : (state.scenario.role != .member || !turn.service ||
-      state.transportStopped || state.processLost) = true
-  · simp [serviceOrdinary, blocked]
-  · cases observed : InputService.service state.input (ordinaryContext state turn editor notificationOwns)
-        (ordinaryRequestTurn (ordinaryContext state turn editor notificationOwns) turn) with
-    | error cause => simp [serviceOrdinary, blocked, observed]
-    | ok product =>
-      obtain ⟨input, effects, writes⟩ := product
-      simp [serviceOrdinary, blocked, observed]
-
 theorem serviceOrdinary_message_fields (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) :
     let next := (serviceOrdinary state turn editor notificationOwns).1
@@ -607,7 +594,8 @@ theorem serviceOrdinary_message_fields (state : State) (turn : Turn) (editor : E
     | error cause => simp [serviceOrdinary, blocked, observed]
     | ok product =>
       obtain ⟨input, effects, writes⟩ := product
-      simp [serviceOrdinary, blocked, observed, State.messagePhase]
+      rw [serviceOrdinary, ite_eq_right blocked, observed]
+      exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem serviceOrdinary_logs (state : State) (turn : Turn) (editor : Editor.Inspection)
     (notificationOwns : Bool) :

@@ -30,22 +30,29 @@ private theorem keyJournal_advance (projection : MessageProjection) (before afte
 theorem resolveClosing_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (closing : Closing) (id : RequestId) (write : WriteRequest) (result : WriteResult)
     (database : projection.key.database = state.scenario.owner.database) (stage : write.stage = .closePaste)
+    (installed : state.closing = some closing)
     (first : firstMessageEffect projection.key state.writes ⟨id, write, result⟩ = none) :
     projection.Advance state (resolveClosing state turn closing id write result).1 := by
   let logged := recordWrite state id write result
   let observed := journal state logged.1 turn (.write logged.2)
-  let failed := { observed with closing := none, status := .completed 1 }
+  let failed := { observed with delivery := .unreserved none, status := .completed 1 }
   have recorded : projection.Advance state observed :=
     keyJournal_advance projection state logged.1 turn logged.2 (by simp [logged, recordWrite, stage])
       rfl rfl rfl rfl rfl first
   have crashed : projection.Advance observed (journalCrash observed failed turn) :=
     crashJournal_advance projection observed failed turn database rfl rfl rfl rfl rfl
+  have phase (cleanup : Option Closing) :
+      ({ observed with delivery := .unreserved cleanup } : State).messagePhase = observed.messagePhase := by
+    have present : observed.closing = some closing := installed
+    cases h : observed.delivery <;> simp [State.closing, h, DeliveryState.closing] at present
+    simp [State.messagePhase, State.pending, State.notification, State.frozen, h,
+      DeliveryState.pending, DeliveryState.notification, DeliveryState.frozen]
   unfold resolveClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   apply recorded.trans
   split
-  · exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
-  · exact MessageProjection.Advance.frame (projection := projection) rfl rfl rfl rfl rfl
+  · exact MessageProjection.Advance.frame (projection := projection) rfl rfl (phase _) rfl rfl
+  · exact MessageProjection.Advance.frame (projection := projection) rfl rfl (phase _) rfl rfl
   all_goals exact crashed
 
 theorem resolveEnter_advance (projection : MessageProjection) (state : State) (turn : Turn)
@@ -72,15 +79,9 @@ theorem abandonOutstandingStep_message_key (turn : Turn) (state : State) (id : R
     (write : WriteRequest) (target : write.target = .message notificationDestination) (notLiteral : write.stage ≠ .literal) :
     let logged := recordWrite state id write .possibleIO
     abandonOutstandingStep turn state (id, .ptyWrite write) = journal state logged.1 turn (.write logged.2) := by
-  let logged := recordWrite state id write .possibleIO
-  have quiet : (write.stage == .literal) = false :=
-    Bool.eq_false_iff.mpr (fun stage => notLiteral (beq_iff_eq.mp stage))
-  have sameNotification : ({ logged.1 with notification := logged.1.notification } : State) = logged.1 := by
-    generalize logged.1 = recordedState
-    cases recordedState
-    rfl
-  simp [abandonOutstandingStep, target, quiet, ← show logged = recordWrite state id write .possibleIO from rfl,
-    sameNotification]
+  have unchanged : state.delivery.abandon write = state.delivery := by
+    cases state.delivery <;> simp [DeliveryState.abandon, notLiteral]
+  simp only [abandonOutstandingStep, target, recordWrite, unchanged]
 
 theorem abandonKey_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (id : RequestId) (write : WriteRequest) (notLiteral : write.stage ≠ .literal)
@@ -134,9 +135,10 @@ theorem serviceClosing_advance (projection : MessageProjection) (state : State) 
         apply resolveClosing_advance
         · exact database
         · exact stage
+        · exact present
         · exact first closing present write authorized result completed
       · exact request_advance projection state turn (.ptyWrite write)
-    · exact crashJournal_advance projection state { state with closing := none, status := .completed 1 }
+    · exact crashJournal_advance projection state { state with delivery := .unreserved none, status := .completed 1 }
         turn database rfl rfl rfl rfl rfl
   · exact .refl ..
 

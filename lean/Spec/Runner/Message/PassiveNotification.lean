@@ -7,15 +7,18 @@ variable {recipient : Int} {state : State} {turn : Turn} {active : Notification}
 
 private theorem fenced_passive (safe : Passive recipient state) :
     Passive recipient (fence state owner).1 :=
-  ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], safe.rows, safe.valid⟩
+  unreserved_passive safe state.closing
 
 private theorem note_passive {next : Notification}
     (safe : Passive recipient state) (different : next.reservation.recipient ≠ recipient) :
-    Passive recipient { state with notification := some next } := by
-  refine ⟨safe.active, safe.pending, ?_, safe.frozen, safe.rows, safe.valid⟩
-  intro supplied found
-  cases found
-  exact different
+    Passive recipient { state with delivery := .writing next } := by
+  refine ⟨safe.active, by simp [State.pending, DeliveryState.pending], ?_, ?_, safe.rows, safe.valid⟩
+  · intro supplied found
+    cases found
+    exact different
+  · intro supplied found
+    cases found
+    exact different
 
 theorem stopNotification_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
@@ -63,11 +66,11 @@ theorem stopNotification_passive (safe : Passive recipient state)
     · exact valid
   have finish (next : State) (effects : List Effect) (valid : Passive recipient next) :
       Passive recipient (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: effects)
+        | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: effects)
         | .error cause => (journalCrash next { next with status := .completed 1 } turn,
             sent.effect :: effects ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     split
-    · exact valid
+    · exact unreserved_passive valid _
     · exact crash_passive (before := next) (after := { next with status := .completed 1 })
         (turn := turn) (same := rfl) valid
   apply finish
@@ -77,8 +80,9 @@ theorem stopNotification_passive (safe : Passive recipient state)
     · rename_i queued stored
       have rows := storedOther stored
       repeat' first
-        | exact ⟨safe.active, safe.pending, by simp, by simp, rows, safe.valid⟩
-        | exact ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], rows, safe.valid⟩
+        | exact ⟨safe.active, by simp [fence, State.pending, DeliveryState.pending],
+            by simp [fence, State.notification, DeliveryState.notification],
+            by simp [fence, State.frozen, DeliveryState.frozen], rows, safe.valid⟩
         | exact fenced_passive (owner := state.scenario.owner) safe
         | split
     · exact fenced_passive (owner := state.scenario.owner) safe
@@ -93,7 +97,7 @@ theorem resolveNotificationWrite_passive (safe : Passive recipient state)
   unfold resolveNotificationWrite
   have written (next : Notification) (same : next.reservation = active.reservation) :
       Passive recipient (journal state
-        { (recordWrite state requestId write result).1 with notification := some next }
+        { (recordWrite state requestId write result).1 with delivery := .writing next }
         turn (.write (recordWrite state requestId write result).2)) := by
     apply journal_passive
     · apply note_passive safe
@@ -165,13 +169,16 @@ theorem startNotification_passive (safe : Passive recipient state) :
               · split
                 · apply startLiteral_passive _ different
                   apply journal_passive
-                  · refine ⟨safe.active, safe.pending, safe.notification, ?_, rows, safe.valid⟩
+                  · refine ⟨safe.active, by simp [State.pending, DeliveryState.pending],
+                      by simp [State.notification, DeliveryState.notification], ?_, rows, safe.valid⟩
                     intro available selected
                     cases selected
                     exact different
                   · rfl
                 · apply journal_passive
-                  · exact ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], rows, safe.valid⟩
+                  · exact ⟨safe.active, by simp [fence, State.pending, DeliveryState.pending],
+                      by simp [fence, State.notification, DeliveryState.notification],
+                      by simp [fence, State.frozen, DeliveryState.frozen], rows, safe.valid⟩
                   · rfl
               · exact safe
             · exact safe

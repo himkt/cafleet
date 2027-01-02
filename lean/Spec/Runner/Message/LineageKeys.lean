@@ -130,14 +130,50 @@ private theorem closer_resumption (closing : Closing) (write : WriteRequest) (re
     | split at resumed
   all_goals simp at resumed
 
-private theorem noClosing_lineage (safe : MessageLineage state) :
-    MessageLineage { state with closing := none } := by
-  exact { safe with closingSeen := by simp }
+private theorem unreserved_lineage (safe : MessageLineage state)
+    (inactive : state.notification = none)
+    (closingSeen : ∀ closing notificationDestination, cleanup = some closing →
+      closing.target = .message notificationDestination →
+      state.previewSeen notificationDestination state.requestChannel closing.attempt = true) :
+    MessageLineage { state with delivery := .unreserved cleanup } := by
+  refine { safe with
+    frozenValid := ?_
+    pendingOwner := ?_
+    activeTarget := ?_
+    activeEffect := ?_
+    activeProgress := ?_
+    awaitingLiteral := ?_
+    closingSeen := closingSeen }
+  · intro _ impossible
+    cases impossible
+  · intro _ impossible
+    cases impossible
+  · intro _ impossible
+    cases impossible
+  · intro _ impossible
+    cases impossible
+  · intro _ impossible
+    cases impossible
+  · intro id write destination member target stage
+    obtain ⟨active, present, _, _, _⟩ := safe.awaitingLiteral id write destination member target stage
+    rw [inactive] at present
+    contradiction
+
+private theorem closing_inactive {state : State} (installed : state.closing = some closing) :
+    state.notification = none := by
+  cases phase : state.delivery <;>
+    simp [State.closing, State.notification, DeliveryState.closing, DeliveryState.notification, phase] at installed ⊢
+
+private theorem idleDelivery_lineage (safe : MessageLineage state) (installed : state.closing = some closing) :
+    MessageLineage { state with delivery := .unreserved none } := by
+  apply unreserved_lineage safe (closing_inactive installed)
+  intro _ _ impossible
+  cases impossible
 
 private theorem resumeClosing_lineage (safe : MessageLineage state)
     (previous : state.closing = some closing) (target : next.target = closing.target)
-    (attempt : next.attempt = closing.attempt) : MessageLineage { state with closing := some next } := by
-  refine { safe with closingSeen := ?_ }
+    (attempt : next.attempt = closing.attempt) : MessageLineage { state with delivery := .unreserved (some next) } := by
+  apply unreserved_lineage safe (closing_inactive previous)
   intro installed notificationDestination present addressed
   change some next = some installed at present
   have selected := Option.some.inj present
@@ -157,7 +193,7 @@ theorem resolveClosing_lineage {id : RequestId} (safe : MessageLineage state) (i
   · rename_i next resumed
     obtain ⟨target, attempt⟩ := closer_resumption closing write result resumed
     exact resumeClosing_lineage recorded installed target attempt
-  all_goals exact { noClosing_lineage recorded with frozenValid := recorded.frozenValid }
+  all_goals exact { idleDelivery_lineage recorded installed with frozenValid := by intro _ impossible; cases impossible }
 
 private theorem noEnter_lineage (safe : MessageLineage state) :
     MessageLineage { state with enter := none } := by
@@ -316,7 +352,7 @@ theorem serviceClosing_lineage (safe : MessageLineage state) (turn : Turn) :
       split
       · exact resolveClosing_lineage sent installed (requestKey_reply safe seen turn) turn _
       · exact sent
-    · exact { noClosing_lineage safe with frozenValid := safe.frozenValid }
+    · exact { idleDelivery_lineage safe installed with frozenValid := by intro _ impossible; cases impossible }
   · exact safe
 
 theorem serviceEnter_lineage (safe : MessageLineage state) (turn : Turn) (due : Due)
@@ -341,9 +377,10 @@ theorem serviceEnter_lineage (safe : MessageLineage state) (turn : Turn) (due : 
 
 theorem resolveClosing_lineage_advance {id : RequestId} (projection : MessageProjection)
     (valid : KeyReplyLineage state id write) (turn : Turn) (result : WriteResult)
-    (database : projection.key.database = state.scenario.owner.database) (stage : write.stage = .closePaste) :
+    (database : projection.key.database = state.scenario.owner.database) (stage : write.stage = .closePaste)
+    (installed : state.closing = some closing) :
     projection.Advance state (resolveClosing state turn closing id write result).1 :=
-  resolveClosing_advance projection state turn closing id write result database stage
+  resolveClosing_advance projection state turn closing id write result database stage installed
     (valid.project projection.key result)
 
 theorem resolveEnter_lineage_advance {id : RequestId} (projection : MessageProjection)

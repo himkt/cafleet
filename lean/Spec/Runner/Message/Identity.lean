@@ -163,16 +163,10 @@ theorem fold_scenario {α : Type} (rows : List α) (state : State) (effects : Li
   | cons row rows ih => rw [List.foldl_cons, ih, same]
 
 theorem transport_scenario (state : State) (turn : Turn) :
-    (prepareTransport state turn).1.scenario = (reopen state turn).1.scenario := by
-  unfold prepareTransport
-  dsimp only
-  split
-  · rfl
-  rw [fold_scenario _ _ _ (fun s r => lateReply s turn r state.pending.isNone)
-    (fun s r => lateReply_scenario s turn r _)]
-  rw [fold_scenario _ _ _ (fun s r => insertMessage s turn r)
-    (fun s r => (insertMessage_journal s turn r).1)]
-  split <;> exact serviceHousekeeping_scenario _ _
+    (prepareTransport state turn).1.scenario = (reopen state turn).1.scenario :=
+  JournalTraversal.prepareTransport (P := fun s => s.scenario = (reopen state turn).1.scenario) ofFields
+    rfl (fun same => (insertMessage_journal _ _ _).1.trans same)
+    (fun same => (lateReply_scenario _ _ _ _).trans same)
 
 theorem prepared_scenario (state : State) (turn : Turn) :
     (prepareInbox state turn).state.scenario = state.scenario :=

@@ -134,7 +134,6 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     (noPending : state.pending = none)
     (notification : state.notification.map (fun n => (n.reservation, n.effective)) =
       some (active.reservation, active.effective))
-    (_frozen : state.frozen.map (·.reservation) = some active.reservation)
     (validated : Queue.validate state.queued active.reservation = .ok ())
     (knownWrite : unknown = true → active.attemptedAt.isSome = true → active.effective = true) :
     projection.Advance state (stopNotification state turn active unknown).1 := by
@@ -204,23 +203,27 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
         exact ite_eq_right possible
       simp [effective, time, stopSource]
   have finish (next : State) (recorded : List Effect)
-      (step : projection.Advance state next ∧ next.scenario = state.scenario) :
+      (step : projection.Advance state next ∧ next.scenario = state.scenario ∧ next.frozen = none) :
       projection.Advance state (match closeInterrupted active.write turn.now unknown with
-       | .ok closing => ({ next with closing }, sent.effect :: recorded)
+       | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: recorded)
        | .error cause => (journalCrash next { next with status := .completed 1 } turn,
            sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     apply step.1.trans
     split
-    · exact stop_stutter projection next _ rfl rfl rfl rfl rfl
+    · refine stop_stutter projection next _ rfl ?_ rfl rfl rfl
+      have cleared := step.2.2
+      cases h : next.delivery <;> simp [State.frozen, h, DeliveryState.frozen] at cleared
+      simp [State.messagePhase, State.pending, State.notification, State.frozen, h,
+        DeliveryState.pending, DeliveryState.notification, DeliveryState.frozen]
     · exact crashJournal_advance projection next { next with status := .completed 1 } turn
-        (step.2 ▸ database.symm) rfl rfl rfl rfl (by simp [State.messagePhase])
-  have occupied (next : State) (step : projection.Advance state next ∧ next.scenario = state.scenario) :
+        (step.2.1 ▸ database.symm) rfl rfl rfl rfl (by simp [State.messagePhase])
+  have occupied (next : State) (step : projection.Advance state next ∧ next.scenario = state.scenario ∧ next.frozen = none) :
       let after := if unknown || active.effective then
         match active.write.target with
         | .message notificationDestination => { next with occupied := some { target := notificationDestination }, enter := none }
         | _ => next
         else next
-      projection.Advance state after ∧ after.scenario = state.scenario := by
+      projection.Advance state after ∧ after.scenario = state.scenario ∧ after.frozen = none := by
     dsimp only
     split
     · cases active.write.target <;> exact ⟨step.1.trans
@@ -230,10 +233,11 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
     projection.Advance sent.state (journal sent.state updated.1.val turn action updated.1.property) ∧
       updated.1.val.scenario = sent.state.scenario
   have log (updated : { after : State // MessageRows sent.state.queued action after.queued } × List Effect)
-      (step : supported updated) :
+      (empty : updated.1.val.frozen = none) (step : supported updated) :
       projection.Advance state (journal sent.state updated.1.val turn action updated.1.property) ∧
-        (journal sent.state updated.1.val turn action updated.1.property).scenario = state.scenario :=
-    ⟨exchange.trans step.1, step.2⟩
+        (journal sent.state updated.1.val turn action updated.1.property).scenario = state.scenario ∧
+        updated.1.val.frozen = none :=
+    ⟨exchange.trans step.1, step.2, empty⟩
   have failed (after : State) (effect : MessageRows sent.state.queued action after.queued)
       (sameRows : after.queued = sent.state.queued) (sameScenario : after.scenario = sent.state.scenario)
       (sameWrites : after.writes = sent.state.writes) (sameMessages : after.messages = sent.state.messages)
@@ -254,7 +258,8 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
       (storedAs.symm.trans stored) persisted, sameScenario⟩
   apply finish
   apply occupied
-  refine log _ ?_
+  refine log _ ?_ ?_
+  · repeat' first | rfl | split
   split
   · rename_i rows stored
     by_cases confirmed : result = .committed
@@ -264,8 +269,8 @@ theorem stopNotification_advance (projection : MessageProjection) (state : State
       refine committed _ _ stored rfl rfl rfl ?_ ?_
       · rw [ite_eq_left confirmed]
         change (if state.status != .running then MessagePhase.down else if state.fenced then .fenced
-          else if let some pending := state.pending then .pending pending else .idle) = .idle
-        simp [running, unfenced, noPending]
+          else .idle) = .idle
+        simp [running, unfenced]
       · simp [confirmed, TransactionResult.didCommit]
     · have branch := confirmed
       dsimp only [result, sent, planned, attempt] at branch

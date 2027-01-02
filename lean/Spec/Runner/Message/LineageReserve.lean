@@ -39,7 +39,12 @@ private theorem requestReserve_messageLineage (state : State) (turn : Turn) (res
     activeTarget := lineage.activeTarget
     activeEffect := lineage.activeEffect
     activeProgress := lineage.activeProgress
-    awaitingLiteral := fun id write startLiteralLineage found => lineage.awaitingLiteral id write startLiteralLineage (existing id write found)
+    awaitingLiteral := by
+      intro id write destination found target stage
+      obtain ⟨active, installed, authority, channel, pinned⟩ :=
+        lineage.awaitingLiteral id write destination (existing id write found) target stage
+      exact ⟨active, installed, request_preserves_literalAuthority state turn operation none id active authority,
+        channel, pinned⟩
     awaitingKey := fun id write startLiteralLineage found => lineage.awaitingKey id write startLiteralLineage (existing id write found)
     closingSeen := lineage.closingSeen
     enterSeen := lineage.enterSeen
@@ -61,20 +66,20 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
     (lineage : MessageLineage state) (inactive : state.notification = none)
     (recipient : frozen.reservation.recipient = state.scenario.recipient)
     (validated : Queue.validate stored frozen.reservation = .ok ()) :
-    MessageLineage { state with queued := stored, queueSnapshot := snapshot, frozen := some frozen } where
+    MessageLineage { state with queued := stored, queueSnapshot := snapshot, delivery := .reserved frozen } where
   frozenValid := by
     intro other present
     have same : frozen = other := Option.some.inj present
     subst other
     exact ⟨recipient, validated⟩
-  pendingOwner := lineage.pendingOwner
-  activeTarget := lineage.activeTarget
-  activeEffect := lineage.activeEffect
-  activeProgress := lineage.activeProgress
+  pendingOwner := by intro _ installed; cases installed
+  activeTarget := by intro _ installed; cases installed
+  activeEffect := by intro _ installed; cases installed
+  activeProgress := by intro _ installed; cases installed
   awaitingLiteral id write startLiteralLineage found target stage :=
     (lineage.noAwaitingLiteral inactive id write startLiteralLineage found target stage).elim
   awaitingKey := lineage.awaitingKey
-  closingSeen := lineage.closingSeen
+  closingSeen := by intro _ _ installed; cases installed
   enterSeen := lineage.enterSeen
   awaitingOrder := lineage.awaitingOrder
   awaitingStage := lineage.awaitingStage
@@ -141,7 +146,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                     queued := stored
                     queueSnapshot := fun key =>
                       Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed
-                    frozen := some frozen }
+                    delivery := .reserved frozen }
                   have validated := reserve_result (state.queueSnapshot reservation.recipient) committed
                   have secured : MessageLineage next := installedReserve_messageLineage issued.1 idle rowRecipient validated
                   have storedEffect : Queue.reserve sent.state.queued reservation = .ok next.queued := committed
@@ -150,15 +155,16 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                     have resultCommitted : outcome = .committed := beq_iff_eq.mp confirmed
                     have phase : next.messagePhase =
                         (if outcome = .committed then .reserved reservation else .fenced) := by
-                      simp [next, sent, request, State.messagePhase, running, live, idleAccounting, idle,
-                        resultCommitted, frozen]
+                      simp [next, sent, request, State.messagePhase, running, live, resultCommitted, frozen, State.pending,
+                        State.notification, State.frozen, DeliveryState.pending, DeliveryState.notification,
+                        DeliveryState.frozen]
                     have recorded := reserveJournal_advance projection sent.state next turn reservation outcome
                       rfl rfl rfl database.symm recipient.symm rowRecipient idlePhase phase owner locked
                       storedEffect persisted
                     have nextFrontier : next.authorityFrontier :=
                       request_authorityFrontier state turn (.reserve state.scenario.owner reservation) none frontier
                     obtain ⟨finished, advanced⟩ := startLiteral_supported projection _ turn frozen insertion
-                      secured.journal nextFrontier rfl idleAccounting idle running live valid database recipient
+                      secured.journal nextFrontier rfl rfl rfl running live valid database recipient
                     exact ⟨finished, issued.2.trans (recorded.trans advanced)⟩
                   · rename_i lost
                     have resultLost : outcome ≠ .committed := by simpa using lost
@@ -168,7 +174,7 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
                     have recorded := reserveJournal_advance projection sent.state (fence next state.scenario.owner).1
                       turn reservation outcome rfl rfl rfl database.symm recipient.symm rowRecipient idlePhase phase owner locked
                       storedEffect persisted
-                    exact ⟨(fence_messageLineage secured (secured.noAwaitingLiteral idle)).journal,
+                    exact ⟨(fence_messageLineage secured (secured.noAwaitingLiteral rfl)).journal,
                       issued.2.trans recorded⟩
                 · exact issued
               · exact issued

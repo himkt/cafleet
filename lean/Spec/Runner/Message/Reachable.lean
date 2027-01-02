@@ -77,16 +77,16 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
           cases allow : allowLiteralCompletion with
           | false => simpa [allow] using removed
           | true =>
-            cases active : state.notification with
-            | none => simpa [allow, active, filtered] using removed
+            cases active : state.delivery.notification with
+            | none => simpa [allow, State.notification, active, filtered] using removed
             | some current =>
-              simpa [allow, active] using removed.trans ((stagePath write result rfl resolved notificationDestination target).1 current stage allow active)
+              simpa [allow, State.notification, active] using removed.trans ((stagePath write result rfl resolved notificationDestination target).1 current stage allow active)
         case message.submit notificationDestination => exact removed.trans ((stagePath write result rfl resolved notificationDestination target).2.2 stage)
         case message.closePaste notificationDestination =>
-          cases closing : state.closing with
-          | none => simpa [closing, filtered] using removed
+          cases closing : state.delivery.closing with
+          | none => simpa [State.closing, closing, filtered] using removed
           | some current =>
-            simpa [closing] using removed.trans ((stagePath write result rfl resolved notificationDestination target).2.1 current stage closing)
+            simpa [State.closing, closing] using removed.trans ((stagePath write result rfl resolved notificationDestination target).2.1 current stage closing)
         case human.forward =>
           have recorded := removed.trans (humanRecord_advance projection filtered id write result target)
           cases result with
@@ -128,7 +128,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (recipient : pending.reservation.recipient = projection.key.recipient)
     (owner : pending.owner = prepared.state.scenario.owner) (observed : turn.owner = .verified prepared.state.scenario.owner)
     (running : prepared.state.status = .running) (live : prepared.state.fenced = false)
-    (waiting : prepared.state.pending = some pending) (notification : prepared.state.notification = none)
+    (waiting : prepared.state.pending = some pending)
     (validated : Queue.validate prepared.state.queued pending.reservation = .ok ()) :
     projection.Advance prepared.state (serviceMandatory prepared turn pending).1 := by
   let sent := request prepared.state turn (.account pending 0)
@@ -137,7 +137,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (applyAccounting_rowEffect sent.state pending sent.response)
   have recorded : projection.Advance sent.state installed :=
     journalApplyAccounting_advance projection sent.state turn pending sent.response database localRecipient recipient
-      owner observed running live waiting notification validated
+      owner observed running live waiting validated
   exact (request_advance projection prepared.state turn (.account pending 0)).trans
     (recorded.trans (serviceOrdinary_advance projection installed turn prepared.editor true))
 

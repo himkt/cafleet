@@ -1,4 +1,5 @@
 import Spec.Runner.Message.Literal
+import Spec.Runner.Message.Keys
 import Spec.Runner.Message.Requests
 
 namespace Runner
@@ -40,26 +41,9 @@ private theorem abandonLiteral_advance (projection : MessageProjection) (state :
     previousRows stage (target.trans (congrArg WriteTarget.message provenance.pinnedDestination))
     (provenance.effectHistory.trans (congrArg
       (fun p => messageAttemptSeen p state.writes ⟨id, write, .possibleIO⟩) provenance.pinnedDestination))
+  have installed := State.delivery_eq_writing provenance.activeNotification
   simpa [abandonOutstandingStep, notificationRecord, recordWrite, target, stage,
-    provenance.activeNotification, provenance.pinnedTarget] using recorded
-
-private theorem abandonLaterStage_advance (projection : MessageProjection) (state : State) (turn : Turn)
-    (id : RequestId) (write : WriteRequest) (notificationDestination : MessageTarget) (target : write.target = .message notificationDestination)
-    (stage : write.stage ≠ .literal)
-    (seen : messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩ = true) :
-    projection.Advance state (abandonOutstandingStep turn state (id, .ptyWrite write)) := by
-  let record : WriteRecord := ⟨id, write, .possibleIO⟩
-  let after := (recordWrite state id write .possibleIO).1
-  have first : firstMessageEffect projection.key state.writes record = none := by
-    simp [firstMessageEffect, record, target, seen]
-  have step : projection.Advance state (journal state after turn (.write record)) := by
-    apply journal_advance projection state after turn (.write record) .unchanged rfl
-    have silent : projection.eventsAt (messageMicrostep state after turn (.write record) .unchanged) = none := by
-      cases phase : state.messagePhase <;>
-        simp [MessageProjection.eventsAt, messageMicrostep, guard, first, phase, record, stage]
-    rw [silent]
-    exact .idleRecord first
-  simpa [abandonOutstandingStep, target, stage, recordWrite, after, record] using step
+    installed, DeliveryState.abandon, provenance.pinnedTarget] using recorded
 
 theorem abandonOutstandingStep_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (entry : RequestId × Request) (provenance : AbandonEntryProvenance projection state entry) :
@@ -76,7 +60,7 @@ theorem abandonOutstandingStep_advance (projection : MessageProjection) (state :
         exact abandonLiteral_advance projection state turn id write notificationDestination active target stage backed
       · have seen : messageAttemptSeen notificationDestination state.writes ⟨id, write, .possibleIO⟩ = true := by
           simpa [AbandonEntryProvenance, target, stage] using provenance
-        exact abandonLaterStage_advance projection state turn id write notificationDestination target stage seen
+        exact abandonKey_advance projection state turn id write stage (by simp [firstMessageEffect, target, seen])
     | ordinary _ _ | permission _ _ | human =>
       have first : firstMessageEffect projection.key state.writes ⟨id, write, .possibleIO⟩ = none := by
         simp [firstMessageEffect, target]

@@ -106,7 +106,7 @@ theorem stopNotification_local (safe : LocalJournal key state) :
   have finish (next : State) (effect : Effect) (recorded : List Effect)
       (stable : LocalJournal key next) :
       LocalJournal key (match closeInterrupted active.write turn.now ambiguous with
-        | .ok closing => ({next with closing}, effect :: recorded)
+        | .ok closing => ({next with delivery := .unreserved closing }, effect :: recorded)
         | .error cause => (journalCrash next {next with status := .completed 1} turn,
             effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     split

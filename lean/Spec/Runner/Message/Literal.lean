@@ -75,7 +75,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
 def notificationRecord (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) (next : Notification) : State :=
   let logged := recordWrite state id write result
-  journal state { logged.1 with notification := some next } turn (.write logged.2)
+  journal state { logged.1 with delivery := .writing next } turn (.write logged.2)
 
 theorem notificationRecord_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (id : RequestId) (write : WriteRequest) (result : WriteResult) (active next : Notification)
@@ -93,15 +93,15 @@ theorem notificationRecord_advance (projection : MessageProjection) (state : Sta
     (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
       state.writes ⟨id, write, result⟩) :
     projection.Advance state (notificationRecord state turn id write result next) := by
-  let after := { (recordWrite state id write result).1 with notification := some next }
+  let after := { (recordWrite state id write result).1 with delivery := .writing next }
   unfold notificationRecord
   apply literalJournal_advance projection state after turn ⟨id, write, result⟩ authority checked
     rfl rfl rfl rfl database recipient owner (by simpa [authorized] using target)
     (by simpa [authorized] using positive) priorRows
     stage (by simpa [authorized] using addressed)
   · simp [State.messagePhase, running, unfenced, idleAccounting, inProgress, authorized, effectHistory]
-  · simp [after, State.messagePhase, recordWrite, running, unfenced, idleAccounting, authorized, sameReservation,
-      effective, effectHistory]
+  · simp [after, State.messagePhase, recordWrite, running, unfenced, State.pending, State.notification,
+      DeliveryState.pending, DeliveryState.notification, authorized, sameReservation, effective, effectHistory]
 
 theorem activeWrite_advance_valid (active : ActiveWrite) (write : WriteRequest) (result : WriteResult)
     (target : write.target = active.target) (stage : write.stage = .literal) (attempt : write.attempt = active.attempt)

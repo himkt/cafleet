@@ -42,10 +42,12 @@ theorem stop_notification_cleared (state : State) (turn : Turn)
     · exact empty
   have finish (next : State) (effects : List Effect) (empty : NotificationCleared state next) :
       NotificationCleared state (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: effects)
+        | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: effects)
         | .error cause => (journalCrash next { next with status := .completed 1 } turn,
             sent.effect :: effects ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
-    split <;> exact empty
+    split
+    · exact ⟨empty.1, rfl⟩
+    · exact empty
   have journalEmpty {before next : State} {action : MessageAction}
       {rows : MessageRows before.queued action next.queued} (empty : NotificationCleared state next) :
       NotificationCleared state (journal before next turn action rows) := empty

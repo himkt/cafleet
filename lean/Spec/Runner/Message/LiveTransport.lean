@@ -27,11 +27,12 @@ namespace Runner
   · exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
   · exact NotificationIsolated.empty (stop_notification_none _ _ _ _)
 
-private theorem resolveClosingIsolated {id : RequestId} (safe : NotificationIsolated state) :
+private theorem resolveClosingIsolated {state : State} {turn : Turn} {closing : Closing}
+    {id : RequestId} {write : WriteRequest} {result : WriteResult} :
     NotificationIsolated (resolveClosing state turn closing id write result).1 := by
   unfold resolveClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split <;> exact safe.frame rfl rfl (fun _ found => found)
+  split <;> exact NotificationIsolated.empty rfl
 
 private theorem resolveEnterIsolated {id : RequestId} (safe : NotificationIsolated state) :
     NotificationIsolated (resolveEnter state turn id write result) := by
@@ -62,6 +63,8 @@ theorem abandonOutstandingStep_notificationIsolated (safe : NotificationIsolated
   · rename_i write
     cases write.target <;> try exact safe.frame rfl rfl (fun _ found => found)
     intro active installed
+    change (state.delivery.abandon write).notification = some active at installed
+    rw [DeliveryState.abandon_notification] at installed
     change (state.notification.map _) = some active at installed
     cases prior : state.notification with
     | none => simp [prior] at installed
@@ -98,7 +101,7 @@ private theorem lateReplyIsolated (state : State) (turn : Turn) (reply : Reply) 
       | exact safe
       | exact filtered
       | exact resolveNotificationWrite_notificationIsolated _ _ _ _ _ _ (by assumption) filtered
-      | exact resolveClosingIsolated filtered
+      | exact resolveClosingIsolated
       | exact resolveEnterIsolated filtered
       | (apply humanWriteIsolated _ (by assumption); exact filtered.frame rfl rfl (fun _ found => found))
       | exact NotificationIsolated.empty (inactive (by assumption))

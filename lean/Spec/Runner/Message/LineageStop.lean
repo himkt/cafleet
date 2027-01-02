@@ -26,28 +26,24 @@ private def NoAwaitedLiteral (state : State) : Prop :=
 
 private theorem stop_frame {before after : State} (lineage : MessageLineage before)
     (unawaited : NoAwaitedLiteral before)
-    (scenario : after.scenario = before.scenario) (channel : after.requestChannel = before.requestChannel)
+    (channel : after.requestChannel = before.requestChannel)
     (writes : after.writes = before.writes) (occurrence : before.occurrence ≤ after.occurrence)
-    (removed : after.notification = none)
-    (frozen : ∀ pin, after.frozen = some pin → before.frozen = some pin ∧ after.queued = before.queued)
-    (pending : ∀ item, after.pending = some item → before.pending = some item)
+    (removed : after.delivery = .unreserved after.closing)
     (closing : ∀ item, after.closing = some item → before.closing = some item)
     (enter : ∀ item, after.enter = some item → before.enter = some item)
     (awaiting : ∀ id write, (id, Request.ptyWrite write) ∈ after.awaiting →
       (id, Request.ptyWrite write) ∈ before.awaiting) : MessageLineage after := by
   have sameSeen (notificationDestination channel attempt) : after.previewSeen notificationDestination channel attempt =
       before.previewSeen notificationDestination channel attempt := by simp [State.previewSeen, writes]
+  have noFrozen : after.frozen = none := by simp [State.frozen, removed, DeliveryState.frozen]
+  have noPending : after.pending = none := by simp [State.pending, removed, DeliveryState.pending]
+  have noActive : after.notification = none := by simp [State.notification, removed, DeliveryState.notification]
   constructor
-  · intro pin installed
-    obtain ⟨previous, rows⟩ := frozen pin installed
-    rw [scenario, rows]
-    exact lineage.frozenValid pin previous
-  · intro item installed
-    rw [scenario]
-    exact lineage.pendingOwner item (pending item installed)
-  · simp [removed]
-  · simp [removed]
-  · simp [removed]
+  · simp [noFrozen]
+  · simp [noPending]
+  · simp [noActive]
+  · simp [noActive]
+  · simp [noActive]
   · intro id write notificationDestination found target stage
     exact False.elim (unawaited id write notificationDestination (awaiting id write found) target stage)
   · intro id write notificationDestination found target stage
@@ -94,9 +90,8 @@ theorem stopNotification_lineage {state : State} {turn : Turn} {active : Notific
       write.target = .message notificationDestination → write.stage ≠ .literal) :
     MessageLineage (stopNotification state turn active unknown).1 := by
   have fenced : MessageLineage (fence state state.scenario.owner).1 :=
-    stop_frame lineage unawaited rfl rfl rfl (Nat.le_refl _) rfl
-      (by simp [fence]) (by simp [fence]) (fun _ found => found)
-      (by simp [fence]) (fun _ _ found => found)
+    stop_frame lineage unawaited rfl rfl (Nat.le_refl _) rfl
+      (fun _ found => found) (by simp [fence]) (fun _ _ found => found)
   unfold stopNotification
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   by_cases blocked : (!state.owns turn || turn.shutdown) = true
@@ -120,31 +115,40 @@ theorem stopNotification_lineage {state : State} {turn : Turn} {active : Notific
   let crashed := sent.response == Response.processLost
   change MessageLineage (if crashed then (_ : State × List Effect) else _).1
   split
-  ·
-    exact stop_frame lineage unawaited rfl rfl rfl (Nat.le_succ _) rfl
-      (by simp [journal, fence]) (by simp [journal, fence]) (fun _ found => found)
-      (by simp [journal, fence]) (request_storage_awaiting state turn planned.1 storage)
+  · exact stop_frame lineage unawaited rfl rfl (Nat.le_succ _) rfl
+      (fun _ found => found) (by simp [journal, fence]) (request_storage_awaiting state turn planned.1 storage)
   let stable := fun next : State =>
-    MessageLineage next ∧ next.writes = state.writes ∧ next.requestChannel = state.requestChannel
+    MessageLineage next ∧ next.writes = state.writes ∧ next.requestChannel = state.requestChannel ∧
+      next.notification = none
   have finish (next : State) (recorded : List Effect) (backed : stable next) :
       MessageLineage (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: recorded)
+        | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: recorded)
         | .error cause => (journalCrash next { next with status := .completed 1 } turn,
             sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
-    obtain ⟨before, writes, channel⟩ := backed
+    obtain ⟨before, writes, channel, inactive⟩ := backed
     split
     · rename_i result built
-      refine { before with closingSeen := ?_ }
-      intro closer notificationDestination actual target
-      have selected : result = some closer := actual
-      have facts := interrupted_close_lineage (selected ▸ built)
-      have addressed : notificationDestination = state.previewTarget active.reservation := by
-        exact WriteTarget.message.inj (target.symm.trans (facts.1.trans (lineage.activeTarget active installed)))
-      change next.previewSeen notificationDestination next.requestChannel closer.attempt = true
-      rw [addressed, channel, facts.2.1]
-      unfold State.previewSeen
-      rw [writes]
-      exact (lineage.activeEffect active installed).symm.trans (lineage.activeProgress active installed facts.2.2)
+      refine { before with
+        frozenValid := by simp [State.frozen, DeliveryState.frozen]
+        pendingOwner := by simp [State.pending, DeliveryState.pending]
+        activeTarget := by simp [State.notification, DeliveryState.notification]
+        activeEffect := by simp [State.notification, DeliveryState.notification]
+        activeProgress := by simp [State.notification, DeliveryState.notification]
+        awaitingLiteral := ?_
+        closingSeen := ?_ }
+      · intro id write destination found target literal
+        obtain ⟨_, present, _⟩ := before.awaitingLiteral id write destination found target literal
+        simp [inactive] at present
+      · intro closer notificationDestination actual target
+        have selected : result = some closer := actual
+        have facts := interrupted_close_lineage (selected ▸ built)
+        have addressed : notificationDestination = state.previewTarget active.reservation := by
+          exact WriteTarget.message.inj (target.symm.trans (facts.1.trans (lineage.activeTarget active installed)))
+        change next.previewSeen notificationDestination next.requestChannel closer.attempt = true
+        rw [addressed, channel, facts.2.1]
+        unfold State.previewSeen
+        rw [writes]
+        exact (lineage.activeEffect active installed).symm.trans (lineage.activeProgress active installed facts.2.2)
     · exact { before with frozenValid := before.frozenValid }
   have occupy (next : State) (backed : stable next) :
       stable (if unknown || active.effective then
@@ -162,15 +166,15 @@ theorem stopNotification_lineage {state : State} {turn : Turn} {active : Notific
       stable (journal before after turn action effect) :=
     ⟨{ backed.1 with frozenValid := backed.1.frozenValid }, backed.2⟩
   have committed (rows : List Storage.MessageRow) (snapshot : ∀ key, Queue.Snapshot rows key) :
-      stable { sent.state with queued := rows, queueSnapshot := snapshot, notification := none, frozen := none } :=
-    ⟨stop_frame lineage unawaited rfl rfl rfl (Nat.le_succ _) rfl
-      (by simp) (fun _ found => found) (fun _ found => found) (fun _ found => found)
-      (request_storage_awaiting state turn planned.1 storage), rfl, rfl⟩
+      stable { sent.state with queued := rows, queueSnapshot := snapshot, delivery := .unreserved none } :=
+    ⟨stop_frame lineage unawaited rfl rfl (Nat.le_succ _) rfl
+      (by simp [State.closing, DeliveryState.closing]) (fun _ found => found)
+      (request_storage_awaiting state turn planned.1 storage), rfl, rfl, rfl⟩
   have refused (rows : List Storage.MessageRow) (snapshot : ∀ key, Queue.Snapshot rows key) :
       stable (fence { sent.state with queued := rows, queueSnapshot := snapshot } state.scenario.owner).1 :=
-    ⟨stop_frame lineage unawaited rfl rfl rfl (Nat.le_succ _) rfl
-      (by simp [fence]) (by simp [fence]) (fun _ found => found) (by simp [fence])
-      (request_storage_awaiting state turn planned.1 storage), rfl, rfl⟩
+    ⟨stop_frame lineage unawaited rfl rfl (Nat.le_succ _) rfl
+      (fun _ found => found) (by simp [fence])
+      (request_storage_awaiting state turn planned.1 storage), rfl, rfl, rfl⟩
   apply finish
   apply occupy
   apply logged
@@ -218,6 +222,10 @@ private theorem preview_seen_record (state : State) (id : RequestId) (write : Wr
 private def abandonedActive (write : WriteRequest) (active : Notification) : Notification :=
   if write.stage == .literal && active.write.target == write.target then { active with effective := true }
   else active
+
+private theorem notification_abandon (state : State) (write : WriteRequest) :
+    (state.delivery.abandon write).notification = state.notification.map (abandonedActive write) :=
+  DeliveryState.abandon_notification state.delivery write
 
 private theorem abandonedActive_write (write : WriteRequest) (active : Notification) :
     (abandonedActive write active).write = active.write := by
@@ -273,9 +281,9 @@ private theorem abandoned_active_effect {state : State} (lineage : MessageLineag
 private theorem abandon_record_lineage {state : State} (lineage : MessageLineage state)
     (id : RequestId) (write : WriteRequest) (member : (id, Request.ptyWrite write) ∈ state.awaiting) :
     MessageLineage { (recordWrite state id write .possibleIO).1 with
-      notification := state.notification.map (abandonedActive write) } := by
+      delivery := state.delivery.abandon write } := by
   let next := { (recordWrite state id write .possibleIO).1 with
-    notification := state.notification.map (abandonedActive write) }
+    delivery := state.delivery.abandon write }
   have priorSeen (notificationDestination channel attempt) (seen : state.previewSeen notificationDestination channel attempt = true) :
       next.previewSeen notificationDestination channel attempt = true := by
     change (recordWrite state id write .possibleIO).1.previewSeen notificationDestination channel attempt = true
@@ -283,9 +291,13 @@ private theorem abandon_record_lineage {state : State} (lineage : MessageLineage
     rfl
   have previous (active : Notification) (installed : next.notification = some active) :
       ∃ original, state.notification = some original ∧ abandonedActive write original = active := by
+    change (state.delivery.abandon write).notification = some active at installed
+    rw [notification_abandon] at installed
     exact Option.map_eq_some_iff.mp installed
   refine {
     lineage with
+    frozenValid := ?_
+    pendingOwner := ?_
     activeTarget := ?_
     activeEffect := ?_
     activeProgress := ?_
@@ -294,6 +306,12 @@ private theorem abandon_record_lineage {state : State} (lineage : MessageLineage
     closingSeen := ?_
     enterSeen := ?_
     messageWriteOrder := ?_ }
+  · intro frozen installed
+    change (state.delivery.abandon write).frozen = some frozen at installed
+    exact lineage.frozenValid frozen (by simpa [State.frozen] using installed)
+  · intro pending installed
+    change (state.delivery.abandon write).pending = some pending at installed
+    exact lineage.pendingOwner pending (by simpa [State.pending] using installed)
   · intro active installed
     obtain ⟨original, selected, rfl⟩ := previous active installed
     simpa only [abandonedActive_write, abandonedActive_reservation, State.previewTarget, recordWrite] using
@@ -310,8 +328,8 @@ private theorem abandon_record_lineage {state : State} (lineage : MessageLineage
     obtain ⟨original, selected, authority, invocation, pin⟩ := lineage.awaitingLiteral issued literal notificationDestination found target stage
     refine ⟨abandonedActive write original, ?_, abandoned_literal_authority state issued id write authority,
       invocation, ?_⟩
-    · change Option.map (abandonedActive write) state.notification = _
-      rw [selected]
+    · change (state.delivery.abandon write).notification = _
+      rw [notification_abandon, selected]
       rfl
     · exact ⟨by simpa only [abandonedActive_write] using pin.target, pin.stage,
         by simpa only [abandonedActive_write] using pin.attempt,
@@ -320,7 +338,9 @@ private theorem abandon_record_lineage {state : State} (lineage : MessageLineage
   · intro issued operation notificationDestination found target stage
     exact priorSeen notificationDestination issued.invocation operation.attempt (lineage.awaitingKey issued operation notificationDestination found target stage)
   · intro closer notificationDestination selected target
-    exact priorSeen notificationDestination state.requestChannel closer.attempt (lineage.closingSeen closer notificationDestination selected target)
+    change (state.delivery.abandon write).closing = some closer at selected
+    have previous := lineage.closingSeen closer notificationDestination (by simpa [State.closing] using selected) target
+    exact priorSeen notificationDestination state.requestChannel closer.attempt previous
   · intro enter selected
     exact priorSeen enter.target state.requestChannel enter.attempt (lineage.enterSeen enter selected)
   · intro record recorded notificationDestination target
@@ -347,24 +367,17 @@ theorem abandonOutstandingStep_lineage {state : State} {turn : Turn} {entry : Re
     cases target : write.target with
     | message notificationDestination =>
       simp only [abandonOutstandingStep, target]
-      apply journal_write_lineage
-      have update : (fun active : Notification =>
-          if write.stage == .literal && active.write.target == .message notificationDestination then { active with effective := true }
-          else active) = abandonedActive write := by
-        funext active
-        unfold abandonedActive
-        rw [target]
-      rw [update]
-      exact recorded
+      exact journal_write_lineage recorded
     | ordinary _ _ | permission _ _ | human =>
-      have inactive : state.notification.map (abandonedActive write) = state.notification := by
-        cases installed : state.notification with
-        | none => rfl
-        | some active =>
-          have addressed := lineage.activeTarget active installed
-          simp [abandonedActive, addressed, target]
+      have unchanged : state.delivery.abandon write = state.delivery := by
+        cases phase : state.delivery <;> try rfl
+        rename_i active
+        have installed : state.notification = some active := by
+          simp [State.notification, phase, DeliveryState.notification]
+        have addressed := lineage.activeTarget active installed
+        simp [DeliveryState.abandon, addressed, target]
       simp only [abandonOutstandingStep, target]
-      simpa only [recordWrite, inactive] using recorded
+      simpa only [recordWrite, unchanged] using recorded
 
 private theorem abandon_step_awaiting (turn : Turn) (state : State) (entry : RequestId × Request) :
     (abandonOutstandingStep turn state entry).awaiting = state.awaiting := by
@@ -396,7 +409,7 @@ private theorem abandon_fold_clear (turn : Turn) (entries : List (RequestId × R
     cases request <;> try rfl
     case ptyWrite write =>
       cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal,
-        messageMicrostep, State.messagePhase]
+        messageMicrostep, State.messagePhase, State.notification, State.pending, State.frozen]
   induction entries generalizing state with
   | nil => rfl
   | cons entry rest ih =>
@@ -475,12 +488,15 @@ theorem abandon_fold_context (turn : Turn) (entries : List (RequestId × Request
     obtain ⟨id, request⟩ := entry
     cases request <;> try exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     case ptyWrite write =>
-      cases target : write.target <;> simp only [abandonOutstandingStep, target, recordWrite, journal, true_and]
+      cases target : write.target <;>
+        simp only [abandonOutstandingStep, target, recordWrite, journal, State.pending,
+          DeliveryState.abandon_pending, true_and] <;> try rfl
       case message notificationDestination =>
+        change ((current.delivery.abandon write).notification.map (·.reservation)) = _
+        rw [notification_abandon]
         cases installed : current.notification with
         | none => rfl
         | some active =>
-          rw [← target]
           change some (abandonedActive write active).reservation = some active.reservation
           rw [abandonedActive_reservation]
   induction entries generalizing state with

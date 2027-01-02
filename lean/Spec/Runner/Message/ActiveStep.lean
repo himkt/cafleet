@@ -1,3 +1,4 @@
+import Spec.Runner.Coherence
 import Spec.Runner.Message.ActiveInbox
 import Spec.Runner.Message.ActiveRestart
 import Spec.Runner.Message.ActiveTransport
@@ -6,42 +7,35 @@ import Spec.Runner.Message.LineageInbox
 import Spec.Runner.Message.LineageRestart
 import Spec.Runner.Message.LineageService
 import Spec.Runner.Message.Live
-import Spec.Runner.Message.PendingClosing
 import Spec.Runner.Message.PendingEntry
 import Spec.Runner.Message.Reachable
 
 namespace Runner
 
 private theorem mandatorySupported (projection : MessageProjection)
-    (history : Reachable turns effects before) (turn : Turn)
+    (turn : Turn)
     (admitted : entryAdmissible before turn = true) (pending : Accounting) (wait : Nat)
     (selected : accountingRequest before turn (entryDue before turn) = some (.account pending wait)) :
     let prepared := prepareInbox (prepareTransport before turn).1 turn
     let state := prepared.state
-    MessageLineage state → ReservationCoherent state →
+    MessageLineage state →
     projection.key.database = state.scenario.owner.database →
     projection.key.recipient = state.scenario.recipient →
     MessageLineage (serviceMandatory prepared turn pending).1 ∧
       projection.Advance state (serviceMandatory prepared turn pending).1 := by
-  intro prepared state safe coherent database recipient
-  obtain ⟨initial, _, observed, _⟩ := accountingRequest_entryFields selected
+  intro prepared state safe database recipient
+  obtain ⟨_, _, observed, _⟩ := accountingRequest_entryFields selected
   obtain ⟨waiting, owner⟩ := accountingRequest_prepareInbox selected admitted
-  have running := accountingRequest_prepareInbox_running selected admitted (history.pending_noClosing initial)
+  have running := accountingRequest_prepareInbox_running selected admitted
   have unfenced := accountingRequest_prepareInbox_unfenced selected admitted
-  have inactive := coherent.exclusive pending waiting
-  have frozen := coherent.pendingFrozen pending waiting
-  have matching : ∀ notificationDestination, state.frozen = some notificationDestination → notificationDestination.reservation = pending.reservation := by
-    intro notificationDestination present
-    obtain ⟨actual, installed, same⟩ := frozen
-    exact (congrArg FrozenNotification.reservation (Option.some.inj (present.symm.trans installed))).trans same
-  refine ⟨serviceMandatory_messageLineage prepared turn pending safe inactive matching, ?_⟩
-  obtain ⟨notificationDestination, present, same⟩ := frozen
+  refine ⟨serviceMandatory_messageLineage prepared turn pending safe waiting, ?_⟩
+  obtain ⟨notificationDestination, present, same⟩ := state.reservation_coherent.pendingFrozen pending waiting
   have checked := safe.frozenValid notificationDestination present
   rw [same] at checked
   exact serviceMandatory_advance projection prepared turn pending database.symm recipient.symm
     (checked.1.trans recipient.symm) (safe.pendingOwner pending waiting)
     (observed.trans (congrArg OwnerObservation.verified owner.symm))
-    running unfenced waiting inactive checked.2
+    running unfenced waiting checked.2
 
 private theorem serviceSupported (projection : MessageProjection)
     (history : Reachable turns effects before) (turn : Turn) (admitted : Admissible before turn)
@@ -54,10 +48,8 @@ private theorem serviceSupported (projection : MessageProjection)
     simp only [entryAdmissible, Bool.and_eq_true] at allowed
     exact allowed.1.1.1.2
   let transported := (prepareTransport before turn).1
-  have consistent := history.reservation_coherent
-  have coherent : ReservationCoherent transported := (transport_coherent before turn consistent).1
   obtain ⟨transport, safe, live⟩ :=
-    activeTransport projection before turn admitted lineage consistent fresh database recipient
+    activeTransport projection before turn admitted lineage fresh database recipient
       history.notificationLive
   have opened := Identity.reopen_key before turn allowed
   have db : projection.key.database = transported.scenario.owner.database := by
@@ -69,12 +61,12 @@ private theorem serviceSupported (projection : MessageProjection)
   unfold service
   dsimp only
   split
-  · exact ⟨transport.trans (finishProcessLoss_active_advance projection transported turn safe coherent db address
+  · exact ⟨transport.trans (finishProcessLoss_active_advance projection transported turn safe db address
       (fun active installed => ⟨(live active installed).1, (live active installed).2.1⟩)),
       finishProcessLoss_lineage transported turn safe⟩
   split
   · refine ⟨transport.trans (beginDirectorStatus_shutdown_active_advance projection transported turn
-      safe coherent db address ?_), ?_⟩
+      safe db address ?_), ?_⟩
     · intro active installed
       exact ⟨(live active installed).1, (live active installed).2.1⟩
     · exact shutdown_lineage _ turn (beginDirectorStatus_messageLineage safe turn)
@@ -82,7 +74,6 @@ private theorem serviceSupported (projection : MessageProjection)
     have preparedPath : projection.Advance before prepared.state := transport.trans
       (prepareInbox_advance projection transported turn (serviceClosing_lineage_advance projection safe turn db))
     have preparedSafe := prepareInbox_lineage safe turn
-    have preparedCoherent := prepareInbox_coherent coherent turn
     have preparedLive := prepareInbox_notificationLive transported turn live
     have preparedIsolated := prepareInbox_notificationIsolated transported turn live
       (prepareTransport_notificationIsolated before turn history.notificationIsolated)
@@ -95,12 +86,12 @@ private theorem serviceSupported (projection : MessageProjection)
       exact address
     have publish (worked : State) (same : worked.scenario = prepared.state.scenario)
         (supported : MessageLineage worked ∧ projection.Advance prepared.state worked)
-        (workedCoherent : ReservationCoherent worked) (workedLive : NotificationLive worked) :
+        (workedLive : NotificationLive worked) :
         projection.Advance before (finishPrepared before worked turn prepared.drainReady).1 ∧
         MessageLineage (finishPrepared before worked turn prepared.drainReady).1 := by
       have workedDb : projection.key.database = worked.scenario.owner.database := by rw [same]; exact preparedDb
       have workedRecipient : projection.key.recipient = worked.scenario.recipient := by rw [same]; exact preparedRecipient
-      have lost := finishProcessLoss_active_advance projection worked turn supported.1 workedCoherent workedDb
+      have lost := finishProcessLoss_active_advance projection worked turn supported.1 workedDb
         workedRecipient (fun active installed => ⟨(workedLive active installed).1, (workedLive active installed).2.1⟩)
       exact ⟨preparedPath.trans (supported.2.trans (finishPrepared_advance projection before worked turn
         prepared.drainReady workedDb (fun _ => lost))),
@@ -113,17 +104,14 @@ private theorem serviceSupported (projection : MessageProjection)
         by_cases dead : prepared.state.processLost = true
         · simp [dead] at selected
         · simpa [dead] using selected
-      have waiting := (accountingRequest_prepareInbox requested allowed).1
       exact publish _ (Identity.mandatory_scenario prepared turn pending)
-        (mandatorySupported projection history turn allowed pending wait requested
-          preparedSafe preparedCoherent preparedDb preparedRecipient)
-        (mandatory_coherent_of_pending prepared turn pending preparedCoherent waiting)
+        (mandatorySupported projection turn allowed pending wait requested
+          preparedSafe preparedDb preparedRecipient)
         (serviceMandatory_notificationLive prepared turn pending preparedLive preparedIsolated)
     · exact publish _ (Identity.inbox_scenario prepared turn)
-        (serviceInbox_supported projection prepared turn preparedSafe preparedCoherent
+        (serviceInbox_supported projection prepared turn preparedSafe
           (fresh.prepareTransport allowed).prepareInbox (reachable_prepared_frontier history allowed)
           valid preparedDb preparedRecipient)
-        (inbox_coherent prepared turn preparedCoherent)
         (serviceInbox_notificationLive prepared turn preparedLive preparedIsolated)
 
 theorem Reachable.active_supported (projection : MessageProjection)
