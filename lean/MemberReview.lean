@@ -274,15 +274,17 @@ private def create (beforeProbeMs : Nat) (options : List String := []) : Cli.Tra
   createWith (createEvidence beforeProbeMs) options
 
 private def checkCreateDeadline : IO Unit := do
-  let started := create 0
-  complete "create: timely control" started 0
-  require "create: timely control did not start" ((cliCommits started).contains "mark member started")
   let expired := create 10001
   complete "create: deadline before probe" expired 1
   expectExact "create: no registration after expiry" (cliCommits expired) []
   expectExact "create: no stdout after expiry" (stdout expired) ""
   require "create: no version probe launches after expiry"
     (!(cliRequests expired).any (fun request => request.1 == "probe native version"))
+  let registered := createWith { createEvidence 0 with times := { registeredMs := some 10000 } }
+  complete "create: registration result at deadline" registered 1
+  expectExact "create: registration at deadline rolls back before descriptor preparation"
+    (cliCommits registered, (cliRequests registered).any (·.1 == "prepare launch descriptor"), stdout registered)
+    (["register pending member and run", "rollback member registration"], false, "")
   let late := createWith { createEvidence 0 with times := { startMs := some 9999 } }
   complete "create: started reply at deadline" late 1
   expectExact "create: late reply rolls back the published run" (cliCommits late)

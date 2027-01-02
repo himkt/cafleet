@@ -93,10 +93,8 @@ private def Binding.matches (binding : Binding) (state : State) : Bool :=
 
 def validateLiteral (state : State) (write : WriteRequest) (anchor : Anchor) (transaction : Transaction)
     (syscallAt : Nat) : Except Failure Unit := do
-  let some active := state.notification | throw .requestMismatch
-  let some frozen := state.frozen | throw .changedReservation
+  let .writing active := state.delivery | throw .requestMismatch
   if state.ordinaryBarrier.isSome then throw .writeBlocked
-  if frozen.reservation ≠ active.reservation then throw .changedReservation
   let notificationDestination : MessageTarget := ⟨⟨state.scenario.owner.database, state.scenario.recipient⟩,
     active.reservation.id⟩
   if active.reservation.recipient ≠ state.scenario.recipient then throw .changedReservation
@@ -169,8 +167,10 @@ theorem consume_clears_drain {state next : State} {turn : Turn} {due : Due} {id 
 
 theorem consume_once {state next : State} {turn : Turn} {due : Due} {id : RequestId}
     {write : WriteRequest} {anchor : Anchor} {evidence : Evidence}
-    (accepted : consume state turn due id write anchor evidence = .ok next) :
-    consume next turn due id write anchor evidence = .error .staleDrain := by
+    (accepted : consume state turn due id write anchor evidence = .ok next)
+    (nextTurn : Turn) (nextDue : Due) (nextId : RequestId) (nextWrite : WriteRequest)
+    (nextAnchor : Anchor) (nextEvidence : Evidence) :
+    consume next nextTurn nextDue nextId nextWrite nextAnchor nextEvidence = .error .staleDrain := by
   have cleared := consume_clears_drain accepted
   unfold consume validate
   rw [cleared]

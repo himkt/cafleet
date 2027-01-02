@@ -40,13 +40,6 @@ theorem State.authorityFrontier_fresh (state : State) (frontier : state.authorit
     rw [same] at prior
     simp [RequestId.precedes] at prior
 
-theorem request_channel (state : State) (turn : Turn) (operation : Request)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)) :
-    (request state turn operation preview).id = state.nextId ∧
-      (request state turn operation preview).state.requestChannel = state.requestChannel ∧
-      (request state turn operation preview).state.occurrence = state.occurrence + 1 :=
-  ⟨rfl, rfl, rfl⟩
-
 theorem request_authority (state : State) (turn : Turn) (write : WriteRequest)
     (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked))
     (frontier : state.authorityFrontier) :
@@ -78,17 +71,6 @@ theorem request_authorityFrontier (state : State) (turn : Turn) (operation : Req
     state.authorityFor id = some authority ∧ authority.validatedPreview = some checked ∧
       checked.reservation = active.reservation ∧ authority.owner = state.scenario.owner ∧
       ∃ inserted, state.queued = checked.rows ++ inserted
-
-theorem literalAuthority_microstep {before after : State} {turn : Turn} {record : WriteRecord}
-    {active : Notification} (certified : before.literalAuthority record.requestId active)
-    (rows : MessageRows before.queued (.write record) after.queued) :
-    ∃ (authority : RequestAuthority)
-      (checked : ValidatedPreview authority.owner authority.observedOwner authority.paneLocked),
-      (messageMicrostep before after turn (.write record) rows).requestAuthority = some authority ∧
-        authority.validatedPreview = some checked ∧ checked.reservation = active.reservation ∧
-        authority.owner = before.scenario.owner ∧ ∃ inserted, before.queued = checked.rows ++ inserted := by
-  obtain ⟨authority, checked, found, preview, reservation, owner, appended⟩ := certified
-  exact ⟨authority, checked, found, preview, reservation, owner, appended⟩
 
 theorem literalAuthority_transport {before after : State} {id : RequestId} {active : Notification}
     (certified : before.literalAuthority id active)
@@ -126,91 +108,10 @@ theorem request_preserves_literalAuthority (state : State) (turn : Turn) (operat
     | some entry =>
       simpa [request, State.authorityFor, List.find?_append, present] using found
 
-theorem request_awaiting (state : State) (turn : Turn) (operation : Request)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked))
-    (outstanding : (request state turn operation preview).response = .outstanding) :
-    (request state turn operation preview).state.awaiting =
-      state.awaiting ++ [(state.nextId, operation)] := by
-  change (if (request state turn operation preview).response == .outstanding then
-    state.awaiting ++ [(state.nextId, operation)] else state.awaiting) = _
-  simp [outstanding]
-
-theorem insertMessage_authority_fields (state : State) (turn : Turn) (row : Storage.MessageRow) :
-    let next := (insertMessage state turn row).1
-    next.requestAuthorities = state.requestAuthorities ∧ next.scenario.owner = state.scenario.owner ∧
-      next.awaiting = state.awaiting ∧ next.notification = state.notification ∧
-      next.writes = state.writes ∧ (∃ appended, next.queued = state.queued ++ appended) := by
-  unfold insertMessage
-  split
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, [], by simp⟩
-  · exact ⟨rfl, rfl, rfl, rfl, rfl, [row], rfl⟩
-
-theorem insertMessage_literalAuthority (state : State) (turn : Turn) (row : Storage.MessageRow)
-    (id : RequestId) (active : Notification) (certified : state.literalAuthority id active) :
-    (insertMessage state turn row).1.literalAuthority id active := by
-  obtain ⟨authority, owner, _, _, _, appended⟩ := insertMessage_authority_fields state turn row
-  exact literalAuthority_transport certified authority owner appended
-
-theorem foldl_insertMessage_literalAuthority (turn : Turn) (rows : List Storage.MessageRow)
-    (initial : State × List Effect) (id : RequestId) (active : Notification)
-    (certified : initial.1.literalAuthority id active) :
-    (rows.foldl (fun accumulated row =>
-      let emitted := insertMessage accumulated.1 turn row
-      (emitted.1, accumulated.2 ++ emitted.2)) initial).1.literalAuthority id active := by
-  induction rows generalizing initial with
-  | nil => exact certified
-  | cons row rest ih =>
-    exact ih _ (insertMessage_literalAuthority initial.1 turn row id active certified)
-
-theorem prepareTransport_beforeReplies_literalAuthority (before : State) (turn : Turn)
-    (id : RequestId) (active : Notification) (certified : before.literalAuthority id active)
-    (running : before.status = .running)
-    (sameOwner : ∀ scenario, turn.reopen = some scenario →
-      scenario.owner = before.scenario.owner) :
-    let opening := reopen before turn
-    let housekeeping := serviceHousekeeping opening.1 turn
-    let output := ingest housekeeping.1 turn
-    let state := if observedLost output.1 turn then
-      { output.1 with input := InputService.retire output.1.input } else output.1
-    (turn.inserts.foldl (fun accumulated row =>
-      let emitted := insertMessage accumulated.1 turn row
-      (emitted.1, accumulated.2 ++ emitted.2)) (state, [])).1.literalAuthority id active := by
-  have opened : (reopen before turn).1.literalAuthority id active := by
-    cases candidate : turn.reopen with
-    | none => simpa [reopen, candidate] using certified
-    | some scenario =>
-      have owner := sameOwner scenario candidate
-      apply literalAuthority_transport certified
-      · simp [reopen, candidate, owner, running]
-      · simp [reopen, candidate, owner, running]
-      · refine ⟨[], ?_⟩
-        simp [reopen, candidate, owner, running]
-  have cleaned (state : State) (valid : state.literalAuthority id active) :
-      (serviceHousekeeping state turn).1.literalAuthority id active := by
-    unfold serviceHousekeeping
-    split
-    · exact valid
-    · split <;> exact valid
-  apply foldl_insertMessage_literalAuthority
-  split <;> exact cleaned _ opened
-
 theorem lateReply_unawaited (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
     (fresh : (reply.id, reply.request) ∉ state.awaiting) :
     lateReply state turn reply allow = (state, []) := by
   cases lost : state.processLost <;> simp [lateReply, lost, fresh]
-
-theorem foldl_lateReply_unawaited (turn : Turn) (allow : Bool) (replies : List Reply)
-    (initial : State × List Effect)
-    (fresh : ∀ reply ∈ replies, (reply.id, reply.request) ∉ initial.1.awaiting) :
-    (replies.foldl (fun accumulated reply =>
-      let emitted := lateReply accumulated.1 turn reply allow
-      (emitted.1, accumulated.2 ++ emitted.2)) initial) = initial := by
-  induction replies with
-  | nil => rfl
-  | cons reply rest ih =>
-    simpa only [List.foldl_cons, lateReply_unawaited initial.1 turn reply allow (fresh reply (by simp)),
-      List.append_nil] using ih (fun later member => fresh later (by simp [member]))
-
 
 theorem messageAttemptSeen_reissue (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (first next : WriteRecord) (channel : next.requestId.invocation = first.requestId.invocation)
@@ -244,19 +145,6 @@ theorem messageAttemptSeen_append_unrelated (notificationDestination : MessageTa
   change ((writes ++ [prior]).filterMap effective).contains (identifier record) =
     (writes.filterMap effective).contains (identifier record)
   simp [List.filterMap_append, effective, unrelated]
-
-theorem messageAttemptSeen_suffix (notificationDestination : MessageTarget) (state : State)
-    (active : Notification) (written suffix : WriteRecord)
-    (history : active.effective = messageAttemptSeen notificationDestination state.writes written)
-    (target : written.request.target = .message notificationDestination)
-    (channel : suffix.requestId.invocation = written.requestId.invocation)
-    (attempt : suffix.request.attempt = written.request.attempt) :
-    messageAttemptSeen notificationDestination
-      (recordWrite state written.requestId written.request written.result).1.writes suffix =
-      (active.effective || written.possiblyEffective) := by
-  change messageAttemptSeen notificationDestination (state.writes ++ [written]) suffix = _
-  rw [messageAttemptSeen_reissue notificationDestination _ written suffix channel attempt,
-    messageAttemptSeen_append notificationDestination state.writes written target, history]
 
 theorem messageAttemptSeen_fresh (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (record : WriteRecord)

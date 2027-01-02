@@ -24,11 +24,65 @@ structure Notification where
   echoed : Nat := 0
   effective : Bool := false
   attemptedAt : Option String := none
+  plan : NotificationPlan
 
 structure FrozenNotification where
   reservation : Queue.Reservation
   plan : NotificationPlan
   deriving DecidableEq, Repr
+
+inductive DeliveryState where
+  | unreserved (closing : Option Closing)
+  | reserved (frozen : FrozenNotification)
+  | writing (active : Notification)
+  | accounting (pending : Accounting) (plan : NotificationPlan)
+
+namespace DeliveryState
+
+def pending : DeliveryState → Option Accounting
+  | .accounting account _ => some account
+  | _ => none
+
+def notification : DeliveryState → Option Notification
+  | .writing active => some active
+  | _ => none
+
+def frozen : DeliveryState → Option FrozenNotification
+  | .unreserved _ => none
+  | .reserved saved => some saved
+  | .writing active => some ⟨active.reservation, active.plan⟩
+  | .accounting account plan => some ⟨account.reservation, plan⟩
+
+def closing : DeliveryState → Option Closing
+  | .unreserved cleanup => cleanup
+  | _ => none
+
+def abandon (delivery : DeliveryState) (write : WriteRequest) : DeliveryState :=
+  match delivery with
+  | .writing active =>
+    .writing (if write.stage == .literal && active.write.target == write.target then
+      { active with effective := true } else active)
+  | _ => delivery
+
+@[simp] theorem abandon_pending (delivery : DeliveryState) (write : WriteRequest) :
+    (delivery.abandon write).pending = delivery.pending := by
+  cases delivery <;> rfl
+
+@[simp] theorem abandon_closing (delivery : DeliveryState) (write : WriteRequest) :
+    (delivery.abandon write).closing = delivery.closing := by
+  cases delivery <;> rfl
+
+@[simp] theorem abandon_frozen (delivery : DeliveryState) (write : WriteRequest) :
+    (delivery.abandon write).frozen = delivery.frozen := by
+  cases delivery <;> simp only [abandon] <;> first | rfl | split <;> rfl
+
+@[simp] theorem abandon_notification (delivery : DeliveryState) (write : WriteRequest) :
+    (delivery.abandon write).notification = delivery.notification.map (fun active =>
+      if write.stage == .literal && active.write.target == write.target then
+        { active with effective := true } else active) := by
+  cases delivery <;> rfl
+
+end DeliveryState
 
 structure EnterAuthority where
   target : MessageTarget
@@ -106,23 +160,14 @@ structure DirectorRelay where
   status : DirectorStatus.State := {}
 
 structure MessageMicrostep where
-  beforeRows : List Storage.MessageRow
-  afterRows : List Storage.MessageRow
-  beforeSnapshot : ∀ recipient, Queue.Snapshot beforeRows recipient
-  afterSnapshot : ∀ recipient, Queue.Snapshot afterRows recipient
-  beforePhase : MessagePhase
-  afterPhase : MessagePhase
   owner : Lifecycle.Ownership
   afterOwner : Lifecycle.Ownership
   recipient : Int
-  observedOwner : OwnerObservation
-  priorOwner : Lifecycle.ProcessEvidence
-  paneLocked : Bool
-  attemptEvidence : Option Queue.Attempt
-  requestAuthority : Option RequestAuthority
-  priorWrites : List WriteRecord
   action : MessageAction
-  rowEffect : MessageRows beforeRows action afterRows
+  beforePhase : MessagePhase
+  afterPhase : MessagePhase
+  rowsChanged : Bool
+  firstEffect : Option Int
   deriving DecidableEq, Repr
 
 theorem emptyQueueSnapshot (recipient : Int) : Queue.Snapshot [] recipient := by
@@ -139,11 +184,8 @@ structure State where
   queueSnapshot : ∀ recipient, Queue.Snapshot queued recipient := by exact emptyQueueSnapshot
   occupied : Option Occupied := none
   enter : Option EnterAuthority := none
-  pending : Option Accounting := none
+  delivery : DeliveryState := .unreserved none
   attemptEvidence : Option Queue.Attempt := none
-  notification : Option Notification := none
-  frozen : Option FrozenNotification := none
-  closing : Option Closing := none
   outer : OuterInput.State := {}
   childOutputWatermark : Nat := 0
   drainState : Option Drain.State := none
@@ -165,6 +207,16 @@ structure State where
   transportStopped : Bool := false
   processLost : Bool := false
   status : Status := .running
+
+def State.pending (state : State) : Option Accounting := state.delivery.pending
+def State.notification (state : State) : Option Notification := state.delivery.notification
+def State.frozen (state : State) : Option FrozenNotification := state.delivery.frozen
+def State.closing (state : State) : Option Closing := state.delivery.closing
+
+theorem State.delivery_eq_writing {state : State} {active : Notification}
+    (installed : state.notification = some active) :
+    state.delivery = .writing active := by
+  cases delivery : state.delivery <;> simp_all [State.notification, DeliveryState.notification]
 
 structure Visible where
   queued : List Storage.MessageRow
@@ -194,41 +246,23 @@ def State.messagePhase (state : State) : MessagePhase :=
   else if let some frozen := state.frozen then .reserved frozen.reservation
   else .idle
 
-def messageMicrostep (before after : State) (turn : Turn) (action : MessageAction)
-    (rowEffect : MessageRows before.queued action after.queued) : MessageMicrostep :=
-  let authority := match action with
-    | .write record => (before.requestAuthorities.find? (·.1 == record.requestId)).map (·.2)
-    | _ => none
-  {
-    beforeRows := before.queued
-    afterRows := after.queued
-    beforeSnapshot := before.queueSnapshot
-    afterSnapshot := after.queueSnapshot
-    beforePhase := before.messagePhase
-    afterPhase := after.messagePhase
-    owner := before.scenario.owner
+def messageMicrostep (before after : State) (_turn : Turn) (action : MessageAction)
+    (_rowEffect : MessageRows before.queued action after.queued) : MessageMicrostep :=
+  { owner := before.scenario.owner
     afterOwner := after.scenario.owner
     recipient := before.scenario.recipient
-    observedOwner := turn.owner
-    priorOwner := turn.priorOwner
-    paneLocked := turn.paneLocked
-    attemptEvidence := before.attemptEvidence
-    requestAuthority := authority
-    priorWrites := before.writes
-    action := action
-    rowEffect := rowEffect }
+    action
+    beforePhase := before.messagePhase
+    afterPhase := after.messagePhase
+    rowsChanged := before.queued != after.queued
+    firstEffect := match action with
+      | .write record =>
+        firstMessageEffect ⟨before.scenario.owner.database, before.scenario.recipient⟩ before.writes record
+      | _ => none }
 
 def journal (before after : State) (turn : Turn) (action : MessageAction)
     (rowEffect : MessageRows before.queued action after.queued := by exact .unchanged) : State :=
   { after with messages := after.messages ++ [messageMicrostep before after turn action rowEffect] }
-
-theorem journal_fields (before after : State) (turn : Turn) (action : MessageAction)
-    (rowEffect : MessageRows before.queued action after.queued) :
-    let next := journal before after turn action rowEffect
-    next.messages = after.messages ++ [messageMicrostep before after turn action rowEffect] ∧
-      next.queued = after.queued ∧ next.messagePhase = after.messagePhase ∧
-      next.writes = after.writes ∧ next.scenario = after.scenario :=
-  ⟨rfl, rfl, rfl, rfl, rfl⟩
 
 def journalCrash (before after : State) (turn : Turn) (same : after.queued = before.queued := by rfl) : State :=
   journal before after turn .crash (same.symm ▸ MessageRows.unchanged)
@@ -239,28 +273,20 @@ def create (scenario : Scenario) : Except String State := do
   let outer ← OuterInput.configureSubmit {} [13]
   return { scenario, terminal, outer, requestChannel := scenario.invocation }
 
-theorem create_message_fields {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
-    state.scenario = scenario ∧ state.queued = [] ∧ state.writes = [] ∧
-      state.messages = [] ∧ state.messagePhase = .idle := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
+theorem create_eq {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
+    ∃ terminal outer, state = { scenario, terminal, outer, requestChannel := scenario.invocation } := by
+  unfold create at created
+  split at created
+  · contradiction
   cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause =>
-    simp [create, invalid, terminal] at created
-    contradiction
+  | error cause => rw [terminal] at created; cases created
   | ok value =>
     cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause =>
-      simp [create, invalid, terminal, outer] at created
-      contradiction
-    | ok outerState =>
-      simp [create, invalid, terminal, outer] at created
-      let expected : State := { scenario := scenario, terminal := value, outer := outerState, requestChannel := scenario.invocation }
-      change Except.ok expected = Except.ok state at created
-      have assigned := (Except.ok.inj created).symm
-      rw [assigned]
-      exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    | error cause => rw [terminal, outer] at created; cases created
+    | ok configured =>
+      rw [terminal, outer] at created
+      cases created
+      exact ⟨value, configured, rfl⟩
 
 def State.owns (state : State) (turn : Turn) : Bool :=
   turn.owner == .verified state.scenario.owner && !state.fenced
@@ -493,7 +519,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
     next.scenario = state.scenario ∧ next.messagePhase = state.messagePhase ∧ next.writes = state.writes ∧
     ((next.messages = state.messages ∧ next.queued = state.queued) ∨
       (∃ entry, next.messages = state.messages ++ [entry] ∧ entry.action = .insert row ∧
-        entry.beforeRows = state.queued ∧ entry.afterRows = next.queued ∧ entry.owner = state.scenario.owner ∧
+        entry.owner = state.scenario.owner ∧
         next.queued = state.queued ++ [row] ∧
         0 < row.id ∧ row.status = "queued" ∧ row.previewReservedAt = none ∧
         (∀ old ∈ state.queued, old.id ≠ row.id))) := by
@@ -502,7 +528,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
   split
   · exact ⟨rfl, rfl, rfl, Or.inl ⟨rfl, rfl⟩⟩
   · next allowed =>
-    refine ⟨rfl, rfl, rfl, Or.inr ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩⟩
+    refine ⟨rfl, rfl, rfl, Or.inr ⟨_, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩⟩
     · by_cases h : row.id ≤ 0
       · exact False.elim (allowed (by simp [h]))
       · omega
@@ -531,7 +557,7 @@ theorem accountingRequest_completed (state : State) (turn : Turn) (due : Due) (c
   cases waiting : state.pending <;> simp [accountingRequest, completed, waiting]
 
 def fence (state : State) (owner : Lifecycle.Ownership) : State × List Effect :=
-  ({ state with pending := none, notification := none, frozen := none, enter := none, fenced := true },
+  ({ state with delivery := .unreserved state.closing, enter := none, fenced := true },
     [.ownerFenced owner])
 
 def applyAccounting (state : State) (pending : Accounting) (reply : Response) :
@@ -545,8 +571,7 @@ def applyAccounting (state : State) (pending : Accounting) (reply : Response) :
         queued := rows
         queueSnapshot := fun key => Queue.complete_preserves_snapshot pending.reservation pending.completedAt
           (state.queueSnapshot key) committed
-        pending := none
-        frozen := none }
+        delivery := .unreserved none }
       if reply.accountingDecision == .committed then (recorded, []) else fence recorded pending.owner
   | .retry => (state, [])
   | .fenced discard _ =>
@@ -701,6 +726,15 @@ private def humanPending (entry : RequestId × Request) : Bool :=
 @[spec_entry] def transportDrainReady (state : State) (turn : Turn) : Bool :=
   !state.awaiting.any humanPending && quiescentDrain state turn
 
+@[spec_entry] theorem transportDrainReady_resize {state : State} {turn : Turn}
+    (ready : transportDrainReady state turn = true) :
+    turn.resizePending = false ∧ (0 < state.resizeSeq → state.resizeSeq < state.childOutputWatermark) := by
+  simp only [transportDrainReady, Bool.and_eq_true] at ready
+  have current := ready.2
+  cases transport : state.drainState <;> cases proof : state.drainProof <;> cases input : turn.drain <;>
+    simp [quiescentDrain, transport, proof, input, resizeOutputCurrent] at current
+  exact ⟨current.1.1.1.1, fun changed => current.1.1.1.2.resolve_left (Nat.ne_of_gt changed)⟩
+
 @[spec_entry] def State.retainedInteraction (state : State) : Delivery.Interaction :=
   if state.interactionEpisodes.candidate.isSome then .candidate
   else match state.interactionEpisodes.active with
@@ -743,11 +777,7 @@ def abandonOutstandingStep (turn : Turn) (state : State) (entry : RequestId × R
     let evidence := logged.2
     match write.target with
     | .message _ =>
-      let notification := recorded.notification.map fun active =>
-        if write.stage == .literal && active.write.target == write.target then
-          { active with effective := true }
-        else active
-      let next := { recorded with notification }
+      let next := { recorded with delivery := recorded.delivery.abandon write }
       journal state next turn (.write evidence)
     | _ => recorded
   | _ => state
@@ -811,7 +841,7 @@ def completeNotification (state : State) (turn : Turn) (active : Notification)
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { target }
   let enter := notificationEnterAuthority state active target
-  let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
+  let next := { state with delivery := .accounting pending active.plan, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   if installed.owns turn && !turn.shutdown then
     let sent := request installed turn (.account pending 0)
@@ -866,7 +896,7 @@ def stopNotification (state : State) (turn : Turn) (active : Notification)
             (MessageRows.interrupted persisted (by simpa [planned, stamp] using stored) :
               MessageRows state.queued (.interrupt reservation timestamp result) queued)
       if confirmed : result = .committed then
-        (⟨{ sent.state with queued, queueSnapshot := snapshot, notification := none, frozen := none },
+        (⟨{ sent.state with queued, queueSnapshot := snapshot, delivery := .unreserved none },
           rowEffect (by simp [confirmed, TransactionResult.didCommit])⟩, [])
       else if persisted : result.didCommit then
         let fenced := fence { sent.state with queued, queueSnapshot := snapshot } owner
@@ -884,7 +914,7 @@ def stopNotification (state : State) (turn : Turn) (active : Notification)
     | _ => next
     else next
   match closeInterrupted active.write turn.now unknown with
-  | .ok closing => return ({ next with closing }, sent.effect :: recorded)
+  | .ok closing => return ({ next with delivery := .unreserved closing }, sent.effect :: recorded)
   | .error cause =>
     return (journalCrash next { next with status := .completed 1 } turn,
       sent.effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])
@@ -897,14 +927,14 @@ def resolveNotificationWrite (state : State) (turn : Turn) (active : Notificatio
     let observed := logged.1
     let record := logged.2
     let advanced := { active with write := next, effective := active.effective || record.possiblyEffective }
-    (journal state { observed with notification := some advanced } turn
+    (journal state { observed with delivery := .writing advanced } turn
       (.write record), [])
   | .ok (.complete next) =>
     let logged := recordWrite state id write result
     let observed := logged.1
     let record := logged.2
     let active := { active with write := next, effective := true }
-    let written := journal state { observed with notification := some active } turn (.write record)
+    let written := journal state { observed with delivery := .writing active } turn (.write record)
     match write.target with
     | .message target => completeNotification written turn active target
     | _ => (written, [.diagnostic "notification literal lost its recipient"])
@@ -913,7 +943,7 @@ def resolveNotificationWrite (state : State) (turn : Turn) (active : Notificatio
     let observed := logged.1
     let record := logged.2
     let active := { active with effective := active.effective || record.possiblyEffective }
-    let written := journal state { observed with notification := some active } turn (.write record)
+    let written := journal state { observed with delivery := .writing active } turn (.write record)
     stopNotification written turn active unknown
   | .error cause =>
     let (next, effects) := stopNotification state turn active true
@@ -958,7 +988,7 @@ def advanceNotification (state : State) (turn : Turn) (active : Notification)
         else { active with attemptedAt := some turn.previewAttemptStamp }
       let attemptEvidence := active.attemptedAt.map fun attemptedAt =>
         (⟨active.reservation, attemptedAt⟩ : Queue.Attempt)
-      let sent := request { state with notification := some active, attemptEvidence } turn (.ptyWrite write) (some preview)
+      let sent := request { state with delivery := .writing active, attemptEvidence } turn (.ptyWrite write) (some preview)
       if sent.response == .processLost then
         return (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
       let some result := writeResult sent.response | return (sent.state, [sent.effect])
@@ -973,8 +1003,8 @@ def startLiteral (state : State) (turn : Turn) (frozen : FrozenNotification)
   let byteFrame := Literal.pin frame (state.scenario.backend == .codex) insertion
   let active : Notification := ⟨reservation,
     { target := .message target, attempt := state.occurrence, literal := byteFrame, deadline := turn.now + 200 },
-    frame, insertion, state.outer.editorGeneration, 0, false, none⟩
-  advanceNotification { state with notification := some active } turn active true
+    frame, insertion, state.outer.editorGeneration, 0, false, none, frozen.plan⟩
+  advanceNotification { state with delivery := .writing active } turn active true
 
 def freshNotificationPlan (database : Lifecycle.DatabaseIdentity) (row : Storage.MessageRow)
     (turn : Turn) (editor : Editor.Inspection) :
@@ -1009,7 +1039,7 @@ def startNotification (state : State) (turn : Turn) (editor : Editor.Inspection)
       let next := { sent.state with
         queued := nextRows
         queueSnapshot := fun key => Queue.reserve_preserves_snapshot reservation (state.queueSnapshot key) committed
-        frozen := some frozen }
+        delivery := .reserved frozen }
       if outcome == .committed then
         let next := journal sent.state next turn (.reserve reservation outcome) rowsEffect
         let (next, effects) := startLiteral next turn frozen insertion
@@ -1025,12 +1055,12 @@ def resolveClosing (state : State) (turn : Turn) (closing : Closing) (id : Reque
   let record := logged.2
   let observed := journal state observed turn (.write record)
   match closing.advance write result with
-  | .ok (.resume next) => return ({ observed with closing := some next }, [])
-  | .ok .shortWrite => return ({ observed with closing := none }, [])
+  | .ok (.resume next) => return ({ observed with delivery := .unreserved (some next) }, [])
+  | .ok .shortWrite => return ({ observed with delivery := .unreserved none }, [])
   | .ok .writeFailed | .ok .relayFailed =>
-    return (journalCrash observed { observed with closing := none, status := .completed 1 } turn, [.exit 1])
+    return (journalCrash observed { observed with delivery := .unreserved none, status := .completed 1 } turn, [.exit 1])
   | .error cause =>
-    return (journalCrash observed { observed with closing := none, status := .completed 1 } turn,
+    return (journalCrash observed { observed with delivery := .unreserved none, status := .completed 1 } turn,
       [.diagnostic cause, .exit 1])
 
 def serviceClosing (state : State) (turn : Turn) : State × List Effect := Id.run do
@@ -1040,7 +1070,7 @@ def serviceClosing (state : State) (turn : Turn) : State × List Effect := Id.ru
       | .ptyWrite write => write.stage == .closePaste
       | _ => false) then return (state, [])
   let some write := closing.request turn.now |
-    return (journalCrash state { state with closing := none, status := .completed 1 } turn, [.exit 1])
+    return (journalCrash state { state with delivery := .unreserved none, status := .completed 1 } turn, [.exit 1])
   let sent := request state turn (.ptyWrite write)
   if sent.response == .processLost then
     return (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
@@ -1129,11 +1159,8 @@ def finishProcessLoss (state : State) (turn : Turn) : State :=
     processLost := true
     fenced := true
     transportStopped := false
-    notification := none
-    frozen := none
+    delivery := .unreserved none
     enter := none
-    closing := none
-    pending := none
     drainProof := none
     input := InputService.retire observed.input } turn
 
@@ -1385,11 +1412,8 @@ def shutdown (state : State) (turn : Turn) : State × List Effect :=
   let next := { state with
     queued := snapshot.val
     queueSnapshot := snapshot.property.1
-    notification := none
-    frozen := none
-    closing := none
+    delivery := .unreserved none
     enter := none
-    pending := none
     attemptEvidence := if errors.isEmpty then none else state.attemptEvidence
     input := InputService.retire state.input
     status := .completed status }
@@ -1401,10 +1425,7 @@ def restartCompleted (state : State) (scenario : Scenario) : State :=
     status := .running
     fenced := false
     transportStopped := false
-    notification := none
-    pending := none
-    frozen := none
-    closing := none
+    delivery := .unreserved none
     awaiting := []
     occupied := none
     enter := none
@@ -1443,10 +1464,7 @@ def reopen (state : State) (turn : Turn) : State × List Effect := Id.run do
       queued
       queueSnapshot := snapshot
       status := .completed 1
-      notification := none
-      closing := none
-      frozen := none
-      pending := none }
+      delivery := .unreserved none }
     let old := journal state old turn .retire rowEffect
     let next := { old with
       scenario
@@ -1570,7 +1588,7 @@ def ordinaryOwns (state : State) : Bool :=
     Housekeeping.dispatchBlocked state.input state.scenario.owner
 
 def State.notificationOwns (state : State) : Bool :=
-  state.notification.isSome || state.occupied.isSome || state.frozen.isSome
+  state.occupied.isSome || state.frozen.isSome
 
 def freshStageEligible (state : State) (due : Due) (released : Bool) : Bool :=
   state.occupied.isNone && state.ordinaryBarrier.isNone &&
@@ -2064,22 +2082,6 @@ theorem pending_accounting_exact (state : State) (turn : Turn) (pending : Accoun
     simpa using serviceMandatory_single_request prepared turn pending
   · simp [valid] at advanced
 
-theorem pending_accounting_evaluate (state : State) (turn : Turn) (pending : Accounting)
-    (waiting : state.pending = some pending) (regular : (entryDue state turn).regular = true)
-    (owner : turn.owner = .verified state.scenario.owner)
-    (original : pending.owner = state.scenario.owner) (live : state.fenced = false)
-    (active : state.status = .running) (running : turn.shutdown = false)
-    (transportLive : (prepareTransport state turn).1.processLost = false)
-    (inboxLive : (prepareInbox (prepareTransport state turn).1 turn).state.processLost = false)
-    (advanced : step state turn effects next) :
-    ∃ id, Effect.request id (.account pending 0) ∈ effects := by
-  obtain ⟨id, exactEffects⟩ := pending_accounting_exact state turn pending waiting regular owner
-    original live active running transportLive inboxLive advanced
-  have selected : Effect.request id (.account pending 0) ∈ effects.filter isZeroWaitAccounting := by
-    rw [exactEffects]
-    exact List.mem_cons_self
-  exact ⟨id, (List.mem_filter.mp selected).1⟩
-
 def run (state : State) : List Turn → Except String (State × List Effect)
   | [] => .ok (state, [])
   | turn :: turns => do
@@ -2089,6 +2091,31 @@ def run (state : State) : List Turn → Except String (State × List Effect)
 
 def Trace (state : State) (turns : List Turn) (effects : List Effect) (next : State) : Prop :=
   run state turns = .ok (next, effects)
+
+theorem Trace.cons_cases (following : Trace start (turn :: turns) effects last) :
+    ∃ next emitted rest, step start turn emitted next ∧
+      Trace next turns rest last ∧ effects = emitted ++ rest := by
+  unfold Trace run at following
+  cases advanced : evaluate start turn with
+  | error cause =>
+    rw [advanced] at following
+    cases following
+  | ok outcome =>
+    obtain ⟨next, emitted⟩ := outcome
+    rw [advanced] at following
+    change (do
+      let (finish, rest) ← run next turns
+      pure (finish, emitted ++ rest)) = .ok (last, effects) at following
+    cases remaining : run next turns with
+    | error cause =>
+      rw [remaining] at following
+      cases following
+    | ok outcome =>
+      obtain ⟨finish, rest⟩ := outcome
+      rw [remaining] at following
+      have equal : (finish, emitted ++ rest) = (last, effects) := Except.ok.inj following
+      cases equal
+      exact ⟨next, emitted, rest, advanced, remaining, rfl⟩
 
 inductive Reachable : List Turn → List Effect → State → Prop where
   | initial (created : create scenario = .ok state) : Reachable [] [] state
@@ -2104,27 +2131,8 @@ theorem Reachable.extend_trace (previous : Reachable before priorEffects start)
     cases one
     simpa using previous
   | cons turn turns ih =>
-    unfold Trace run at following
-    cases advanced : evaluate start turn with
-    | error cause =>
-      rw [advanced] at following
-      cases following
-    | ok pair =>
-      obtain ⟨next, emitted⟩ := pair
-      rw [advanced] at following
-      change (do
-        let (finish, rest) ← run next turns
-        pure (finish, emitted ++ rest)) = .ok (last, effects) at following
-      cases remaining : run next turns with
-      | error cause =>
-        rw [remaining] at following
-        cases following
-      | ok pair =>
-        obtain ⟨finish, rest⟩ := pair
-        rw [remaining] at following
-        have equal : (finish, emitted ++ rest) = (last, effects) := Except.ok.inj following
-        cases equal
-        simpa [List.append_assoc] using ih (.extend previous advanced) remaining
+    obtain ⟨_, _, _, advanced, remaining, rfl⟩ := following.cons_cases
+    simpa [List.append_assoc] using ih (.extend previous advanced) remaining
 
 def Start (scenario : Scenario) (before after : State) (effects : List Effect) : Prop :=
   (before.scenario = scenario ∧ after = before ∧ effects = []) ∨
@@ -2303,7 +2311,7 @@ attribute [spec_entry] State Observation create entryAdmissible correlatedRespon
   MessageMicrostep State.messagePhase canReopen accountingRequest accountingRequest_completed applyAccounting
   beginDirectorStatus finishDirectorStatus finishPrepared ordinaryRequestTurn serviceHousekeeping
   deliveryCapability
-  servicePending pending_accounting_due entryDue pending_accounting_evaluate isZeroWaitAccounting
+  servicePending pending_accounting_due entryDue isZeroWaitAccounting
   serviceMandatory_single_request pending_accounting_exact
   evaluate step run Trace Reachable Reachable.extend_trace
   Start step_exists check Accepts Witness.pendingAccounting

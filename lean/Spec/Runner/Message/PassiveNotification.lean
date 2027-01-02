@@ -7,15 +7,15 @@ variable {recipient : Int} {state : State} {turn : Turn} {active : Notification}
 
 private theorem fenced_passive (safe : Passive recipient state) :
     Passive recipient (fence state owner).1 :=
-  ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], safe.rows, safe.valid⟩
+  unreserved_passive safe state.closing
 
 private theorem note_passive {next : Notification}
     (safe : Passive recipient state) (different : next.reservation.recipient ≠ recipient) :
-    Passive recipient { state with notification := some next } := by
-  refine ⟨safe.active, safe.pending, ?_, safe.frozen, safe.rows, safe.valid⟩
-  intro supplied found
-  cases found
-  exact different
+    Passive recipient { state with delivery := .writing next } := by
+  refine ⟨safe.active, ?_, safe.rows, safe.valid, safe.entries⟩
+  · intro supplied found
+    cases found
+    exact different
 
 theorem stopNotification_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
@@ -24,12 +24,12 @@ theorem stopNotification_passive (safe : Passive recipient state)
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   by_cases retired : (!state.owns turn || turn.shutdown) = true
   · rw [ite_eq_left retired]
-    exact journal_passive (fenced_passive safe) rfl
+    exact journal_passive (fenced_passive safe) rfl rfl
   rw [ite_eq_right retired]
   by_cases missing : ((unknown || active.effective) &&
       (if unknown || active.effective then active.attemptedAt else none).isNone) = true
   · rw [ite_eq_left missing]
-    exact journal_passive (fenced_passive safe) rfl
+    exact journal_passive (fenced_passive safe) rfl rfl
   rw [ite_eq_right missing]
   let attempt := if unknown || active.effective then active.attemptedAt else none
   let planned := match attempt with
@@ -41,7 +41,7 @@ theorem stopNotification_passive (safe : Passive recipient state)
   change Passive recipient (if sent.response == Response.processLost then
     (_ : State × List Effect) else _).1
   split
-  · exact journal_passive (fenced_passive (state := sent.state) safe) rfl
+  · exact journal_passive (fenced_passive (state := sent.state) safe) rfl rfl
   have storedOther {queued : List Storage.MessageRow} (stored : planned.2 = .ok queued) :
       queued.filter (·.recipient == recipient) = passiveRows recipient state.messages := by
     rw [← safe.rows]
@@ -63,13 +63,13 @@ theorem stopNotification_passive (safe : Passive recipient state)
     · exact valid
   have finish (next : State) (effects : List Effect) (valid : Passive recipient next) :
       Passive recipient (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({ next with closing }, sent.effect :: effects)
+        | .ok closing => ({ next with delivery := .unreserved closing }, sent.effect :: effects)
         | .error cause => (journalCrash next { next with status := .completed 1 } turn,
             sent.effect :: effects ++ [Effect.diagnostic cause, Effect.exit 1])).1 := by
     split
-    · exact valid
+    · exact unreserved_passive valid _
     · exact crash_passive (before := next) (after := { next with status := .completed 1 })
-        (turn := turn) (same := rfl) valid
+        (turn := turn) (same := rfl) valid rfl
   apply finish
   apply occupied
   apply journal_passive
@@ -77,8 +77,7 @@ theorem stopNotification_passive (safe : Passive recipient state)
     · rename_i queued stored
       have rows := storedOther stored
       repeat' first
-        | exact ⟨safe.active, safe.pending, by simp, by simp, rows, safe.valid⟩
-        | exact ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], rows, safe.valid⟩
+        | exact ⟨safe.active, by simp [fence, State.frozen, DeliveryState.frozen], rows, safe.valid, safe.entries⟩
         | exact fenced_passive (owner := state.scenario.owner) safe
         | split
     · exact fenced_passive (owner := state.scenario.owner) safe
@@ -86,6 +85,7 @@ theorem stopNotification_passive (safe : Passive recipient state)
       | some stamp => .interrupt active.reservation stamp _
       | none => .release active.reservation _) = none
     cases attempt <;> rfl
+  · repeat' first | rfl | split
 
 theorem resolveNotificationWrite_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
@@ -93,11 +93,12 @@ theorem resolveNotificationWrite_passive (safe : Passive recipient state)
   unfold resolveNotificationWrite
   have written (next : Notification) (same : next.reservation = active.reservation) :
       Passive recipient (journal state
-        { (recordWrite state requestId write result).1 with notification := some next }
+        { (recordWrite state requestId write result).1 with delivery := .writing next }
         turn (.write (recordWrite state requestId write result).2)) := by
     apply journal_passive
     · apply note_passive safe
       rwa [same]
+    · rfl
     · rfl
   split
   · rename_i next advanced
@@ -115,7 +116,7 @@ theorem advanceNotification_passive (safe : Passive recipient state)
     (different : active.reservation.recipient ≠ recipient) :
     Passive recipient (advanceNotification state turn active echoChecked).1 := by
   apply advanceNotification_preserves state turn active echoChecked (Passive recipient) safe
-  · exact journal_passive (fenced_passive safe) rfl
+  · exact journal_passive (fenced_passive safe) rfl rfl
   · exact stopNotification_passive safe different
   · intro stamped write preview reservation _ _ evidence sent
     have other : stamped.reservation.recipient ≠ recipient := by rwa [reservation]
@@ -153,7 +154,7 @@ theorem startNotification_passive (safe : Passive recipient state) :
           let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
           let frozen : FrozenNotification := ⟨reservation, plan⟩
           have different : reservation.recipient ≠ recipient := by
-            simpa only [reservation, rowRecipient] using safe.active
+            simpa only [reservation, rowRecipient, State.recipientKey] using safe.active
           split
           · exact safe
           · rename_i queued committed
@@ -165,13 +166,15 @@ theorem startNotification_passive (safe : Passive recipient state) :
               · split
                 · apply startLiteral_passive _ different
                   apply journal_passive
-                  · refine ⟨safe.active, safe.pending, safe.notification, ?_, rows, safe.valid⟩
+                  · refine ⟨safe.active, ?_, rows, safe.valid, safe.entries⟩
                     intro available selected
                     cases selected
                     exact different
                   · rfl
+                  · rfl
                 · apply journal_passive
-                  · exact ⟨safe.active, by simp [fence], by simp [fence], by simp [fence], rows, safe.valid⟩
+                  · exact ⟨safe.active, by simp [fence, State.frozen, DeliveryState.frozen], rows, safe.valid, safe.entries⟩
+                  · rfl
                   · rfl
               · exact safe
             · exact safe

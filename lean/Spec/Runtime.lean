@@ -1139,13 +1139,61 @@ private def applyTurn (scenario : Scenario) (state : State) (turn : Turn) :
   | .done _, _ => throw "runtime invocation already completed"
   | _, _ => throw "turn is not admissible in the runtime phase"
 
+private def creationEffectAllowed (phase : Phase) : Effect → Bool
+  | .writeDescriptor .. => phaseIs .reserved
+  | .spawnPane .. => phaseIs .descriptorWritten
+  | .publishPlacement .. => phaseIs .prepared
+  | .spawnChild argv cwd environment =>
+    match phase with
+    | .creating pending =>
+      pending.phase == .startSent && pending.pane.isSome && pending.startBytes.isSome &&
+        pending.childSpec == some (argv, cwd, environment)
+    | _ => false
+  | .recordRunning .. => phaseIs .childSpawned
+  | _ => true
+where
+  phaseIs (expected : Lifecycle.CreationPhase) : Bool :=
+    match phase with
+    | .creating pending => pending.phase == expected
+    | _ => false
+
 def step (scenario : Scenario) (previous : State) (turn : Turn) :
     Except String (State × List Effect) :=
   match previous.phase with
   | .done _ => .error "runtime invocation already completed"
   | _ => do
     let state ← monotonic previous turn
-    applyTurn scenario state turn
+    let (after, effects) ← applyTurn scenario state turn
+    if effects.all (creationEffectAllowed previous.phase) then return (after, effects)
+    throw "creation effect does not match the current handshake phase"
+
+@[spec_entry] theorem spawnChildRequiresStart
+    {scenario : Scenario} {before after : State} {turn : Turn} {effects : List Effect}
+    {argv : List String} {cwd : String} {environment : List (String × String)}
+    (accepted : step scenario before turn = .ok (after, effects))
+    (spawned : Effect.spawnChild argv cwd environment ∈ effects) :
+    ∃ pending : CreationState, before.phase = .creating pending ∧ pending.phase = .startSent ∧
+      pending.pane.isSome = true ∧ pending.startBytes.isSome = true ∧
+      pending.childSpec = some (argv, cwd, environment) := by
+  have allowed : effects.all (creationEffectAllowed before.phase) = true := by
+    unfold step at accepted
+    split at accepted
+    · contradiction
+    · cases clock : monotonic before turn with
+      | error => simp [clock, bind, Except.bind] at accepted
+      | ok state =>
+        cases applied : applyTurn scenario state turn with
+        | error => simp [clock, applied, bind, Except.bind] at accepted
+        | ok pair =>
+          obtain ⟨next, emitted⟩ := pair
+          simp only [clock, applied, bind, Except.bind] at accepted
+          split at accepted
+          · cases accepted
+            assumption
+          · contradiction
+  have valid := List.all_eq_true.mp allowed _ spawned
+  cases h : before.phase <;> simp [creationEffectAllowed, h] at valid
+  exact ⟨_, rfl, valid.1.1.1, valid.1.1.2, valid.1.2, valid.2⟩
 
 def run (scenario : Scenario) (state : State) :
     List Turn → Except String (State × List Effect)

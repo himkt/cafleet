@@ -401,6 +401,58 @@ private def splitTarget (window : Layout.Window) (side : Layout.Side) : Except S
   | .right, [pane] => return .column window.windowId pane true
   | _, _ => throw "opening a right column requires a sole left pane"
 
+def finishPlacement (fleet : Int) (server : Server) (director : Context)
+    (lastOrdinal : Nat) (planning : List (ManagedWindow × Except String Layout.Window)) :
+    Except String SlotPlacement := do
+  match Layout.chooseSlot fleet lastOrdinal server.kind (planning.map Prod.snd) with
+  | .error (.windowRead cause) => throw cause
+  | .error .missingDirector => throw "fleet layout is missing its Director window"
+  | .error (.invalidOrdinal _ n) => throw s!"fleet layout encountered an invalid window ordinal {n}"
+  | .error (.staleLastOrdinal stored observed) =>
+    throw s!"fleet layout observed window ordinal {observed} beyond stored ordinal {stored}"
+  | .ok (.newWindow ordinal name _) =>
+    return ⟨ordinal, name, .newWindow director.session name, some lastOrdinal, none, .left⟩
+  | .ok (.existing window side) =>
+    let managed ← orError (planning.find? (fun entry => entry.1.ordinal == window.ordinal))
+      "selected window has no registered placement"
+    return ⟨window.ordinal, window.windowName, ← splitTarget window side, none, some managed.1, side⟩
+
+theorem finishPlacement_fresh
+    (placed : finishPlacement fleet server director lastOrdinal planning = .ok placement)
+    (advances : placement.advanceFrom.isSome = true) :
+    placement.advanceFrom = some lastOrdinal ∧ placement.ordinal = lastOrdinal + 1 ∧
+      ∀ window, Except.ok window ∈ planning.map Prod.snd → window.ordinal < placement.ordinal := by
+  unfold finishPlacement at placed
+  split at placed
+  next cause readError => cases placed
+  next missing => cases placed
+  next expected observed invalid => cases placed
+  next stored observed stale => cases placed
+  next ordinal name side selected =>
+    cases placed
+    exact ⟨rfl, Layout.chooseSlot_fresh selected⟩
+  next window side selected =>
+    clear selected
+    cases found : (orError (planning.find? fun entry => entry.1.ordinal == window.ordinal)
+        "selected window has no registered placement") with
+    | error cause =>
+      rw [found] at placed
+      cases placed
+    | ok managed =>
+      rw [found] at placed
+      change (do
+        let target ← splitTarget window side
+        pure (SlotPlacement.mk window.ordinal window.windowName target none (some managed.1) side)) =
+          .ok placement at placed
+      cases target : splitTarget window side with
+      | error cause =>
+        rw [target] at placed
+        cases placed
+      | ok picked =>
+        rw [target] at placed
+        cases placed
+        cases advances
+
 def choosePlacement (fleet : Int) (server : Server) (director : Context) (directorName : String)
     (lastOrdinal : Nat) (residents : List Resident)
     (readLayout : String → List String → Except String LiveLayout)
@@ -428,16 +480,7 @@ def choosePlacement (fleet : Int) (server : Server) (director : Context) (direct
         checkContext window pane (← readContext pane)
       windowLayout server.kind window (← readLayout window.id ids)
     return (window, contents.mapError (windowError window))
-  match Layout.chooseSlot fleet lastOrdinal server.kind (planning.map Prod.snd) with
-  | .error (.windowRead cause) => throw cause
-  | .error .missingDirector => throw "fleet layout is missing its Director window"
-  | .error (.invalidOrdinal _ n) => throw s!"fleet layout encountered an invalid window ordinal {n}"
-  | .ok (.newWindow ordinal name _) =>
-    return ⟨ordinal, name, .newWindow director.session name, some lastOrdinal, none, .left⟩
-  | .ok (.existing window side) =>
-    let managed ← orError (planning.find? (fun entry => entry.1.ordinal == window.ordinal))
-      "selected window has no registered placement"
-    return ⟨window.ordinal, window.windowName, ← splitTarget window side, none, some managed.1, side⟩
+  finishPlacement fleet server director lastOrdinal planning
 
 def tmuxCreateArgs (server : Server) (target : PaneTarget) (cwd : String)
     (command : List String) : Except String (List String) := do
@@ -522,7 +565,8 @@ attribute [spec_entry] recorded detect Server.argv Error.render interpret physic
   quoted paneContextArgs paneProcessArgs tmuxContext tmuxPanePid windowNameArgs
   tmuxWindowName tmuxSocketFromEnv
   tmuxDiscoveryArgv tmuxSocketReply shellCommand captureArgs captureWindow parseKeys keyArgs
-  keyTargetArgs checkTmuxKeyTarget checkKeyAck closeArgs tmuxPaneGone windowLayout choosePlacement
+  keyTargetArgs checkTmuxKeyTarget checkKeyAck closeArgs tmuxPaneGone windowLayout
+  finishPlacement finishPlacement_fresh choosePlacement
   tmuxCreateArgs tmuxCreated paneName namePaneArgs tmuxListPanes tmuxLayout tmuxEqualize creationError ownedRunError
 
 namespace Herdr

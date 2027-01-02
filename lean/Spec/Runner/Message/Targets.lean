@@ -36,21 +36,11 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   have reserved (reservation : Queue.Reservation) :
       At key (request state turn (.reserve state.scenario.owner reservation)).state := requestLocal safe trivial
-  have fenced (reservation : Queue.Reservation) :
-      At key (fence (request state turn (.reserve state.scenario.owner reservation)).state state.scenario.owner).1 :=
-    fenceLocal (state := (request state turn (.reserve state.scenario.owner reservation)).state)
-      (owner := state.scenario.owner) (reserved reservation)
-  have installed (reservation : Queue.Reservation) (plan : NotificationPlan)
-      (matching : reservation.recipient = key.recipient) :
+  have installed (reservation : Queue.Reservation) (plan : NotificationPlan) :
       At key {(request state turn (.reserve state.scenario.owner reservation)).state with
-        frozen := some ⟨reservation, plan⟩} := by
-    have prior := reserved reservation
-    refine ⟨prior.awaiting, prior.closing, prior.notification, prior.enter, prior.occupied,
-      prior.writes, ?_⟩
-    intro current present
-    have same := Option.some.inj present
-    subst current
-    exact matching
+        delivery := .reserved ⟨reservation, plan⟩} :=
+    ⟨(reserved reservation).awaiting, (by intro _ impossible; cases impossible),
+      (by intro _ impossible; cases impossible), safe.enter, safe.occupied, safe.writes⟩
   have database := congrArg RecipientKey.database recipient
   split
   · exact safe
@@ -71,11 +61,11 @@ private theorem startLocal (safe : At key state) (recipient : state.recipientKey
           | exact reserved _
           | (apply startLiteralLocal
              · apply journalLocal
-               exact installed _ _ rowKey
+               exact installed _ _
              · exact database
              · exact rowKey)
           | (apply journalLocal
-             exact fenced _)
+             exact fenceLocal (installed _ _))
           | split
       · exact safe
     · exact safe
@@ -121,7 +111,7 @@ private theorem shutdownLocal (safe : At key state) : At key (shutdown state tur
   split
   · exact finishProcessLossLocal prior
   repeat' first
-    | (refine ⟨prior.awaiting, ?_, ?_, ?_, prior.occupied, prior.writes, ?_⟩ <;>
+    | (refine ⟨prior.awaiting, ?_, ?_, ?_, prior.occupied, prior.writes⟩ <;>
        intro _ impossible <;> cases impossible)
     | split
 
@@ -155,15 +145,10 @@ theorem Reachable.message_targets (history : Reachable turns effects state) :
   | initial created => exact Message.Targets.createdLocal created
   | @extend priorTurns priorEffects before turn emitted after prior advanced ih =>
     have key := step_recipientKey advanced
-    by_cases allowed : admissible before turn = true
-    · have success : (Except.ok (service before turn) : Except String (State × List Effect)) =
-          .ok (after, emitted) := by
-        simpa only [step, evaluate, allowed, ite_true] using advanced
-      have target : (service before turn).1 = after := congrArg Prod.fst (Except.ok.inj success)
-      have admitted : entryAdmissible before turn = true := (Bool.and_eq_true_iff.mp allowed).1
-      have localTargets := Message.Targets.serviceLocal ih admitted
-      simpa only [target, ← key] using localTargets
-    · simp [step, evaluate, allowed] at advanced
+    obtain ⟨allowed, advanced⟩ := step_service_eq advanced
+    have target : (service before turn).1 = after := congrArg Prod.fst advanced
+    have admitted := (Bool.and_eq_true_iff.mp allowed).1
+    simpa only [target, ← key] using Message.Targets.serviceLocal ih admitted
 
 theorem Reachable.message_writes_recipient (history : Reachable turns effects state) :
     ∀ record ∈ state.writes, ∀ notificationDestination, record.request.target = .message notificationDestination →

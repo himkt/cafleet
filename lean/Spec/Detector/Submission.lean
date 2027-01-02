@@ -84,7 +84,7 @@ def needsPasteClose (framing : Framing) (operationPrefixBytes literalBytes writt
 
 inductive Retention where
   | clear | draft | retainedLiteral | trailingNewline | possiblePartial | unreadable
-  deriving BEq, Repr
+  deriving BEq, DecidableEq, Repr
 
 structure VerificationSample where
   acquiredAt : Nat
@@ -114,15 +114,52 @@ def verifySubmission (cutoff : Nat) (state : Verification) (sample : Verificatio
   else if sample.bare && !sample.blocking then corroborateBare state.clearedAt sample.evaluatedAt
   else {}
 
-theorem submit_at_reserve (now : Nat) : maySubmit now (now + 2250) true = true := by
-  simp [maySubmit, verificationMs, stageMarginMs]
+theorem maySubmit_exact (now expiry : Nat) (exact : Bool) :
+    maySubmit now expiry exact = true ↔ exact = true ∧ now + 2250 ≤ expiry := by
+  have margin : now + 2250 ≤ expiry → now < expiry := by omega
+  simp [maySubmit, verificationMs, stageMarginMs, decide_eq_true_eq]
+  exact ⟨fun h => ⟨h.1.2, of_decide_eq_true h.2⟩,
+    fun h => ⟨⟨margin h.2, h.1⟩, decide_eq_true h.2⟩⟩
 
-theorem submit_below_reserve (now expiry : Nat) (short : expiry < now + 2250) :
-    maySubmit now expiry true = false := by
-  have insufficient : ¬ now + 2000 + 250 ≤ expiry := by omega
-  simp [maySubmit, verificationMs, stageMarginMs, insufficient]
+theorem verifySubmission_fresh (cutoff : Nat) (state : Verification) (sample : VerificationSample)
+    (pending : state.accepted = false) :
+    (verifySubmission cutoff state sample).accepted = true ↔
+      sample.healthy = true ∧ sample.afterSubmitOutput = true ∧
+        sample.acquiredAt ≤ sample.evaluatedAt ∧ sample.evaluatedAt < cutoff ∧
+        sample.retention = .clear ∧
+        (sample.newMeasuredInteraction = true ∨ sample.blocking = false ∧
+          (sample.suggestion = true ∨ sample.bare = true ∧
+            ∃ first, state.clearedAt = some first ∧ first + 50 ≤ sample.evaluatedAt)) := by
+  have notClear : (sample.retention != .clear) = true ↔ sample.retention ≠ .clear := by
+    cases sample.retention <;> decide
+  have threshold : sample.acquiredAt ≤ sample.evaluatedAt → sample.evaluatedAt < cutoff →
+      sample.acquiredAt < cutoff := by omega
+  have bare : (corroborateBare state.clearedAt sample.evaluatedAt).accepted = true ↔
+      ∃ first, state.clearedAt = some first ∧ first + 50 ≤ sample.evaluatedAt := by
+    cases state.clearedAt <;> simp [corroborateBare]
+  simp only [verifySubmission, pending, Bool.false_eq_true, ↓reduceIte]
+  split <;> rename_i invalid
+  · simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, notClear] at invalid
+    simp only [Bool.false_eq_true, false_iff]
+    rintro ⟨healthy, output, acquired, before, clear, _⟩
+    simp [healthy, output, Nat.not_lt.mpr acquired, Nat.not_le.mpr before,
+      Nat.not_le.mpr (threshold acquired before), clear] at invalid
+  · simp only [Bool.or_eq_true, Bool.not_eq_true', decide_eq_true_eq, notClear, not_or,
+      Bool.not_eq_false, Nat.not_lt, Nat.not_le, Decidable.not_not] at invalid
+    obtain ⟨⟨⟨⟨⟨healthy, output⟩, acquired⟩, before⟩, _⟩, clear⟩ := invalid
+    simp only [healthy, output, acquired, before, clear, true_and]
+    split <;> rename_i immediate
+    · simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at immediate
+      grind
+    · simp only [Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true'] at immediate
+      split <;> rename_i empty
+      · simp only [Bool.and_eq_true, Bool.not_eq_true'] at empty
+        rw [bare]
+        grind
+      · simp only [Bool.and_eq_true, Bool.not_eq_true'] at empty
+        grind
 
 attribute [spec_entry] selectStages explicitFit notificationFitFor notificationFit maySubmit literalCutoff needsPasteClose
-  verifySubmission submit_at_reserve submit_below_reserve
+  verifySubmission maySubmit_exact verifySubmission_fresh
 
 end Detector

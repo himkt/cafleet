@@ -86,11 +86,17 @@ inductive SlotChoice where
 inductive SlotError (error : Type) where
   | missingDirector
   | invalidOrdinal (expectedAfter : Option Nat) (observed : Nat)
+  | staleLastOrdinal (stored observed : Nat)
   | windowRead (cause : error)
   deriving DecidableEq, Repr
 
 def fleetWindowName (fleetId : Int) (ordinal : Nat) : String :=
   s!"cafleet-{fleetId}-{ordinal}"
+
+private def follows (previous : Option Nat) (ordinal : Nat) : Bool :=
+  match previous with
+  | none => ordinal == 0
+  | some prior => prior < ordinal
 
 def chooseSlot (fleetId : Int) (lastWindowOrdinal : Nat) (multiplexer : Multiplexer)
     (windows : List (Except error Window)) :
@@ -99,29 +105,80 @@ def chooseSlot (fleetId : Int) (lastWindowOrdinal : Nat) (multiplexer : Multiple
   | [] => .error .missingDirector
   | _ :: _ => scan none none windows
 where
-  scan (previous : Option Nat) (choice : Option SlotChoice) :
+  scan (previous : Option Nat) (choice : Option (Window × Side)) :
       List (Except error Window) → Except (SlotError error) SlotChoice
     | [] =>
-        let ordinal := lastWindowOrdinal + 1
-        .ok (choice.getD (.newWindow ordinal (fleetWindowName fleetId ordinal) .left))
+        match choice with
+        | some (window, side) => .ok (.existing window side)
+        | none =>
+          let observed := previous.getD 0
+          if observed ≤ lastWindowOrdinal then
+            let ordinal := lastWindowOrdinal + 1
+            .ok (.newWindow ordinal (fleetWindowName fleetId ordinal) .left)
+          else .error (.staleLastOrdinal lastWindowOrdinal observed)
     | .error cause :: _ => .error (.windowRead cause)
     | .ok window :: remaining =>
-        let ordered := match previous with
-          | none => window.ordinal == 0
-          | some ordinal => ordinal < window.ordinal
-        if ordered then
-          let selected := choice.orElse fun _ => (chooseSide multiplexer window).map (.existing window)
+        if follows previous window.ordinal then
+          let selected := choice.orElse fun _ => (chooseSide multiplexer window).map (window, ·)
           scan (some window.ordinal) selected remaining
         else
           .error (.invalidOrdinal previous window.ordinal)
 
+private theorem scan_fresh
+    (selected : chooseSlot.scan fleetId lastWindowOrdinal multiplexer previous choice windows =
+      .ok (.newWindow ordinal name side)) :
+    ordinal = lastWindowOrdinal + 1 ∧ previous.getD 0 < ordinal ∧
+      ∀ window, Except.ok window ∈ windows → window.ordinal < ordinal := by
+  induction windows generalizing previous choice with
+  | nil =>
+    cases choice with
+    | some chosen => cases chosen; cases selected
+    | none =>
+      simp only [chooseSlot.scan] at selected
+      split at selected
+      · rename_i latest
+        simp at selected
+        obtain ⟨rfl, _, _⟩ := selected
+        exact ⟨rfl, Nat.lt_succ_of_le latest, by simp⟩
+      · cases selected
+  | cons head tail ih =>
+    cases head with
+    | error cause => simp [chooseSlot.scan] at selected
+    | ok current =>
+      simp only [chooseSlot.scan] at selected
+      split at selected
+      · rename_i ordered
+        obtain ⟨last, below, rest⟩ := ih selected
+        have monotone : previous.getD 0 ≤ current.ordinal := by
+          cases previous with
+          | none => exact Nat.zero_le _
+          | some prior => exact Nat.le_of_lt (by simpa [follows] using ordered)
+        exact ⟨last, Nat.lt_of_le_of_lt monotone below, fun window present => by
+          rcases List.mem_cons.mp present with same | later
+          · cases Except.ok.inj same
+            exact below
+          · exact rest window later⟩
+      · cases selected
+
+theorem chooseSlot_fresh
+    (selected : chooseSlot fleetId lastWindowOrdinal multiplexer windows =
+      .ok (.newWindow ordinal name side)) :
+    ordinal = lastWindowOrdinal + 1 ∧
+      ∀ window, Except.ok window ∈ windows → window.ordinal < ordinal := by
+  cases windows with
+  | nil => cases selected
+  | cons head tail =>
+    obtain ⟨last, _, windows⟩ := scan_fresh selected
+    exact ⟨last, windows⟩
+
 attribute [spec_entry] fits admits canAdmit canAdmit_iff admission firstOverflow fullColumn
-  editorRows slotRows composerFitsBudget eligibleSides chooseSide fleetWindowName chooseSlot
+  editorRows slotRows composerFitsBudget eligibleSides chooseSide fleetWindowName chooseSlot chooseSlot_fresh
 
 #print axioms canAdmit_iff
 #print axioms admission
 #print axioms firstOverflow
 #print axioms fullColumn
 #print axioms composerFitsBudget
+#print axioms chooseSlot_fresh
 
 end Layout

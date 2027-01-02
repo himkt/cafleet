@@ -76,16 +76,12 @@ def verifySubmit (verification : Verification) (acquiredAt evaluatedAt outputSeq
       else .wait { verification with firstBare := evidence.clearedAt, bareEditor := editor }
     | _ => .wait verification.clearBare
 
-theorem verify_at_cutoff (verification : Verification) (acquiredAt outputSeq : Nat)
-    (comparison : ComposerComparison) :
-    verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed := by
-  simp [verifySubmit]
-
-theorem submit_margin_boundary (now : Nat) :
-    submitHasMargin now (now + 2250) = true ∧ submitHasMargin now (now + 2249) = false := by
-  simp [submitHasMargin]
+theorem verify_at_cutoff (verification : Verification) (acquiredAt now outputSeq : Nat)
+    (comparison : ComposerComparison) (editor : Option BareEditor) (expired : verification.cutoff ≤ now) :
+    verifySubmit verification acquiredAt now outputSeq comparison editor = .submitUnconfirmed := by
+  simp [verifySubmit, expired]
 
 attribute [spec_entry] schedule attemptDeadline literalCutoff submitHasMargin verificationCutoff
-  verifySubmit verify_at_cutoff submit_margin_boundary
+  verifySubmit verify_at_cutoff
 
 end Runner

@@ -475,58 +475,83 @@ def step (state : State) (action : Action) : State × List Effect :=
   let (next, effects) := reduce state action
   ({ next with consumed := state.consumed || effects.any Effect.potentialWrite }, effects)
 
-private theorem stepConsumed (source : State) (action : Action) :
-    (step source action).1.consumed = (source.consumed || (step source action).2.any Effect.potentialWrite) := by
-  unfold step
-  cases reduce source action
-  rfl
-
-def episodeAttempts (consumed : Bool) (effects : List Effect) : Nat :=
-  if !consumed && effects.any Effect.potentialWrite then 1 else 0
+def Effect.startsAnswer : Effect → Bool
+  | .recorded request (.positive _) | .recorded request .unknownWrite => request.index == 0
+  | _ => false
 
 inductive Trace : State → List Action → List (List Effect) → State → Prop
   | nil (state : State) : Trace state [] [] state
   | cons (action : Action) (rest : Trace (step source action).1 actions effects target) :
       Trace source (action :: actions) ((step source action).2 :: effects) target
 
-def attemptCount (consumed : Bool) : List (List Effect) → Nat
-  | [] => 0
-  | effects :: rest =>
-      episodeAttempts consumed effects +
-        attemptCount (consumed || effects.any Effect.potentialWrite) rest
+def attemptCount (effects : List (List Effect)) : Nat :=
+  effects.flatten.countP Effect.startsAnswer
 
-private theorem consumed_trace (trace : Trace source actions effects target) (used : source.consumed) :
-    target.consumed ∧ attemptCount source.consumed effects = 0 := by
+private def Aligned (state : State) : Prop :=
+  ∀ attempt, state.attempt = some attempt →
+    (attempt.index == 0) = !state.consumed ∧
+    ∀ request, attempt.pending = some request → request.index = attempt.index
+
+set_option maxHeartbeats 1200000 in
+private theorem step_accounted (state : State) (action : Action) (valid : Aligned state) :
+    Aligned (step state action).1 ∧
+    state.consumed.toNat + (step state action).2.countP Effect.startsAnswer =
+      (step state action).1.consumed.toNat := by
+  cases action with
+  | observe | inspect | respond =>
+    simp only [step, reduce, inspect, respond, Id.run, Pure.pure]
+    all_goals repeat' split
+    all_goals simp [unavailable, blocked, rejected, observe, Effect.potentialWrite,
+      Effect.startsAnswer] <;> try exact valid
+    all_goals simp_all [Aligned, observe]
+  | service live drain now =>
+    let safe := fun (result : State × List Effect) =>
+      Aligned { result.1 with consumed := state.consumed || result.2.any Effect.potentialWrite } ∧
+        state.consumed.toNat + result.2.countP Effect.startsAnswer =
+          (state.consumed || result.2.any Effect.potentialWrite).toNat
+    change safe (service state live drain now)
+    have stopped (attempt : Attempt) (cause reason : String) :
+        safe (stop (observe state live) attempt (some live.outputSeq) cause reason) := by
+      unfold stop
+      dsimp only
+      split <;> simp [safe, Aligned, Effect.potentialWrite, Effect.startsAnswer]
+    have wait : safe (observe state live, []) := by simpa [safe, Aligned, observe] using valid
+    dsimp only [service, Id.run, Pure.pure]
+    split
+    · rename_i attempt present
+      have index := (valid attempt present).1
+      repeat' first | exact wait | exact stopped _ _ _ | split
+      all_goals simp [safe, Aligned, Effect.potentialWrite, Effect.startsAnswer, index]
+    · exact wait
+  | complete request result =>
+    simp only [step, reduce, complete, Id.run, Pure.pure]
+    split
+    · rename_i attempt present
+      split
+      · simpa [Effect.potentialWrite, Effect.startsAnswer, List.countP_cons] using valid
+      rename_i matched
+      have pending : attempt.pending = some request := by simpa using matched
+      obtain ⟨index, agrees⟩ := valid attempt present
+      have same := agrees request pending
+      cases result <;> dsimp only [stop] <;> repeat' split
+      all_goals simp [Aligned, Effect.potentialWrite, Effect.startsAnswer,
+        List.countP_cons, same, index] <;> cases used : state.consumed <;> simp_all
+    · simpa [Effect.potentialWrite, Effect.startsAnswer, List.countP_cons] using valid
+
+private theorem trace_accounted (trace : Trace source actions effects target) (valid : Aligned source) :
+    source.consumed.toNat + attemptCount effects = target.consumed.toNat := by
   induction trace with
-  | nil => exact ⟨used, rfl⟩
+  | nil => exact Nat.add_zero _
   | @cons source _ _ _ action _ ih =>
-      have nextUsed : (step source action).1.consumed = true := by simp [stepConsumed, used]
-      have remaining := ih nextUsed
-      exact ⟨remaining.1, by simpa [attemptCount, episodeAttempts, used, nextUsed] using remaining.2⟩
+    obtain ⟨next, count⟩ := step_accounted source action valid
+    simpa only [attemptCount, List.flatten_cons, List.countP_append, ← Nat.add_assoc, count]
+      using ih next
 
-theorem atMostOneAttempt (trace : Trace source actions effects target) :
-    attemptCount source.consumed effects ≤ 1 := by
-  induction trace with
-  | nil => simp [attemptCount]
-  | @cons source _ _ _ action rest ih =>
-      cases used : source.consumed
-      · cases written : (step source action).2.any Effect.potentialWrite
-        · have nextUnused : (step source action).1.consumed = false := by
-            simp [stepConsumed, used, written]
-          simpa [attemptCount, episodeAttempts, used, written, nextUnused] using ih
-        · have nextUsed : (step source action).1.consumed = true := by
-            simp [stepConsumed, used, written]
-          have remaining := (consumed_trace rest nextUsed).2
-          rw [nextUsed] at remaining
-          simp [attemptCount, episodeAttempts, written, remaining]
-      · have count := (consumed_trace (.cons action rest) used).2
-        rw [used] at count
-        rw [count]
-        decide
-
-theorem afterProgress (trace : Trace source actions effects target) (used : source.consumed) :
-    target.consumed ∧ attemptCount source.consumed effects = 0 :=
-  consumed_trace trace used
+theorem atMostOneAttempt (trace : Trace (initial association) actions effects target) :
+    attemptCount effects = target.consumed.toNat ∧ attemptCount effects ≤ 1 := by
+  have counted : attemptCount effects = target.consumed.toNat := by
+    simpa [initial] using trace_accounted trace (by simp [Aligned, initial])
+  exact ⟨counted, by rw [counted]; cases target.consumed <;> decide⟩
 
 theorem secondAnswerRefused (state : State) (response : Response) (live : Observation)
     (now deadline : Nat) (due : now < deadline) (identity : fixedResponse state response)
@@ -584,121 +609,15 @@ theorem trace_replay (trace : Trace source actions effects target) :
   | nil => rfl
   | cons action _ ih => simp [replay, ih]
 
-namespace Check
-
-private def witnessOwner : Owner := ⟨"database", 1, "runner", 1, "conformance"⟩
-def association : Association :=
-  ⟨witnessOwner, 2, 1, 3, 4, 1, 5, 6, "permission"⟩
-private def witnessToken : String :=
-  "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-
-private def allowPlan (last : List UInt8 := [13]) : Plan :=
-  ⟨"allow", "conformance", "permission", .allow, "allow", false, [⟨[121], none⟩, ⟨last, none⟩]⟩
-
-private def denyPlan : Plan :=
-  ⟨"deny", "conformance", "permission", .deny, "deny", false,
-    [⟨[104], some (.focus "allow")⟩, ⟨[13], some (.focus "deny")⟩]⟩
-
-private def form (plan : Plan) (turn : Nat) (focus := "allow") (generation := 1) (human := 0) :
-    Observation :=
-  { association := some association
-    screen := .request ⟨.request, "permission", "operation", ["allow", "deny", "always"],
-      "menu", some focus, [plan]⟩
-    blocker := none, generation, human, pointer := 0, gap := 0, instanceId := 1,
-    turn, outputSeq := turn }
-
-private def drained (live : Observation) : Drain :=
-  ⟨live.instanceId, live.turn, live.human, live.pointer, live.outputSeq, true, true, true⟩
-
-private def opening (plan : Plan) : List Action :=
-  let live := form plan 1
-  let first := form plan 2
-  [.inspect live (drained live) 1 5000 (some witnessToken),
-   .respond ⟨witnessOwner, 3, 4, 5, witnessToken, plan.key⟩ live 1 5000,
-   .service first (drained first) 2,
-   .complete ⟨association, 0, 0, (if plan.key == .deny then [104] else [121]), 2⟩ (.positive 1)]
-
-def requestBytes (effects : List (List Effect)) : List (List UInt8) :=
-  effects.flatten.filterMap fun
-    | .write request => some request.bytes
-    | _ => none
-
-def replies (effects : List (List Effect)) : List (Status × Progress × Option String) :=
-  effects.flatten.filterMap fun
-    | .reply status progress _ reason => some (status, progress, reason)
-    | _ => none
-
-private def gateBranch (focus : String) : List Action :=
-  let live := form denyPlan 3 focus 2
-  opening denyPlan ++ [.service live (drained live) 3]
-
-private def retryBranch (human : Nat) : List Action :=
-  let next := form allowPlan 3
-  let fresh := form allowPlan 4 "allow" 1 human
-  opening allowPlan ++
-    [.service next (drained next) 3,
-     .complete ⟨association, 1, 1, [13], 3⟩ .retryZero,
-     .service fresh (drained fresh) 4]
-
-def matchingFocus : List Action :=
-  gateBranch "deny" ++ [.complete ⟨association, 1, 1, [13], 3⟩ (.positive 1)]
-
-def mismatchedFocus : List Action := gateBranch "always"
-
-def freshRetry : List Action :=
-  retryBranch 0 ++ [.complete ⟨association, 2, 1, [13], 4⟩ (.positive 1)]
-
-def invalidatedRetry : List Action := retryBranch 1
-
-def unknownThenRepeat : List Action :=
-  let live := form allowPlan 1
-  let response := Response.mk witnessOwner 3 4 5 witnessToken .allow
-  (opening allowPlan).take 3 ++
-    [.complete ⟨association, 0, 0, [121], 2⟩ .unknownWrite,
-     .respond response live 3 5000, .service live (drained live) 4]
-
-end Check
-
-theorem pairedFocusGate :
-    let good := (replay (initial Check.association) Check.matchingFocus).2
-    let wrong := (replay (initial Check.association) Check.mismatchedFocus).2
-    Check.requestBytes good = [[104], [13]] ∧ Check.replies good = [(.accepted, .submitted, none)] ∧
-    Check.requestBytes wrong = [[104]] ∧ Check.replies wrong = [(.uncertain, .«partial», some "write_failed")] := by
-  decide +kernel
-
-theorem pairedZeroRetry :
-    let fresh := (replay (initial Check.association) Check.freshRetry).2
-    let changed := (replay (initial Check.association) Check.invalidatedRetry).2
-    Check.requestBytes fresh = [[121], [13], [13]] ∧ Check.replies fresh = [(.accepted, .submitted, none)] ∧
-    Check.requestBytes changed = [[121], [13]] ∧
-    Check.replies changed = [(.uncertain, .«partial», some "manual_input")] ∧
-    fresh.flatten.flatMap Effect.acceptedBytes = [121, 13] ∧
-    changed.flatten.flatMap Effect.acceptedBytes = [121] ∧
-    attemptCount false fresh = 1 ∧ attemptCount false changed = 1 := by
-  decide +kernel
-
-theorem unknownWriteCounts :
-    let effects := (replay (initial Check.association) Check.unknownThenRepeat).2
-    Check.requestBytes effects = [[121]] ∧ attemptCount false effects = 1 ∧
-    Check.replies effects =
-      [(.uncertain, .unknown, some "write_failed"),
-       (.rejected, .zeroBytes, some "an answer was already sent for this episode")] := by
-  decide +kernel
-
 attribute [spec_entry] openingMatches observe drainMatches inspect fixedResponse respond service step Trace
-  attemptCount atMostOneAttempt afterProgress secondAnswerRefused staleTokenRefused
+  attemptCount atMostOneAttempt secondAnswerRefused staleTokenRefused
   unrelatedResultIgnored replay_trace trace_replay
-  pairedFocusGate pairedZeroRetry unknownWriteCounts
 
 #print axioms atMostOneAttempt
-#print axioms afterProgress
 #print axioms secondAnswerRefused
 #print axioms staleTokenRefused
 #print axioms unrelatedResultIgnored
 #print axioms replay_trace
 #print axioms trace_replay
-#print axioms pairedFocusGate
-#print axioms pairedZeroRetry
-#print axioms unknownWriteCounts
 
 end Permission

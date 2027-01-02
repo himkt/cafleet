@@ -238,11 +238,14 @@ func TestChooseSlotBalancesOverflowAndSkipsSharedWindows(t *testing.T) {
 	}
 	first := layoutTestWindow(1, 50, []string{"A"}, nil)
 	second := layoutTestWindow(3, 50, []string{"B"}, nil)
-	choice, err := ChooseSlot(3, layoutTestWindows(director, first, second), 4, "tmux")
+	choice, err := ChooseSlot(3, layoutTestWindows(director, first, second), 2, "tmux")
 	if err != nil {
 		t.Fatal(err)
 	}
 	layoutTestExisting(t, choice, first, "right")
+	first.Shared, second.Shared = true, true
+	_, err = ChooseSlot(3, layoutTestWindows(director, first, second), 2, "tmux")
+	layoutTestError(t, err, "fleet layout observed window ordinal 3 beyond stored ordinal 2")
 }
 
 func TestChooseSlotValidatesLaterObservationsAfterFindingFit(t *testing.T) {

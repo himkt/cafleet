@@ -1,4 +1,6 @@
 import Spec.Runner.Message.Dispatch
+import Spec.Runner.Message.JournalTraversal
+import Spec.Runner.Message.NotificationClearing
 
 namespace Runner
 
@@ -6,10 +8,6 @@ def State.recipientKey (state : State) : RecipientKey :=
   ⟨state.scenario.owner.database, state.scenario.recipient⟩
 
 namespace Identity
-
-theorem request_scenario (state : State) (turn : Turn) (operation : Request)
-    (preview : Option (ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)) :
-    (request state turn operation preview).state.scenario = state.scenario := rfl
 
 theorem journal_scenario (before after : State) (turn : Turn) (action : MessageAction)
     (rows : MessageRows before.queued action after.queued) :
@@ -19,40 +17,26 @@ theorem accounting_scenario (state : State) (pending : Accounting) (reply : Resp
     (applyAccounting state pending reply).1.scenario = state.scenario :=
   (applyAccounting_result state pending reply).2.2.1
 
-theorem human_scenario {state next : State} {count : Nat}
-    (written : humanWrite state count = .ok next) : next.scenario = state.scenario := by
-  unfold humanWrite at written
-  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
-      (inspectEditor state).verifiedChat <;> simp [observed] at written
-  next => contradiction
-  next outer =>
-    change Except.ok _ = Except.ok next at written
-    rw [← Except.ok.inj written]
-
-theorem drainTransport_scenario (state : State) (turn : Turn) :
-    (drainTransport state turn).1.scenario = state.scenario := by
-  unfold drainTransport
-  repeat' first | rfl | (dsimp only) | split
+private theorem ofFields {before after : State} {scenario : Scenario}
+    (fields : journalFields before = journalFields after) (same : before.scenario = scenario) :
+    after.scenario = scenario :=
+  (congrArg JournalFields.scenario fields.symm).trans same
 
 theorem serviceOrdinary_scenario (state : State) (turn : Turn) (editor : Editor.Inspection) (blocked : Bool) :
     (serviceOrdinary state turn editor blocked).1.scenario = state.scenario := by
-  unfold serviceOrdinary
-  repeat' first | rfl | (dsimp only) | split
+  exact ofFields JournalFields.ordinary rfl
 
 theorem serviceHousekeeping_scenario (state : State) (turn : Turn) :
     (serviceHousekeeping state turn).1.scenario = state.scenario := by
-  unfold serviceHousekeeping
-  repeat' first | rfl | (dsimp only) | split
+  exact ofFields JournalFields.housekeeping rfl
 
 theorem beginDirectorStatus_scenario (state : State) (turn : Turn) :
     (beginDirectorStatus state turn).1.scenario = state.scenario := by
-  unfold beginDirectorStatus
-  repeat' first | rfl | (dsimp only) | split
+  exact ofFields JournalFields.beginStatus rfl
 
 theorem finishDirectorStatus_scenario (state : State) (current : State) (turn : Turn) (ready : Bool) :
     (finishDirectorStatus state current turn ready).1.scenario = current.scenario := by
-  unfold finishDirectorStatus
-  repeat' first | rfl | (dsimp only) | split
+  exact ofFields JournalFields.finishStatus rfl
 
 theorem completeNotification_scenario (state : State) (turn : Turn) (active : Notification)
     (notificationDestination : MessageTarget) : (completeNotification state turn active notificationDestination).1.scenario = state.scenario := by
@@ -63,52 +47,9 @@ theorem completeNotification_scenario (state : State) (turn : Turn) (active : No
     rfl
   · rfl
 
-set_option maxHeartbeats 1600000 in
 theorem stopNotification_scenario (state : State) (turn : Turn) (active : Notification)
-    (unknown : Bool) : (stopNotification state turn active unknown).1.scenario = state.scenario := by
-  unfold stopNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  by_cases unowned : (!state.owns turn || turn.shutdown) = true
-  · rw [ite_eq_left unowned]
-    rfl
-  rw [ite_eq_right unowned]
-  by_cases missing : ((unknown || active.effective) &&
-      (if unknown || active.effective then active.attemptedAt else none).isNone) = true
-  · rw [ite_eq_left missing]
-    rfl
-  rw [ite_eq_right missing]
-  let attempt := if unknown || active.effective then active.attemptedAt else none
-  let planned := match attempt with
-    | some stamp => (Request.uncertain state.scenario.owner active.reservation stamp,
-        Queue.uncertain state.queued active.reservation stamp)
-    | none => (Request.release state.scenario.owner active.reservation,
-        Queue.release state.queued active.reservation)
-  by_cases lost : ((request state turn planned.1).response == .processLost) = true
-  · dsimp only [planned, attempt] at lost
-    erw [ite_eq_left lost]
-    rfl
-  dsimp only [planned, attempt] at lost
-  erw [ite_eq_right lost]
-  have finish (next : State) (effect : Effect) (recorded : List Effect)
-      (stable : next.scenario = state.scenario) :
-      (match closeInterrupted active.write turn.now unknown with
-        | .ok closing => ({next with closing}, effect :: recorded)
-        | .error cause => (journalCrash next {next with status := .completed 1} turn,
-            effect :: recorded ++ [Effect.diagnostic cause, Effect.exit 1])).1.scenario = state.scenario := by
-    split <;> exact stable
-  have occupied (next : State) (stable : next.scenario = state.scenario) :
-      (if unknown || active.effective then
-        match active.write.target with
-        | .message notificationDestination => {next with occupied := some { target := notificationDestination }, enter := none}
-        | _ => next
-        else next).scenario = state.scenario := by
-    split
-    · cases active.write.target <;> exact stable
-    · exact stable
-  apply finish
-  apply occupied
-  rw [journal_scenario]
-  repeat' first | rfl | split
+    (unknown : Bool) : (stopNotification state turn active unknown).1.scenario = state.scenario :=
+  (stop_notification_cleared state turn active unknown).1
 
 theorem resolveNotificationWrite_scenario (state : State) (turn : Turn) (active : Notification) (id : RequestId) (write : WriteRequest) (result : WriteResult) :
     (resolveNotificationWrite state turn active id write result).1.scenario = state.scenario := by
@@ -148,16 +89,6 @@ theorem serviceClosing_scenario (state : State) (turn : Turn) :
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first | rfl | rw [abandonOutstandingStep_scenario] | (rw [resolveClosing_scenario]) | (dsimp only) | split
 
-theorem forwardHuman_scenario (state : State) (turn : Turn) :
-    (forwardHuman state turn).1.scenario = state.scenario := by
-  unfold forwardHuman
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | (dsimp only) | split
-  all_goals
-    rename_i written
-    have same := human_scenario written
-    exact same
-
 theorem servicePending_scenario (state : State) (turn : Turn) (due : Due) :
     (servicePending state turn due).1.scenario = state.scenario := by
   unfold servicePending
@@ -185,8 +116,7 @@ theorem lateReply_scenario (state : State) (turn : Turn) (reply : Reply) (allow 
     rw [resolveClosing_scenario] | rw [resolveNotificationWrite_scenario] | split
   all_goals
     rename_i written
-    have same := human_scenario written
-    exact same
+    exact ofFields (JournalFields.human written) rfl
 
 theorem abandon_scenario (state : State) (turn : Turn) :
     (abandonOutstanding state turn).scenario = state.scenario :=
@@ -233,44 +163,15 @@ theorem fold_scenario {α : Type} (rows : List α) (state : State) (effects : Li
   | cons row rows ih => rw [List.foldl_cons, ih, same]
 
 theorem transport_scenario (state : State) (turn : Turn) :
-    (prepareTransport state turn).1.scenario = (reopen state turn).1.scenario := by
-  unfold prepareTransport
-  dsimp only
-  split
-  · rfl
-  rw [fold_scenario _ _ _ (fun s r => lateReply s turn r state.pending.isNone)
-    (fun s r => lateReply_scenario s turn r _)]
-  rw [fold_scenario _ _ _ (fun s r => insertMessage s turn r)
-    (fun s r => (insertMessage_journal s turn r).1)]
-  split <;> exact serviceHousekeeping_scenario _ _
-
-theorem occupied_scenario (state : State) (due : Due) (editor : Editor.Inspection) :
-    (inspectOccupied state due editor).scenario = state.scenario := by
-  unfold inspectOccupied
-  repeat' first | rfl | split
+    (prepareTransport state turn).1.scenario = (reopen state turn).1.scenario :=
+  JournalTraversal.prepareTransport (P := fun s => s.scenario = (reopen state turn).1.scenario) ofFields
+    rfl (fun same => (insertMessage_journal _ _ _).1.trans same)
+    (fun same => (lateReply_scenario _ _ _ _).trans same)
 
 theorem prepared_scenario (state : State) (turn : Turn) :
-    (prepareInbox state turn).state.scenario = state.scenario := by
-  have drained (s : State) : (drainInbox s turn).1.scenario = s.scenario := by
-    unfold drainInbox
-    split
-    · rfl
-    · exact drainTransport_scenario _ _
-  have started (s : State) : (beginInboxStatus s turn).1.scenario = s.scenario := by
-    unfold beginInboxStatus
-    split
-    · rfl
-    · exact beginDirectorStatus_scenario _ _
-  unfold prepareInbox
-  dsimp only
-  repeat' first
-    | exact serviceClosing_scenario _ _
-    | rw [occupied_scenario]
-    | rw [started]
-    | rw [drained]
-    | rw [forwardHuman_scenario]
-    | dsimp only
-    | split
+    (prepareInbox state turn).state.scenario = state.scenario :=
+  JournalTraversal.prepareInbox (P := fun s => s.scenario = state.scenario) ofFields
+    (fun same => (serviceClosing_scenario _ _).trans same) rfl
 
 theorem mandatory_scenario (prepared : PreparedInbox) (turn : Turn) (pending : Accounting) :
     (serviceMandatory prepared turn pending).1.scenario = prepared.state.scenario := by
@@ -281,17 +182,11 @@ theorem mandatory_scenario (prepared : PreparedInbox) (turn : Turn) (pending : A
 
 theorem inbox_scenario (prepared : PreparedInbox) (turn : Turn) :
     (serviceInbox prepared turn).1.scenario = prepared.state.scenario := by
-  unfold serviceInbox
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first
-    | rfl
-    | rw [serviceOrdinary_scenario]
-    | rw [servicePending_scenario]
-    | rw [serviceEnter_scenario]
-    | rw [advanceNotification_scenario]
-    | rw [startNotification_scenario]
-    | dsimp only
-    | split
+  exact JournalTraversal.serviceInbox (P := fun s => s.scenario = prepared.state.scenario) ofFields
+    (fun same => (servicePending_scenario _ _ _).trans same)
+    (fun same => (serviceEnter_scenario _ _ _ _).trans same)
+    (fun same _ => (advanceNotification_scenario _ _ _ _).trans same)
+    (fun same => (startNotification_scenario _ _ _).trans same) rfl
 
 theorem finish_scenario (before state : State) (turn : Turn) (ready : Bool) :
     (finishPrepared before state turn ready).1.scenario = state.scenario := by

@@ -1,4 +1,5 @@
 import Spec.Runner.Message.Lineage
+import Spec.Runner.Coherence
 
 open Storage (MessageRow)
 
@@ -53,11 +54,11 @@ theorem MessageLineage.journal {before after : State} {turn : Turn} {action : Me
 theorem fence_messageLineage {state : State} {owner : Lifecycle.Ownership}
     (lineage : MessageLineage state) (noLiteral : state.NoAwaitingLiteral) :
     MessageLineage (fence state owner).1 where
-  frozenValid := by simp [fence]
-  pendingOwner := by simp [fence]
-  activeTarget := by simp [fence]
-  activeEffect := by simp [fence]
-  activeProgress := by simp [fence]
+  frozenValid := fun _ found => nomatch found
+  pendingOwner := fun _ found => nomatch found
+  activeTarget := fun _ found => nomatch found
+  activeEffect := fun _ found => nomatch found
+  activeProgress := fun _ found => nomatch found
   awaitingLiteral id write notificationDestination found target stage := (noLiteral id write notificationDestination found target stage).elim
   awaitingKey := lineage.awaitingKey
   closingSeen := lineage.closingSeen
@@ -67,43 +68,6 @@ theorem fence_messageLineage {state : State} {owner : Lifecycle.Ownership}
   singleLiteral := lineage.singleLiteral
   messageWriteOrder := lineage.messageWriteOrder
 
-theorem requestAccount_messageLineage {state : State} {turn : Turn} {pending : Accounting} {budget : Nat}
-    (lineage : MessageLineage state) :
-    MessageLineage (request state turn (.account pending budget)).state := by
-  let next := (request state turn (.account pending budget)).state
-  have previous (id : RequestId) (write : WriteRequest)
-      (found : (id, Request.ptyWrite write) ∈ next.awaiting) :
-      (id, Request.ptyWrite write) ∈ state.awaiting := by
-    change (id, Request.ptyWrite write) ∈
-      (if (request state turn (.account pending budget)).response == .outstanding then
-        state.awaiting ++ [(state.nextId, Request.account pending budget)] else state.awaiting) at found
-    split at found
-    · simpa using found
-    · exact found
-  exact {
-    frozenValid := lineage.frozenValid
-    pendingOwner := lineage.pendingOwner
-    activeTarget := lineage.activeTarget
-    activeEffect := lineage.activeEffect
-    activeProgress := lineage.activeProgress
-    awaitingLiteral := fun id write notificationDestination found => lineage.awaitingLiteral id write notificationDestination (previous id write found)
-    awaitingKey := fun id write notificationDestination found => lineage.awaitingKey id write notificationDestination (previous id write found)
-    closingSeen := lineage.closingSeen
-    enterSeen := lineage.enterSeen
-    awaitingOrder := by
-      intro id write notificationDestination found target
-      obtain ⟨attempt, channel, occurrence⟩ := lineage.awaitingOrder id write notificationDestination (previous id write found) target
-      exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
-    awaitingStage := fun id write notificationDestination found => lineage.awaitingStage id write notificationDestination (previous id write found)
-    singleLiteral := fun id first otherId other firstDestination otherDestination found also =>
-      lineage.singleLiteral id first otherId other firstDestination otherDestination (previous id first found)
-        (previous otherId other also)
-    messageWriteOrder := by
-      intro record found notificationDestination target
-      obtain ⟨attempt, older | ⟨channel, occurrence⟩⟩ := lineage.messageWriteOrder record found notificationDestination target
-      · exact ⟨attempt, .inl older⟩
-      · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩ }
-
 private theorem recordedAccounting_messageLineage {state : State} {pending : Accounting}
     {rows : List MessageRow} (lineage : MessageLineage state) (inactive : state.notification = none)
     (committed : Queue.complete state.queued pending.reservation pending.completedAt = .ok rows) :
@@ -111,17 +75,16 @@ private theorem recordedAccounting_messageLineage {state : State} {pending : Acc
       queued := rows
       queueSnapshot := fun key => Queue.complete_preserves_snapshot pending.reservation pending.completedAt
         (state.queueSnapshot key) committed
-      pending := none
-      frozen := none } where
-  frozenValid := by simp
-  pendingOwner := by simp
-  activeTarget := lineage.activeTarget
-  activeEffect := lineage.activeEffect
-  activeProgress := lineage.activeProgress
+      delivery := .unreserved none } where
+  frozenValid := fun _ found => nomatch found
+  pendingOwner := fun _ found => nomatch found
+  activeTarget := fun _ found => nomatch found
+  activeEffect := fun _ found => nomatch found
+  activeProgress := fun _ found => nomatch found
   awaitingLiteral id write notificationDestination found target stage :=
     (lineage.noAwaitingLiteral inactive id write notificationDestination found target stage).elim
   awaitingKey := lineage.awaitingKey
-  closingSeen := lineage.closingSeen
+  closingSeen := fun _ _ found => nomatch found
   enterSeen := lineage.enterSeen
   awaitingOrder := lineage.awaitingOrder
   awaitingStage := lineage.awaitingStage
@@ -129,8 +92,7 @@ private theorem recordedAccounting_messageLineage {state : State} {pending : Acc
   messageWriteOrder := lineage.messageWriteOrder
 
 @[spec_entry] theorem applyAccounting_messageLineage (state : State) (pending : Accounting) (reply : Response)
-    (lineage : MessageLineage state) (inactive : state.notification = none)
-    (_matching : ∀ frozen, state.frozen = some frozen → frozen.reservation = pending.reservation) :
+    (lineage : MessageLineage state) (inactive : state.notification = none) :
     MessageLineage (applyAccounting state pending reply).1 := by
   have noLiteral := lineage.noAwaitingLiteral inactive
   unfold applyAccounting
@@ -143,18 +105,17 @@ private theorem recordedAccounting_messageLineage {state : State} {pending : Acc
     | split
 
 theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : Accounting) (budget : Nat)
-    (lineage : MessageLineage state) (inactive : state.notification = none)
-    (matching : ∀ frozen, state.frozen = some frozen → frozen.reservation = pending.reservation) :
+    (lineage : MessageLineage state) (inactive : state.notification = none) :
     let sent := request state turn (.account pending budget)
     MessageLineage (journal sent.state (applyAccounting sent.state pending sent.response).1 turn
       (.account pending sent.response) (applyAccounting_rowEffect sent.state pending sent.response)) :=
-  (applyAccounting_messageLineage _ _ _ (requestAccount_messageLineage lineage) inactive matching).journal
+  (applyAccounting_messageLineage _ _ _
+    (lineage.requestNonMessage turn (.account pending budget) (by simp)) inactive).journal
 
 @[spec_entry] theorem completeNotification_messageLineage (state : State) (turn : Turn) (active : Notification)
     (notificationDestination : MessageTarget) (lineage : MessageLineage state) (present : state.notification = some active)
     (effective : active.effective = true) (target : active.write.target = .message notificationDestination)
-    (noLiteral : state.NoAwaitingLiteral)
-    (matching : ∀ frozen, state.frozen = some frozen → frozen.reservation = active.reservation) :
+    (noLiteral : state.NoAwaitingLiteral) :
     MessageLineage (completeNotification state turn active notificationDestination).1 := by
   have destinationMatches : state.previewTarget active.reservation = notificationDestination :=
     WriteTarget.message.inj ((lineage.activeTarget active present).symm.trans target)
@@ -164,21 +125,25 @@ theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : A
   let pending : Accounting := ⟨state.scenario.owner, active.reservation, turn.previewCompletionStamp⟩
   let occupied : Occupied := { target := notificationDestination }
   let enter := notificationEnterAuthority state active notificationDestination
-  let next := { state with pending := some pending, notification := none, occupied := some occupied, enter }
+  let next := { state with delivery := .accounting pending active.plan, occupied := some occupied, enter }
   let installed := journal state next turn (.complete pending)
   have staged : MessageLineage next := {
-    frozenValid := lineage.frozenValid
+    frozenValid := by
+      intro frozen saved
+      apply lineage.frozenValid
+      rw [State.frozen, State.delivery_eq_writing present]
+      exact saved
     pendingOwner := by
       intro current found
       change some pending = some current at found
       cases found
       rfl
-    activeTarget := by simp [next]
-    activeEffect := by simp [next]
-    activeProgress := by simp [next]
+    activeTarget := fun _ found => nomatch found
+    activeEffect := fun _ found => nomatch found
+    activeProgress := fun _ found => nomatch found
     awaitingLiteral := fun id write notificationDestination found target stage => (noLiteral id write notificationDestination found target stage).elim
     awaitingKey := lineage.awaitingKey
-    closingSeen := lineage.closingSeen
+    closingSeen := fun _ _ found => nomatch found
     enterSeen := by
       intro authority found
       change enter = some authority at found
@@ -192,29 +157,26 @@ theorem journalAccount_messageLineage (state : State) (turn : Turn) (pending : A
   unfold completeNotification
   change MessageLineage (if installed.owns turn && !turn.shutdown then _ else (installed, [])).1
   split
-  · exact journalAccount_messageLineage installed turn pending 0 staged.journal rfl matching
+  · exact journalAccount_messageLineage installed turn pending 0 staged.journal rfl
   · exact staged.journal
 
 @[spec_entry] theorem servicePending_messageLineage (state : State) (turn : Turn) (due : Due)
-    (lineage : MessageLineage state)
-    (inactive : ∀ pending, state.pending = some pending → state.notification = none)
-    (matching : ∀ pending frozen, state.pending = some pending → state.frozen = some frozen →
-      frozen.reservation = pending.reservation) :
+    (lineage : MessageLineage state) :
     MessageLineage (servicePending state turn due).1 := by
   unfold servicePending
   simp only [Id.run, Pure.pure]
   split
   · rename_i pending present
+    have inactive := state.reservation_coherent.exclusive pending present
     split
-    · exact (fence_messageLineage lineage (lineage.noAwaitingLiteral (inactive pending present))).journal
+    · exact (fence_messageLineage lineage (lineage.noAwaitingLiteral inactive)).journal
     · split
       · rename_i operation selected
         have exactRequest : operation = .account pending 0 := by
           simp [accountingRequest, present] at selected
           exact selected.2.symm
         subst operation
-        exact journalAccount_messageLineage state turn pending 0 lineage (inactive pending present)
-          (fun frozen => matching pending frozen present)
+        exact journalAccount_messageLineage state turn pending 0 lineage inactive
       · exact lineage
   · exact lineage
 

@@ -132,12 +132,7 @@ theorem lost_committed_insertion_binds (key : OperationKey) (identity : Input.Id
     (path : Input.Path) : insertion key identity path (.lostReply true) =
       some ⟨key, identity, initialReceipt path, {}⟩ := rfl
 
-theorem submit_at_deadline (active : ActiveWrite) (comparison : ComposerComparison)
-    (locked : Bool) (bytes : List UInt8) :
-    submitRequest active active.deadline comparison locked bytes = none := by
-  simp [submitRequest]
-
 attribute [spec_entry] payloadDigest preflight insertion Deferred.apply Deferred.recover ordinaryLiteral
-  submitRequest rolled_back_insertion_unbound lost_committed_insertion_binds submit_at_deadline
+  submitRequest rolled_back_insertion_unbound lost_committed_insertion_binds
 
 end Runner

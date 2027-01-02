@@ -15,6 +15,34 @@ theorem LineageFrame.same {before after : State}
     fun entry belongs => by simpa only [awaiting] using belongs, authorities, channel, occurrence,
     ⟨[], by simpa using writes, by simp⟩⟩
 
+theorem recordHuman_lineage {id : RequestId} (safe : MessageLineage state)
+    (human : write.target = .human) : MessageLineage (recordWrite state id write result).1 := by
+  refine safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
+    fun _ present => present, rfl, rfl, Nat.le_refl _, ⟨[⟨id, write, result⟩], rfl, ?_⟩⟩
+  intro record member notificationDestination target
+  rw [List.mem_singleton.mp member] at target
+  simp [human] at target
+
+theorem humanWrite_lineage (safe : MessageLineage state)
+    (changed : humanWrite state count = .ok next) : MessageLineage next := by
+  cases forwarded : OuterInput.forward state.outer count (snapshot state).screenSeq
+      (inspectEditor state).verifiedChat with
+  | error cause => simp [humanWrite, forwarded, Bind.bind, Except.bind] at changed
+  | ok outer =>
+    simp only [humanWrite, forwarded, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
+    cases changed
+    refine safe.reframe (.same rfl rfl rfl rfl rfl rfl rfl ?_ rfl rfl rfl (Nat.le_refl _) rfl)
+    intro authority installed
+    change (if state.outer.pendingSubmits.length > outer.pendingSubmits.length then none
+      else state.enter) = some authority at installed
+    split at installed
+    · contradiction
+    · exact installed
+
+theorem stoppedTransport_lineage (safe : MessageLineage state) :
+    MessageLineage { state with transportStopped := true } :=
+  safe.reframe (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl)
+
 theorem ingest_messageLineage {state : State} (safe : MessageLineage state) (turn : Turn) :
     MessageLineage (ingest state turn).1 := safe.reframe
   (.same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => by

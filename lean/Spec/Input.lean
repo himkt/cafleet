@@ -306,7 +306,17 @@ inductive Trace (i : Identity) : State → List Event → State → Prop where
 
 variable {i : Identity} {s t u : State} {e : Event} {es : List Event} {a : Disposition}
 
+theorem Trace.append (first : Trace i s left t) (second : Trace i t right u) :
+    Trace i s (left ++ right) u := by
+  induction first with
+  | nil => exact second
+  | cons step _ ih => exact .cons step (ih second)
+
 def attempts (events : List Event) := (events.map Event.attempts).sum
+
+theorem attempts_append (left right : List Event) :
+    attempts (left ++ right) = attempts left + attempts right := by
+  simp [attempts]
 
 -- Possible progress rules out both a fresh insertion and every retained
 -- zero-byte route. A writer may still finish its suffix at the saved offset.

@@ -32,10 +32,9 @@ private def runtimeViewport : IO Runtime.State := do
 
 private def checkRuntimeSequence : IO Unit := do
   let ready ← runtimeViewport
-  match Runtime.step attached ready ⟨1, reviewTime.stamp, .transport [.wouldBlock] 0 [65] 1 99⟩ with
-  | .error cause =>
-    expectExact "runtime rejects a forged sequence" cause "child output observation sequence changed"
-  | .ok (next, _) => throw <| IO.userError s!"runtime accepted one byte and sequence {next.outputSeq}"
+  expectFailure "runtime rejects a forged sequence"
+    (Runtime.step attached ready ⟨1, reviewTime.stamp, .transport [.wouldBlock] 0 [65] 1 99⟩)
+    "child output observation sequence changed"
   let (next, effects) ← runtimeTurn ready 1 (.transport [.wouldBlock] 0 [65, 13, 66] 3 3)
   expectExact "runtime forwards bytes and emits each derived observation in order"
     (next.outputSeq, effects) (3, [.transportOutput [65, 13, 66], .screenObserved 1 false,

@@ -11,7 +11,7 @@ private def NotificationOperational (state : State) : Prop :=
 
 private theorem operational_empty {state : State} (empty : state.notification = none) :
     NotificationOperational state :=
-  ⟨NotificationLive.empty empty, NotificationIsolated.empty empty⟩
+  ⟨NotificationCondition.empty empty, NotificationIsolated.empty empty⟩
 
 private theorem operational_frame {before after : State} (operational : NotificationOperational before)
     (notification : after.notification = before.notification)
@@ -207,7 +207,7 @@ private theorem service_operational (state : State) (turn : Turn) (operational :
   · let prepared := prepareInbox transported turn
     have supported : NotificationOperational prepared.state :=
       ⟨prepareInbox_notificationLive transported turn live,
-        prepareInbox_notificationIsolated transported turn live isolated⟩
+        prepareInbox_notificationIsolated transported turn isolated⟩
     have finish (worked : State) (valid : NotificationOperational worked) :
         NotificationOperational (finishPrepared state worked turn prepared.drainReady).1 :=
       ⟨finishPrepared_notificationLive state worked turn prepared.drainReady valid.1 valid.2.cleared,
@@ -216,26 +216,12 @@ private theorem service_operational (state : State) (turn : Turn) (operational :
     · exact finish _ (serviceMandatory_operational prepared turn _ supported)
     · exact finish _ (serviceInbox_operational prepared turn supported)
 
-private theorem create_operational {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
-    NotificationOperational state := by
-  apply operational_empty
-  unfold create at created
-  split at created
-  · contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause => rw [terminal] at created; cases created
-  | ok value =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause => rw [terminal, outer] at created; cases created
-    | ok configured =>
-      rw [terminal, outer] at created
-      cases created
-      rfl
-
 private theorem Reachable.notificationOperational (history : Reachable turns effects state) :
     NotificationOperational state := by
   induction history with
-  | initial created => exact create_operational created
+  | initial created =>
+    obtain ⟨_, _, rfl⟩ := create_eq created
+    exact operational_empty rfl
   | extend _ transition previous =>
     unfold step evaluate at transition
     split at transition

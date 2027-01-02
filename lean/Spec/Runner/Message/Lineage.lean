@@ -128,10 +128,61 @@ theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage 
           Nat.lt_of_lt_of_le id frame.occurrence⟩⟩
     · exact False.elim (unrelated record appended target addressed)
 
-theorem MessageLineage.filterAwaiting {state : State} (lineage : MessageLineage state)
-    (keep : RequestId × Request → Bool) : MessageLineage { state with awaiting := state.awaiting.filter keep } :=
-  lineage.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
-    fun _ member => (List.mem_filter.mp member).1, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
+@[spec_entry] theorem MessageWriteOrder.freshPreview (ordered : MessageWriteOrder state) (notificationDestination : MessageTarget) :
+    state.previewSeen notificationDestination state.requestChannel state.occurrence = false := by
+  unfold State.previewSeen
+  apply messageAttemptSeen_fresh
+  intro prior member target channel
+  obtain ⟨attempt, issued⟩ := ordered prior member notificationDestination target
+  have earlier : prior.requestId.occurrence < state.occurrence := by
+    change prior.requestId.invocation = state.requestChannel at channel
+    rcases issued with previous | current
+    · exact False.elim (Nat.ne_of_lt previous channel)
+    · exact current.2
+  exact Nat.lt_of_le_of_lt attempt earlier
+
+theorem MessageLineage.requestNonMessage (safe : MessageLineage state) (turn : Turn) (operation : Request)
+    (other : ∀ write destination, operation = .ptyWrite write → write.target ≠ .message destination) :
+    MessageLineage (request state turn operation).state := by
+  have old {id : RequestId} {write : WriteRequest} {destination : MessageTarget}
+      (pending : (id, Request.ptyWrite write) ∈ (request state turn operation).state.awaiting)
+      (target : write.target = .message destination) :
+      (id, Request.ptyWrite write) ∈ state.awaiting := by
+    change (id, Request.ptyWrite write) ∈
+      (if (request state turn operation).response == .outstanding then
+        state.awaiting ++ [(state.nextId, operation)] else state.awaiting) at pending
+    split at pending
+    · rcases List.mem_append.mp pending with prior | added
+      · exact prior
+      · exact (other write destination (Prod.mk.inj (List.mem_singleton.mp added)).2.symm target).elim
+    · exact pending
+  refine {safe with
+    awaitingLiteral := ?_
+    awaitingKey := ?_
+    awaitingOrder := ?_
+    awaitingStage := ?_
+    singleLiteral := ?_
+    messageWriteOrder := ?_}
+  · intro id pending destination member target literal
+    obtain ⟨active, installed, authority, channel, pinned⟩ :=
+      safe.awaitingLiteral id pending destination (old member target) target literal
+    exact ⟨active, installed, request_preserves_literalAuthority state turn operation none id active authority,
+      channel, pinned⟩
+  · intro id pending destination member target stage
+    exact safe.awaitingKey id pending destination (old member target) target stage
+  · intro id pending destination member target
+    obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending destination (old member target) target
+    exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
+  · intro id pending destination member target
+    exact safe.awaitingStage id pending destination (old member target) target
+  · intro id prior otherId other destination otherDestination member otherMember target otherTarget literal otherLiteral
+    exact safe.singleLiteral id prior otherId other destination otherDestination (old member target)
+      (old otherMember otherTarget) target otherTarget literal otherLiteral
+  · intro record member destination target
+    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member destination target
+    rcases earlier with previous | ⟨channel, occurrence⟩
+    · exact ⟨attempt, .inl previous⟩
+    · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩
 
 theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage state)
     {id : RequestId} {write : WriteRequest} {notificationDestination : MessageTarget}
@@ -150,20 +201,12 @@ theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage 
 
 theorem create_messageLineage {scenario : Scenario} {state : State} (created : create scenario = .ok state) :
     MessageLineage state := by
-  unfold create at created
-  split at created
-  · contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause => rw [terminal] at created; cases created
-  | ok value =>
-    cases outer : OuterInput.configureSubmit {} [13] with
-    | error cause => rw [terminal, outer] at created; cases created
-    | ok configured =>
-      rw [terminal, outer] at created
-      cases created
-      constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder]
+  obtain ⟨_, _, rfl⟩ := create_eq created
+  constructor <;> simp [AwaitingMessageOrder, MessageWriteOrder, State.frozen, State.pending,
+    State.notification, State.closing, DeliveryState.frozen, DeliveryState.pending,
+    DeliveryState.notification, DeliveryState.closing]
 
 attribute [spec_entry] State.previewTarget State.previewSeen LiteralPin LineageFrame MessageLineage.reframe
-  MessageLineage.filterAwaiting create_messageLineage
+  create_messageLineage
 
 end Runner

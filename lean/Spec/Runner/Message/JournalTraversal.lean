@@ -1,6 +1,64 @@
-import Spec.Runner.Message.Opening
+import Spec.Runner
 
 namespace Runner
+
+structure JournalFields where
+  scenario : Scenario
+  frozen : Option FrozenNotification
+  queued : List Storage.MessageRow
+  messages : List MessageMicrostep
+
+def journalFields (s : State) : JournalFields :=
+  ⟨s.scenario, s.frozen, s.queued, s.messages⟩
+
+namespace JournalFields
+
+variable {state : State} {turn : Turn}
+
+theorem human (changed : humanWrite state count = .ok next) :
+    journalFields state = journalFields next := by
+  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
+      (inspectEditor state).verifiedChat with
+  | error cause => simp [humanWrite, observed, Bind.bind, Except.bind] at changed
+  | ok view =>
+    simp only [humanWrite, observed, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
+    cases changed
+    rfl
+
+theorem forward : journalFields state = journalFields (forwardHuman state turn).1 := by
+  unfold forwardHuman
+  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad, recordWrite]
+  repeat' first | rfl | split
+  rename_i changed
+  have unchanged := human changed
+  exact unchanged
+
+theorem housekeeping : journalFields state = journalFields (serviceHousekeeping state turn).1 := by
+  unfold serviceHousekeeping
+  repeat' first | rfl | dsimp only | split
+
+theorem occupied : journalFields state = journalFields (inspectOccupied state due editor) := by
+  unfold inspectOccupied
+  repeat' first | rfl | dsimp only | split
+
+theorem drain : journalFields state = journalFields (drainTransport state turn).1 := by
+  unfold drainTransport
+  repeat' first | rfl | dsimp only | split
+
+theorem beginStatus : journalFields state = journalFields (beginDirectorStatus state turn).1 := by
+  unfold beginDirectorStatus
+  repeat' first | rfl | dsimp only | split
+
+theorem finishStatus : journalFields state = journalFields (finishDirectorStatus before state turn ready).1 := by
+  unfold finishDirectorStatus
+  repeat' first | rfl | dsimp only | split
+
+theorem ordinary : journalFields state = journalFields (serviceOrdinary state turn editor owns).1 := by
+  unfold serviceOrdinary
+  repeat' first | rfl | dsimp only | split
+
+end JournalFields
+
 namespace JournalTraversal
 
 variable {P : State → Prop} {state : State} {turn : Turn}
@@ -121,85 +179,5 @@ theorem serviceInbox
   · exact served
 
 end JournalTraversal
-
-namespace LocalJournal
-
-variable {key : RecipientKey} {state : State} {turn : Turn}
-
-theorem prepareTransport_local (safe : LocalJournal key state)
-    (admitted : entryAdmissible state turn = true) :
-    LocalJournal key (prepareTransport state turn).1 :=
-  JournalTraversal.prepareTransport ofFields
-    (reopen_local safe admitted) insertMessage_local lateReply_local
-
-theorem prepareInbox_local (safe : LocalJournal key state) :
-    LocalJournal key (prepareInbox state turn).state :=
-  JournalTraversal.prepareInbox ofFields
-    serviceClosing_local safe
-
-theorem serviceMandatory_local {prepared : PreparedInbox} {pending : Accounting}
-    (safe : LocalJournal key prepared.state) :
-    LocalJournal key (serviceMandatory prepared turn pending).1 := by
-  unfold serviceMandatory
-  apply ofFields JournalFields.ordinary
-  exact append safe (applyAccounting_local safe)
-
-theorem serviceInbox_local {prepared : PreparedInbox} (safe : LocalJournal key prepared.state) :
-    LocalJournal key (serviceInbox prepared turn).1 :=
-  JournalTraversal.serviceInbox ofFields servicePending_local serviceEnter_local
-    (fun safe _ => advanceNotification_local safe) startNotification_local safe
-
-theorem finishPrepared_local {before : State} {drainedAtDecision : Bool}
-    (safe : LocalJournal key state) :
-    LocalJournal key (finishPrepared before state turn drainedAtDecision).1 := by
-  unfold finishPrepared
-  split
-  · exact finishProcessLoss_local safe
-  split
-  · have started : LocalJournal key (beginDirectorStatus state {turn with shutdown := true}).1 :=
-      ofFields JournalFields.beginStatus safe
-    apply crash <;> first | exact started | rfl
-  · exact ofFields JournalFields.finishStatus safe
-
-theorem service_local (safe : LocalJournal key state) (admitted : entryAdmissible state turn = true) :
-    LocalJournal key (service state turn).1 := by
-  have transported := prepareTransport_local safe admitted
-  unfold service
-  dsimp only
-  split
-  · exact finishProcessLoss_local transported
-  split
-  · exact shutdown_local (ofFields JournalFields.beginStatus transported)
-  · apply finishPrepared_local
-    have prepared := prepareInbox_local (turn := turn) transported
-    split
-    · exact serviceMandatory_local prepared
-    · exact serviceInbox_local prepared
-
-end LocalJournal
-
-theorem Reachable.message_keys_local (history : Reachable turns effects state) :
-    ∀ entry ∈ state.messages, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = state.recipientKey := by
-  have localJournal {turns effects state} (trace : Reachable turns effects state) :
-      LocalJournal state.recipientKey state := by
-    induction trace with
-    | initial created =>
-      refine ⟨rfl, ?_⟩
-      rw [(create_message_fields created).2.2.2.1]
-      simp
-    | extend previous advanced ih =>
-      have key := step_recipientKey advanced
-      unfold step evaluate at advanced
-      split at advanced
-      · rename_i valid
-        have safe := LocalJournal.service_local ih (Bool.and_eq_true_iff.mp valid).1
-        rw [Except.ok.inj advanced] at safe
-        rwa [key]
-      · contradiction
-  exact (localJournal history).entries
-
-attribute [spec_entry] Reachable.message_keys_local
-
-#print axioms Reachable.message_keys_local
 
 end Runner

@@ -1,4 +1,3 @@
-import Spec.Runner.Message.Journal
 import Spec.Runner.Message.PassiveRestart
 import Spec.Runner.Message.PassiveNotification
 
@@ -14,7 +13,7 @@ theorem lateReply_passive {reply : Reply} {allowLiteralCompletion : Bool}
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   repeat' first
     | exact safe
-    | (apply resolveNotificationWrite_passive; exact safe; exact safe.notification _ (by assumption))
+    | (apply resolveNotificationWrite_passive; exact safe; exact notification_other safe _ (by assumption))
     | exact resolveClosing_passive safe
     | exact resolveEnter_passive safe
     | (apply abandonOutstandingStep_passive; exact safe)
@@ -41,13 +40,13 @@ theorem serviceMandatory_passive {prepared : PreparedInbox} {pending : Accountin
     Passive recipient (serviceMandatory prepared turn pending).1 := by
   unfold serviceMandatory
   apply ofFields JournalFields.ordinary
-  apply journal_passive _ rfl
+  refine journal_passive ?_ rfl (accounting_key _ _ _)
   exact applyAccounting_passive safe different
 
 theorem serviceInbox_passive {prepared : PreparedInbox} (safe : Passive recipient prepared.state) :
     Passive recipient (serviceInbox prepared turn).1 :=
   JournalTraversal.serviceInbox ofFields servicePending_passive serviceEnter_passive
-    (fun safe found => advanceNotification_passive safe (safe.notification _ found)) startNotification_passive safe
+    (fun safe found => advanceNotification_passive safe (notification_other safe _ found)) startNotification_passive safe
 
 theorem finishPrepared_passive {before : State} {drainedAtDecision : Bool}
     (safe : Passive recipient state) :
@@ -89,7 +88,7 @@ theorem service_passive (safe : Passive recipient state) (admitted : entryAdmiss
     rw [ite_eq_right dead]
     split
     · apply serviceMandatory_passive prepared
-      apply safe.pending
+      apply pending_other safe
       exact accountingRequest_pending (by assumption)
     · exact serviceInbox_passive prepared
 
@@ -110,7 +109,11 @@ theorem Reachable.passive (history : Reachable turns effects state)
       exact safe
     · contradiction
 
-attribute [spec_entry] Reachable.passive
+theorem Reachable.message_keys_local (history : Reachable turns effects state) :
+    ∀ entry ∈ state.messages, (⟨entry.owner.database, entry.recipient⟩ : RecipientKey) = state.recipientKey :=
+  (history.passive (recipient := state.scenario.recipient + 1) (by omega)).entries
+
+attribute [spec_entry] Reachable.passive Reachable.message_keys_local
 
 #print axioms Reachable.passive
 

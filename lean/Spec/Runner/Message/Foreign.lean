@@ -1,5 +1,5 @@
 import Spec.Runner.FrameEnd
-import Spec.Runner.Message.Journal
+import Spec.Runner.Message.PassiveService
 import Spec.Runner.Message.Targets
 import Spec.Runner.MessagingProjection
 

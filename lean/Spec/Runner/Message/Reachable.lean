@@ -77,16 +77,16 @@ theorem lateReply_advance (projection : MessageProjection) (state : State) (turn
           cases allow : allowLiteralCompletion with
           | false => simpa [allow] using removed
           | true =>
-            cases active : state.notification with
-            | none => simpa [allow, active, filtered] using removed
+            cases active : state.delivery.notification with
+            | none => simpa [allow, State.notification, active, filtered] using removed
             | some current =>
-              simpa [allow, active] using removed.trans ((stagePath write result rfl resolved notificationDestination target).1 current stage allow active)
+              simpa [allow, State.notification, active] using removed.trans ((stagePath write result rfl resolved notificationDestination target).1 current stage allow active)
         case message.submit notificationDestination => exact removed.trans ((stagePath write result rfl resolved notificationDestination target).2.2 stage)
         case message.closePaste notificationDestination =>
-          cases closing : state.closing with
-          | none => simpa [closing, filtered] using removed
+          cases closing : state.delivery.closing with
+          | none => simpa [State.closing, closing, filtered] using removed
           | some current =>
-            simpa [closing] using removed.trans ((stagePath write result rfl resolved notificationDestination target).2.1 current stage closing)
+            simpa [State.closing, closing] using removed.trans ((stagePath write result rfl resolved notificationDestination target).2.1 current stage closing)
         case human.forward =>
           have recorded := removed.trans (humanRecord_advance projection filtered id write result target)
           cases result with
@@ -128,7 +128,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (recipient : pending.reservation.recipient = projection.key.recipient)
     (owner : pending.owner = prepared.state.scenario.owner) (observed : turn.owner = .verified prepared.state.scenario.owner)
     (running : prepared.state.status = .running) (live : prepared.state.fenced = false)
-    (waiting : prepared.state.pending = some pending) (notification : prepared.state.notification = none)
+    (waiting : prepared.state.pending = some pending)
     (validated : Queue.validate prepared.state.queued pending.reservation = .ok ()) :
     projection.Advance prepared.state (serviceMandatory prepared turn pending).1 := by
   let sent := request prepared.state turn (.account pending 0)
@@ -137,7 +137,7 @@ theorem serviceMandatory_advance (projection : MessageProjection) (prepared : Pr
     (applyAccounting_rowEffect sent.state pending sent.response)
   have recorded : projection.Advance sent.state installed :=
     journalApplyAccounting_advance projection sent.state turn pending sent.response database localRecipient recipient
-      owner observed running live waiting notification validated
+      owner observed running live waiting validated
   exact (request_advance projection prepared.state turn (.account pending 0)).trans
     (recorded.trans (serviceOrdinary_advance projection installed turn prepared.editor true))
 
@@ -254,55 +254,7 @@ theorem prepareTransport_advance (projection : MessageProjection) (state : State
     exact opening.trans ((serviceHousekeeping_advance projection opened turn).trans
       ((ingest_advance projection housekeeping turn).trans (stable.trans (inserts.trans replyAdvance))))
 
-theorem step_advance_compose (projection : MessageProjection) {before after : State} {turn : Turn}
-    {effects : List Effect} (transition : step before turn effects after)
-    (transport : projection.Advance before (prepareTransport before turn).1)
-    (transportLoss : (prepareTransport before turn).1.processLost = true →
-      projection.Advance (prepareTransport before turn).1 (finishProcessLoss (prepareTransport before turn).1 turn))
-    (shutdownPath : turn.shutdown = true →
-      let director := beginDirectorStatus (prepareTransport before turn).1 turn
-      projection.Advance director.1 (shutdown director.1 turn).1)
-    (inboxPath : turn.shutdown = false →
-      let transported := (prepareTransport before turn).1
-      let prepared := prepareInbox transported turn
-      let worked := match if prepared.state.processLost then none else accountingRequest before turn (entryDue before turn) with
-        | some (.account pending _) => serviceMandatory prepared turn pending
-        | _ => serviceInbox prepared turn
-      projection.Advance transported prepared.state ∧ projection.Advance prepared.state worked.1 ∧
-        projection.key.database = worked.1.scenario.owner.database ∧
-        (worked.1.processLost = true → projection.Advance worked.1 (finishProcessLoss worked.1 turn))) :
-    projection.Advance before after := by
-  unfold step evaluate at transition
-  split at transition
-  · have stepped : service before turn = (after, effects) := Except.ok.inj transition
-    have result : (service before turn).1 = after := congrArg Prod.fst stepped
-    rw [← result]
-    by_cases dead : (prepareTransport before turn).1.processLost = true
-    · simpa only [service, dead, ite_true] using transport.trans (transportLoss dead)
-    · unfold service
-      dsimp only
-      simp only [dead]
-      cases stopping : turn.shutdown with
-      | false =>
-        obtain ⟨prepare, work, database, lost⟩ := inboxPath stopping
-        simp only [Bool.false_eq_true, ite_false]
-        exact transport.trans (prepare.trans (work.trans (finishPrepared_advance projection before _ turn _ database lost)))
-      | true =>
-        simp only [ite_true]
-        exact transport.trans ((beginDirectorStatus_advance projection _ turn).trans (shutdownPath stopping))
-  · contradiction
-
-theorem Reachable.message_projection_of_step (projection : MessageProjection)
-    {turns : List Turn} {effects : List Effect} {state : State} (history : Reachable turns effects state)
-    (projectStep : ∀ {previousTurns previousEffects before turn emitted after},
-      Reachable previousTurns previousEffects before → step before turn emitted after →
-      projection.Valid before → projection.Advance before after) : projection.Valid state := by
-  induction history with
-  | initial created => exact projection.initial created
-  | extend before transition prior => exact (projectStep before transition prior).valid prior
-
 attribute [spec_entry] serviceOrdinary_advance forwardHuman_advance prepareInbox_advance
-  serviceMandatory_advance prepareTransport_advance finishPrepared_advance step_advance_compose
-  Reachable.message_projection_of_step
+  serviceMandatory_advance prepareTransport_advance finishPrepared_advance
 
 end Runner

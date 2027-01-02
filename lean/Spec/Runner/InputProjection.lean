@@ -32,10 +32,6 @@ theorem input_write_requests_append (key : OperationKey) (before appended : List
       inputWriteRequests key before ++ inputWriteRequests key appended := by
   simp [inputWriteRequests, Frame.ordinaryRequests_append]
 
-theorem input_attempts_append (before appended : List Input.Event) :
-    Input.attempts (before ++ appended) = Input.attempts before + Input.attempts appended := by
-  simp [Input.attempts]
-
 theorem input_unknown_write_counts (key : OperationKey) (id : RequestId) (write : WriteRequest)
     (target : key.matchesInput write.target = true) :
     countAttempts key.matchesInput [⟨id, write, .possibleIO⟩] = 1 := by
@@ -68,13 +64,6 @@ theorem InputKeyExtends.refl (key : OperationKey) (state : InputService.State) :
     InputKeyExtends key state state :=
   fun old found => ⟨old, [], found, rfl, (List.append_nil _).symm, .nil⟩
 
-private theorem appendTrace (first : Input.Trace identity fromState left middle)
-    (second : Input.Trace identity middle right finalState) :
-    Input.Trace identity fromState (left ++ right) finalState := by
-  induction first with
-  | nil => exact second
-  | cons step _ ih => exact .cons step (ih second)
-
 theorem InputKeyExtends.trans (first : InputKeyExtends key before middle)
     (second : InputKeyExtends key middle after) : InputKeyExtends key before after := by
   intro old found
@@ -82,7 +71,7 @@ theorem InputKeyExtends.trans (first : InputKeyExtends key before middle)
   obtain ⟨next, right, foundNext, sameNext, prefixNext, traceNext⟩ := second current foundCurrent
   refine ⟨next, left ++ right, foundNext, sameNext.trans sameCurrent, ?_, ?_⟩
   · rw [prefixNext, prefixCurrent, List.append_assoc]
-  · exact appendTrace traceCurrent (sameCurrent ▸ traceNext)
+  · exact traceCurrent.append (sameCurrent ▸ traceNext)
 
 theorem InputKeyExtends.retire (key : OperationKey) (state : InputService.State) :
     InputKeyExtends key state (InputService.retire state) := by
@@ -164,10 +153,7 @@ private theorem replacedKeys (entries : List InputService.Entry) (replacement : 
 private theorem retiredKeys (state : InputService.State) :
     (InputService.retire state).entries.map InputService.Entry.key =
       state.entries.map InputService.Entry.key := by
-  have sameKey (entry : InputService.Entry) : entry.retire.key = entry.key := by
-    unfold InputService.Entry.retire
-    split <;> rfl
-  simp [InputService.retire, List.map_map, Function.comp_def, sameKey]
+  simp [InputService.retire, List.map_map, Function.comp_def, InputService.Entry.retire_key]
 
 theorem InputKeyExtends.table_edit (edit : InputService.TableEdit before after)
     (unique : InputKeysUnique before) (key : OperationKey) :
@@ -307,11 +293,7 @@ private theorem retireGroups (state : InputService.State) (key : OperationKey) :
   rw [InputService.retire_entry]
   cases state.entry key with
   | none => rfl
-  | some entry =>
-      have same : entry.retire.group = entry.group := by
-        unfold InputService.Entry.retire
-        split <;> rfl
-      simp [same]
+  | some entry => simp [InputService.Entry.retire_group]
 
 private theorem InputAttemptsAgree.edit (valid : InputAttemptsAgree before records key)
     (unique : InputKeysUnique before) (edit : InputService.AccountingEdit before after added) :
@@ -377,79 +359,99 @@ private theorem InputAttemptsAgree.edit (valid : InputAttemptsAgree before recor
         exact valid.unchangedGroups same
           (differentRecordGroup key _ (by simp [addressed, OperationKey.matchesInput, Ne.symm sameKey]))
 
-private theorem housekeepingExtends (framed : Housekeeping.InputFrame before after)
-    (unique : InputKeysUnique before) (key : OperationKey) :
-    InputKeysUnique after ∧ InputKeyExtends key before after := by
+private structure InputPreparation (key : OperationKey) (before after : InputService.State) : Prop where
+  unique : InputKeysUnique after
+  extended : InputKeyExtends key before after
+  groups : projectedInputGroups after key = projectedInputGroups before key
+
+private theorem InputPreparation.refl (unique : InputKeysUnique state) :
+    InputPreparation key state state :=
+  ⟨unique, .refl key state, rfl⟩
+
+private theorem InputPreparation.trans (first : InputPreparation key before middle)
+    (second : InputPreparation key middle after) : InputPreparation key before after :=
+  ⟨second.unique, first.extended.trans second.extended, second.groups.trans first.groups⟩
+
+private theorem InputPreparation.retired (unique : InputKeysUnique before) :
+    InputPreparation key before (InputService.retire before) :=
+  ⟨by simpa only [InputKeysUnique, retiredKeys] using unique, .retire key before, retireGroups before key⟩
+
+private theorem InputPreparation.replaced (unique : InputKeysUnique before)
+    (found : before.entry old.key = some old) (sameKey : updated.key = old.key)
+    (identity : updated.identity = old.identity) (history : updated.history = old.history ++ suffix)
+    (trace : Input.Trace old.identity old.current suffix updated.current)
+    (group : updated.group = old.group) :
+    InputPreparation key before (Housekeeping.replaceEntry before updated) := by
+  refine ⟨?_, .replace found rfl sameKey identity history trace key, ?_⟩
+  · simpa only [InputKeysUnique, Housekeeping.replaceEntry, replacedKeys] using unique
+  · by_cases same : updated.key = key
+    · have oldSelected : before.entry key = some old := by
+        simpa only [sameKey.symm.trans same] using found
+      have nextSelected : (Housekeeping.replaceEntry before updated).entry key = some updated := by
+        unfold Housekeeping.replaceEntry InputService.State.entry
+        rw [← same]
+        apply InputService.find_replace_present before.entries updated old
+        simpa [InputService.State.entry, sameKey] using found
+      simp [projectedInputGroups, nextSelected, oldSelected, group]
+    · unfold projectedInputGroups Housekeeping.replaceEntry InputService.State.entry
+      rw [InputService.find_replace_other before.entries updated key same]
+
+private theorem housekeepingPrepared (framed : Housekeeping.InputFrame before after)
+    (unique : InputKeysUnique before) (key : OperationKey) : InputPreparation key before after := by
   cases framed with
-  | unchanged => exact ⟨unique, .refl key before⟩
+  | unchanged => exact .refl unique
   | @canceled _ _ _ _ _ plan found _ =>
-      refine ⟨?_, .replace found rfl plan.keyUnchanged plan.identityUnchanged plan.historyExtended plan.trace key⟩
-      unfold InputKeysUnique Housekeeping.replaceEntry
-      rw [replacedKeys]
-      exact unique
+    exact .replaced unique found plan.keyUnchanged plan.identityUnchanged plan.historyExtended
+      plan.trace plan.groupUnchanged
 
-private theorem retiringExtends (unique : InputKeysUnique before) (key : OperationKey) :
-    InputKeysUnique (InputService.retire before) ∧
-      InputKeyExtends key before (InputService.retire before) :=
-  ⟨by simpa only [InputKeysUnique, retiredKeys] using unique, .retire key before⟩
-
-private theorem shutdownTrailExtends (trail : ShutdownInputTrail before after)
-    (unique : InputKeysUnique before) (key : OperationKey) :
-    InputKeysUnique after ∧ InputKeyExtends key before after := by
+private theorem shutdownTrailPrepared (trail : ShutdownInputTrail before after)
+    (unique : InputKeysUnique before) (key : OperationKey) : InputPreparation key before after := by
   induction trail with
-  | same => exact ⟨unique, .refl key _⟩
+  | same => exact .refl unique
   | replace _ found edit ih =>
-    refine ⟨?_, ih.2.trans (.replace found rfl edit.keyUnchanged edit.identityUnchanged
-      edit.historyExtended edit.trace key)⟩
-    unfold InputKeysUnique Housekeeping.replaceEntry
-    rw [replacedKeys]
-    exact ih.1
+    exact ih.trans (.replaced ih.unique found edit.keyUnchanged edit.identityUnchanged
+      edit.historyExtended edit.trace edit.groupUnchanged)
 
-private theorem evaluationInputExtends (state : State) (turn : Turn)
+private theorem evaluationInputPrepared (state : State) (turn : Turn)
     (unique : InputKeysUnique state.input) (key : OperationKey) :
-    InputKeysUnique (Frame.evaluationInput state turn) ∧
-      InputKeyExtends key state.input (Frame.evaluationInput state turn) := by
+    InputPreparation key state.input (Frame.evaluationInput state turn) := by
   let opened := (reopen state turn).1
   let handled := (serviceHousekeeping opened turn).1
-  have openedSafe : InputKeysUnique opened.input ∧ InputKeyExtends key state.input opened.input := by
+  have openedSafe : InputPreparation key state.input opened.input := by
     rcases Frame.reopen_input state turn with unchanged | retired
     · change opened.input = state.input at unchanged
       rw [unchanged]
-      exact ⟨unique, .refl key _⟩
+      exact .refl unique
     · change opened.input = InputService.retire state.input at retired
       rw [retired]
-      exact retiringExtends unique key
-  have handledSafe : InputKeysUnique handled.input ∧ InputKeyExtends key opened.input handled.input := by
+      exact .retired unique
+  have handledSafe : InputPreparation key opened.input handled.input := by
     rcases Frame.serviceHousekeeping_input opened turn with unchanged | responded | unavailable
     · change handled.input = opened.input at unchanged
       rw [unchanged]
-      exact ⟨openedSafe.1, .refl key _⟩
+      exact .refl openedSafe.unique
     · obtain ⟨evidence, _, responded⟩ := responded
       change handled.input = _ at responded
       rw [responded]
-      exact housekeepingExtends (Housekeeping.service_input_frame _ _ _ evidence) openedSafe.1 key
+      exact housekeepingPrepared (Housekeeping.service_input_frame _ _ _ evidence) openedSafe.unique key
     · obtain ⟨_, unavailable⟩ := unavailable
       change handled.input = _ at unavailable
       rw [unavailable, Housekeeping.serviceWithoutResponse_input]
-      exact ⟨openedSafe.1, .refl key _⟩
+      exact .refl openedSafe.unique
   let transported := (prepareTransport state turn).1
-  have transportedSafe : InputKeysUnique transported.input ∧
-      InputKeyExtends key state.input transported.input := by
+  have transportedSafe : InputPreparation key state.input transported.input := by
     rw [show transported.input = _ from Frame.prepareTransport_input state turn]
-    change InputKeysUnique (if opened.processLost then opened.input
-        else if _ then InputService.retire handled.input else handled.input) ∧
-      InputKeyExtends key state.input (if opened.processLost then opened.input
+    change InputPreparation key state.input (if opened.processLost then opened.input
         else if _ then InputService.retire handled.input else handled.input)
     split
     · exact openedSafe
     · split
-      · obtain ⟨valid, extension⟩ := retiringExtends handledSafe.1 key
-        exact ⟨valid, openedSafe.2.trans (handledSafe.2.trans extension)⟩
-      · exact ⟨handledSafe.1, openedSafe.2.trans handledSafe.2⟩
+      · exact openedSafe.trans (handledSafe.trans (.retired handledSafe.unique))
+      · exact openedSafe.trans handledSafe
   let final := if transported.processLost then transported.input
     else if turn.shutdown then Frame.shutdownPreparedInput (beginDirectorStatus transported turn).1 turn
     else (prepareInbox transported turn).state.input
-  change InputKeysUnique final ∧ InputKeyExtends key state.input final
+  change InputPreparation key state.input final
   dsimp only [final]
   by_cases lost : transported.processLost = true
   · rw [ite_eq_left lost]
@@ -460,99 +462,14 @@ private theorem evaluationInputExtends (state : State) (turn : Turn)
       let director := (beginDirectorStatus transported turn).1
       have same := (Frame.beginDirectorStatus_stable transported turn).2
       change director.input = transported.input at same
-      have directorSafe := transportedSafe.1
+      have directorSafe := transportedSafe.unique
       rw [← same] at directorSafe
-      obtain ⟨valid, extension⟩ := shutdownTrailExtends (Frame.shutdown_input_trace director turn)
+      have extension := shutdownTrailPrepared (Frame.shutdown_input_trace director turn)
         directorSafe key
       rw [same] at extension
-      exact ⟨valid, transportedSafe.2.trans extension⟩
+      exact transportedSafe.trans extension
     · rw [ite_eq_right closing, Frame.prepareInbox_input]
       exact transportedSafe
-
-private theorem housekeepingGroups (framed : Housekeeping.InputFrame before after) (key : OperationKey) :
-    projectedInputGroups after key = projectedInputGroups before key := by
-  cases framed with
-  | unchanged => rfl
-  | @canceled entry _ _ _ _ plan found _ =>
-    have sameKey := plan.keyUnchanged
-    by_cases same : plan.next.key = key
-    · have oldKey := sameKey.symm.trans same
-      have oldSelected : before.entry key = some entry := by
-        simpa only [oldKey] using found
-      have nextSelected : (Housekeeping.replaceEntry before plan.next).entry key = some plan.next := by
-        unfold Housekeeping.replaceEntry InputService.State.entry
-        rw [← same]
-        apply InputService.find_replace_present before.entries plan.next entry
-        simpa [InputService.State.entry, sameKey] using found
-      simp [projectedInputGroups, nextSelected, oldSelected, plan.groupUnchanged]
-    · unfold projectedInputGroups Housekeeping.replaceEntry InputService.State.entry
-      rw [InputService.find_replace_other before.entries plan.next key same]
-
-private theorem shutdownTrailGroups (trail : ShutdownInputTrail before after) (key : OperationKey) :
-    projectedInputGroups after key = projectedInputGroups before key := by
-  induction trail with
-  | same => rfl
-  | @replace input entry _ found edit ih =>
-    rw [← ih]
-    by_cases same : edit.next.key = key
-    · have oldKey := edit.keyUnchanged.symm.trans same
-      have oldSelected : input.entry key = some entry := by
-        simpa only [oldKey] using found
-      have nextSelected : (Housekeeping.replaceEntry input edit.next).entry key = some edit.next := by
-        unfold Housekeeping.replaceEntry InputService.State.entry
-        rw [← same]
-        apply InputService.find_replace_present input.entries edit.next entry
-        simpa [InputService.State.entry, edit.keyUnchanged] using found
-      simp [projectedInputGroups, nextSelected, oldSelected, edit.groupUnchanged]
-    · unfold projectedInputGroups Housekeeping.replaceEntry InputService.State.entry
-      rw [InputService.find_replace_other input.entries edit.next key same]
-
-private theorem evaluationInputGroups (state : State) (turn : Turn) (key : OperationKey) :
-    projectedInputGroups (Frame.evaluationInput state turn) key = projectedInputGroups state.input key := by
-  let opened := (reopen state turn).1
-  let handled := (serviceHousekeeping opened turn).1
-  have first : projectedInputGroups opened.input key = projectedInputGroups state.input key := by
-    rcases Frame.reopen_input state turn with same | retired
-    · change opened.input = state.input at same
-      rw [same]
-    · change opened.input = InputService.retire state.input at retired
-      rw [retired, retireGroups]
-  have second : projectedInputGroups handled.input key = projectedInputGroups opened.input key := by
-    rcases Frame.serviceHousekeeping_input opened turn with unchanged | responded | unavailable
-    · change handled.input = opened.input at unchanged
-      rw [unchanged]
-    · obtain ⟨evidence, _, responded⟩ := responded
-      change handled.input = _ at responded
-      rw [responded]
-      exact housekeepingGroups (Housekeeping.service_input_frame _ _ _ evidence) key
-    · obtain ⟨_, unavailable⟩ := unavailable
-      change handled.input = _ at unavailable
-      rw [unavailable, Housekeeping.serviceWithoutResponse_input]
-  let transported := (prepareTransport state turn).1
-  have third : projectedInputGroups transported.input key = projectedInputGroups state.input key := by
-    rw [show transported.input = _ from Frame.prepareTransport_input state turn]
-    change projectedInputGroups (if opened.processLost then opened.input
-      else if _ then InputService.retire handled.input else handled.input) key = _
-    split
-    · exact first
-    · split
-      · rw [retireGroups, second, first]
-      · exact second.trans first
-  change projectedInputGroups (if transported.processLost then transported.input
-    else if turn.shutdown then Frame.shutdownPreparedInput (beginDirectorStatus transported turn).1 turn
-    else (prepareInbox transported turn).state.input) key = _
-  by_cases lost : transported.processLost = true
-  · rw [ite_eq_left lost]
-    exact third
-  · rw [ite_eq_right lost]
-    by_cases closing : turn.shutdown = true
-    · rw [ite_eq_left closing]
-      let director := (beginDirectorStatus transported turn).1
-      have groups := shutdownTrailGroups (Frame.shutdown_input_trace director turn) key
-      rw [(Frame.beginDirectorStatus_stable transported turn).2] at groups
-      exact groups.trans third
-    · rw [ite_eq_right closing, Frame.prepareInbox_input]
-      exact third
 
 private theorem stepEndInputExtends (reachable : Reachable turns prior state)
     (stepped : step state turn effects next)
@@ -571,41 +488,22 @@ private theorem stepEndInputExtends (reachable : Reachable turns prior state)
   rw [← finished]
   cases retired
   · exact servicedSafe
-  · obtain ⟨valid, extended⟩ := retiringExtends servicedSafe.1 key
-    exact ⟨valid, servicedSafe.2.trans extended⟩
+  · have retiredSafe : InputPreparation key serviced (InputService.retire serviced) :=
+      .retired servicedSafe.1
+    exact ⟨retiredSafe.unique, servicedSafe.2.trans retiredSafe.extended⟩
 
 private theorem stepInputExtends (reachable : Reachable turns prior state)
     (stepped : step state turn effects next) (unique : InputKeysUnique state.input) (key : OperationKey) :
     InputKeysUnique next.input ∧ InputKeyExtends key state.input next.input := by
-  obtain ⟨evaluatedUnique, evaluated⟩ := evaluationInputExtends state turn unique key
-  obtain ⟨nextUnique, followed⟩ := stepEndInputExtends reachable stepped evaluatedUnique key
-  exact ⟨nextUnique, evaluated.trans followed⟩
-
-private theorem create_input_empty (created : create scenario = .ok state) : state.input = {} := by
-  by_cases invalid : scenario.recipient ≤ 0
-  · simp [create, invalid] at created
-    contradiction
-  cases terminal : Terminal.initial scenario.rows scenario.cols with
-  | error cause =>
-      simp [create, invalid, terminal] at created
-      contradiction
-  | ok value =>
-      cases outer : OuterInput.configureSubmit {} [13] with
-      | error cause =>
-          simp [create, invalid, terminal, outer] at created
-          contradiction
-      | ok initial =>
-          simp [create, invalid, terminal, outer] at created
-          let expected : State :=
-            { scenario, terminal := value, outer := initial, requestChannel := scenario.invocation }
-          change Except.ok expected = Except.ok state at created
-          rw [← Except.ok.inj created]
+  have evaluated := evaluationInputPrepared state turn unique key
+  obtain ⟨nextUnique, followed⟩ := stepEndInputExtends reachable stepped evaluated.unique key
+  exact ⟨nextUnique, evaluated.extended.trans followed⟩
 
 theorem reachable_input_keys (reachable : Reachable turns effects state) :
     InputKeysUnique state.input := by
   induction reachable with
   | initial created =>
-    rw [create_input_empty created]
+    obtain ⟨_, _, rfl⟩ := create_eq created
     simp [InputKeysUnique]
   | extend previous stepped unique =>
     exact (stepInputExtends previous stepped unique ⟨⟨"", "", ⟨0, 0⟩⟩, 0, ""⟩).1
@@ -623,17 +521,15 @@ private theorem reachable_input_attempts_agree (reachable : Reachable turns effe
     (key : OperationKey) : InputAttemptsAgree state.input (Frame.ordinaryWrites state.writes) key := by
   induction reachable with
   | initial created =>
-    have empty := create_input_empty created
-    have noWrites := (create_message_fields created).2.2.1
-    simp [InputAttemptsAgree, Frame.ordinaryWrites, noWrites, projectedInputGroups,
-      InputService.State.entry, inputAttemptIdentities, empty] <;> rfl
+    obtain ⟨_, _, rfl⟩ := create_eq created
+    rfl
   | @extend turns prior source turn emitted final previous stepped ih =>
     have valid := reachable_input_keys previous
-    have prepared := (evaluationInputExtends source turn valid key).1
+    have prepared := evaluationInputPrepared source turn valid key
     have carried : InputAttemptsAgree (Frame.evaluationInput source turn)
         (Frame.ordinaryWrites source.writes) key := by
       unfold InputAttemptsAgree at ih ⊢
-      rw [evaluationInputGroups]
+      rw [prepared.groups]
       exact ih
     obtain ⟨_, serviced, retired, finished, added, writes, _, ordinary⟩ :=
       Frame.evaluate_factor (Frame.reachableNonordinary previous) stepped
@@ -643,7 +539,7 @@ private theorem reachable_input_attempts_agree (reachable : Reachable turns effe
       · change serviced = Frame.evaluationInput source turn at same
         rw [same, empty, List.append_nil]
         exact carried
-      · exact carried.edit prepared (InputService.service_accounting_edit called)
+      · exact carried.edit prepared.unique (InputService.service_accounting_edit called)
     change (if retired then InputService.retire serviced else serviced) = final.input at finished
     rw [writes, ← finished]
     cases retired
@@ -734,7 +630,7 @@ theorem input_unbound_no_requests (reachable : Reachable turns effects state)
     obtain ⟨id, write⟩ := request
     obtain ⟨_, addressed⟩ := matchingKey (List.mem_filter.mp present).2
     obtain ⟨entry, stored, target, _⟩ := stepWriteAuthorized previous stepped present
-    have evaluatedUnique := (evaluationInputExtends source turn valid key).1
+    have evaluatedUnique := (evaluationInputPrepared source turn valid key).unique
     have evaluatedAbsent := (stepEndInputExtends previous stepped evaluatedUnique key).2.absent_before absent
     have sameKey : entry.key = key := (WriteTarget.ordinary.inj (addressed.symm.trans target)).1.symm
     exact InputService.entry_absent evaluatedAbsent entry stored sameKey
@@ -747,30 +643,49 @@ private theorem InputKeyExtends.preserveSettled (extended : InputKeyExtends key 
   obtain ⟨row, free, _⟩ := Input.settledContinuation old.reachable settled trace
   exact ⟨next, found, identity, row, free⟩
 
-private theorem input_settled_step (reachable : Reachable turns prior state)
+private theorem input_settled_step_no_requests (reachable : Reachable turns prior state)
     (stepped : step state turn effects next) (key : OperationKey)
     (bound : state.input.entry key = some old) (settled : old.current.row = .settled disposition) :
-    ∃ current, next.input.entry key = some current ∧ current.identity = old.identity ∧
-      current.current.row = .settled disposition ∧ current.current.live.permit = false ∧
-      inputWriteRequests key effects = [] := by
-  have unique := reachable_input_keys reachable
-  obtain ⟨current, found, identity, row, free⟩ :=
-    (stepInputExtends reachable stepped unique key).2.preserveSettled bound settled
-  refine ⟨current, found, identity, row, free, ?_⟩
+    inputWriteRequests key effects = [] := by
   apply List.eq_nil_iff_forall_not_mem.mpr
   intro request present
   obtain ⟨id, write⟩ := request
   obtain ⟨_, addressed⟩ := matchingKey (List.mem_filter.mp present).2
   obtain ⟨entry, stored, target, permit⟩ := stepWriteAuthorized reachable stepped present
-  obtain ⟨evaluatedUnique, projected⟩ := evaluationInputExtends state turn unique key
-  obtain ⟨observed, atKey, _, _, idle⟩ := projected.preserveSettled bound settled
+  have prepared := evaluationInputPrepared state turn (reachable_input_keys reachable) key
+  obtain ⟨observed, atKey, _, _, idle⟩ := prepared.extended.preserveSettled bound settled
   have sameKey : entry.key = key := (WriteTarget.ordinary.inj (addressed.symm.trans target)).1.symm
-  have liveEntry := memberLookup (Frame.evaluationInput state turn).entries entry evaluatedUnique stored
+  have liveEntry := memberLookup (Frame.evaluationInput state turn).entries entry prepared.unique stored
   change (Frame.evaluationInput state turn).entry entry.key = some entry at liveEntry
   rw [sameKey, atKey] at liveEntry
   have equal : observed = entry := Option.some.inj liveEntry
   rw [← equal, idle] at permit
   cases permit
+
+private theorem trace_input (reachable : Reachable before prior state)
+    (following : Runner.Trace state turns effects next) (key : OperationKey) :
+    InputKeyExtends key state.input next.input ∧
+      ∀ old disposition, state.input.entry key = some old →
+        old.current.row = .settled disposition → inputWriteRequests key effects = [] := by
+  induction turns generalizing state before prior effects with
+  | nil =>
+    have equal := Except.ok.inj following
+    cases equal
+    exact ⟨.refl key next.input, fun _ _ _ _ => rfl⟩
+  | cons turn tail ih =>
+    obtain ⟨_, _, _, advanced, continued, rfl⟩ := following.cons_cases
+    have first := (stepInputExtends reachable advanced (reachable_input_keys reachable) key).2
+    obtain ⟨rest, quiet⟩ := ih (.extend reachable advanced) continued
+    refine ⟨first.trans rest, ?_⟩
+    intro old disposition bound settled
+    obtain ⟨intermediate, found, _, stepSettled, _⟩ := first.preserveSettled bound settled
+    rw [input_write_requests_append, input_settled_step_no_requests reachable advanced key bound settled,
+      quiet intermediate disposition found stepSettled, List.nil_append]
+
+theorem input_projection_continuation (reachable : Reachable before prior state)
+    (following : Runner.Trace state turns effects next) (key : OperationKey) :
+    InputKeyExtends key state.input next.input :=
+  (trace_input reachable following key).1
 
 theorem settled_input_continuation (reachable : Reachable before prior state)
     (following : Runner.Trace state turns effects next) (key : OperationKey)
@@ -778,89 +693,19 @@ theorem settled_input_continuation (reachable : Reachable before prior state)
     ∃ current, next.input.entry key = some current ∧ current.identity = old.identity ∧
       current.current.row = .settled disposition ∧ current.current.live.permit = false ∧
       inputWriteRequests key effects = [] := by
-  induction turns generalizing state before prior old effects with
-  | nil =>
-    have equal := Except.ok.inj following
-    cases equal
-    exact ⟨old, bound, rfl, settled,
-      (Input.settledContinuation old.reachable settled (Input.Trace.nil (s := old.current))).2.1, rfl⟩
-  | cons turn tail ih =>
-    unfold Runner.Trace Runner.run at following
-    cases advanced : evaluate state turn with
-    | error cause =>
-        rw [advanced] at following
-        cases following
-    | ok outcome =>
-        obtain ⟨middle, firstEffects⟩ := outcome
-        rw [advanced] at following
-        change (do
-          let (last, rest) ← run middle tail
-          pure (last, firstEffects ++ rest)) = .ok (next, effects) at following
-        cases continued : Runner.run middle tail with
-        | error cause =>
-            rw [continued] at following
-            cases following
-        | ok outcome =>
-            obtain ⟨last, rest⟩ := outcome
-            rw [continued] at following
-            have equal : (last, firstEffects ++ rest) = (next, effects) :=
-              Except.ok.inj following
-            cases equal
-            obtain ⟨intermediate, found, identity, stepSettled, _, silent⟩ :=
-              input_settled_step reachable advanced key bound settled
-            obtain ⟨current, final, finalIdentity, finalSettled, free, tailSilent⟩ :=
-              ih (.extend reachable advanced) continued found stepSettled
-            exact ⟨current, final, finalIdentity.trans identity, finalSettled, free,
-              by simp [input_write_requests_append, silent, tailSilent]⟩
-
-theorem input_projection_continuation (reachable : Reachable before prior state)
-    (following : Runner.Trace state turns effects next) (key : OperationKey) :
-    InputKeyExtends key state.input next.input := by
-  induction turns generalizing state before prior effects with
-  | nil =>
-    have equal := Except.ok.inj following
-    cases equal
-    exact .refl key next.input
-  | cons turn tail ih =>
-    unfold Runner.Trace Runner.run at following
-    cases advanced : evaluate state turn with
-    | error cause =>
-        rw [advanced] at following
-        cases following
-    | ok outcome =>
-        obtain ⟨middle, firstEffects⟩ := outcome
-        rw [advanced] at following
-        change (do
-          let (last, rest) ← run middle tail
-          pure (last, firstEffects ++ rest)) = .ok (next, effects) at following
-        cases continued : Runner.run middle tail with
-        | error cause =>
-            rw [continued] at following
-            cases following
-        | ok outcome =>
-            obtain ⟨last, rest⟩ := outcome
-            rw [continued] at following
-            have equal : (last, firstEffects ++ rest) = (next, effects) :=
-              Except.ok.inj following
-            cases equal
-            have first := (stepInputExtends reachable advanced (reachable_input_keys reachable) key).2
-            exact first.trans (ih (.extend reachable advanced) continued)
-theorem input_projection (_reachable : Reachable turns effects state) (key : OperationKey) :
-    ∀ entry, state.input.entry key = some entry →
-      Input.Trace entry.identity (Input.initial entry.identity) entry.history entry.current := by
-  intro entry _
-  exact entry.reachable
+  obtain ⟨extension, quiet⟩ := trace_input reachable following key
+  obtain ⟨current, found, identity, row, free⟩ := extension.preserveSettled bound settled
+  exact ⟨current, found, identity, row, free, quiet old disposition bound settled⟩
 
 attribute [spec_entry] inputWriteRequests freshInputAttempts input_attempt_count_append
-  input_write_requests_append input_attempts_append input_unknown_write_counts
+  input_write_requests_append input_unknown_write_counts
   input_untouched_write_counts_zero input_suffix_does_not_add_attempt
   InputKeyExtends InputKeyExtends.refl InputKeyExtends.trans
   InputKeyExtends.retire InputKeyExtends.replace InputKeyExtends.insert
-  input_projection input_projection_continuation reachable_input_keys InputKeysUnique
+  input_projection_continuation reachable_input_keys InputKeysUnique
   InputKeyExtends.table_edit projectedInputAttempts input_attempt_count at_most_one_input_attempt
   input_unbound_no_requests settled_input_continuation
 
-#print axioms input_projection
 #print axioms input_attempt_count_append
 #print axioms input_projection_continuation
 #print axioms input_attempt_count

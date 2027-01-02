@@ -36,20 +36,20 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     else .reserved checked.reservation) at beforePhase
   change after.messagePhase = (if messageAttemptSeen notificationDestination before.writes record || record.possiblyEffective
     then .writing checked.reservation else .reserved checked.reservation) at afterPhase
-  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked (move := entry) previousRows target
+  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked before previousRows target
   rw [congrArg projection.owner owner] at matched
   by_cases seen : messageAttemptSeen notificationDestination before.writes record = true
   · have first : firstMessageEffect projection.key before.writes record = none := by
       simpa [seen] using firstEffect
     by_cases effective : record.possiblyEffective = true
     · have event : projection.eventsAt entry = some .suffix := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen, stage, effective]
       simp only [beforePhase, afterPhase, seen, Bool.true_or, ite_true, MessageProjection.phase,
         event, MessageView.ofRows]
       exact .laterWrite first (.suffix matched)
     · have event : projection.eventsAt entry = none := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen, stage, effective]
       simp only [beforePhase, afterPhase, seen, Bool.true_or, ite_true, event]
       exact .idleRecord first
@@ -57,7 +57,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     · have first : firstMessageEffect projection.key before.writes record = some notificationDestination.id := by
         simpa [seen, effective] using firstEffect
       have event : projection.eventsAt entry = some (.write notificationDestination.id.toNat) := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard]
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard]
       have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       simp only [beforePhase, afterPhase, unseen, effective, Bool.false_or, Bool.false_eq_true, ite_false,
         ite_true, MessageProjection.phase, event, MessageView.ofRows]
@@ -65,35 +65,17 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     · have first : firstMessageEffect projection.key before.writes record = none := by
         simpa [effective] using firstEffect
       have event : projection.eventsAt entry = none := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen]
       have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       have noEffect : record.possiblyEffective = false := Bool.eq_false_iff.mpr effective
       simp only [beforePhase, afterPhase, unseen, noEffect, Bool.false_or, Bool.false_eq_true, ite_false, event]
       exact .idleRecord first
 
-theorem activeWrite_complete_has_effect (active : ActiveWrite) (write : WriteRequest)
-    (result : WriteResult) (next : ActiveWrite) (id : RequestId)
-    (accepted : active.advance write result = .ok (.complete next)) :
-    (⟨id, write, result⟩ : WriteRecord).possiblyEffective = true := by
-  cases result with
-  | possibleIO => rfl
-  | accepted count =>
-    by_cases empty : count = 0
-    · simp only [ActiveWrite.advance, empty, ite_true] at accepted
-      split at accepted <;> (first | contradiction | cases accepted)
-    · simp [WriteRecord.possiblyEffective, Nat.pos_of_ne_zero empty]
-  | failed =>
-    simp only [ActiveWrite.advance] at accepted
-    split at accepted <;> (first | contradiction | cases accepted)
-  | noIO =>
-    cases target : active.target <;> simp [ActiveWrite.advance, target] at accepted <;>
-      split at accepted <;> cases accepted
-
 def notificationRecord (state : State) (turn : Turn) (id : RequestId) (write : WriteRequest)
     (result : WriteResult) (next : Notification) : State :=
   let logged := recordWrite state id write result
-  journal state { logged.1 with notification := some next } turn (.write logged.2)
+  journal state { logged.1 with delivery := .writing next } turn (.write logged.2)
 
 theorem notificationRecord_advance (projection : MessageProjection) (state : State) (turn : Turn)
     (id : RequestId) (write : WriteRequest) (result : WriteResult) (active next : Notification)
@@ -111,15 +93,15 @@ theorem notificationRecord_advance (projection : MessageProjection) (state : Sta
     (effectHistory : active.effective = messageAttemptSeen ⟨projection.key, active.reservation.id⟩
       state.writes ⟨id, write, result⟩) :
     projection.Advance state (notificationRecord state turn id write result next) := by
-  let after := { (recordWrite state id write result).1 with notification := some next }
+  let after := { (recordWrite state id write result).1 with delivery := .writing next }
   unfold notificationRecord
   apply literalJournal_advance projection state after turn ⟨id, write, result⟩ authority checked
     rfl rfl rfl rfl database recipient owner (by simpa [authorized] using target)
     (by simpa [authorized] using positive) priorRows
     stage (by simpa [authorized] using addressed)
   · simp [State.messagePhase, running, unfenced, idleAccounting, inProgress, authorized, effectHistory]
-  · simp [after, State.messagePhase, recordWrite, running, unfenced, idleAccounting, authorized, sameReservation,
-      effective, effectHistory]
+  · simp [after, State.messagePhase, recordWrite, running, unfenced, State.pending, State.notification,
+      DeliveryState.pending, DeliveryState.notification, authorized, sameReservation, effective, effectHistory]
 
 theorem activeWrite_advance_valid (active : ActiveWrite) (write : WriteRequest) (result : WriteResult)
     (target : write.target = active.target) (stage : write.stage = .literal) (attempt : write.attempt = active.attempt)
@@ -184,7 +166,7 @@ theorem resolveNotificationWrite_advance (projection : MessageProjection) (state
     exact recorded updated rfl rfl
   | complete next =>
     simp only [resolveNotificationWrite, observed, target]
-    have effective := activeWrite_complete_has_effect active.write write result next id observed
+    have effective := (ActiveWrite.advance_fields observed).2.2 id
     exact (recorded { active with write := next, effective := true } rfl
       (by simp only [effective, Bool.or_true])).trans (completion next observed)
   | stopped unknown =>

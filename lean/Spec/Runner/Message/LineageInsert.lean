@@ -3,18 +3,6 @@ import Spec.Runner.Message.Lineage
 
 namespace Runner
 
-@[spec_entry] theorem MessageLineage.pending_recipient {state : State} {pending : Accounting}
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
-    (present : state.pending = some pending) : pending.reservation.recipient = state.scenario.recipient := by
-  obtain ⟨frozen, pinned, reservation⟩ := coherent.pendingFrozen pending present
-  simpa only [reservation] using (lineage.frozenValid frozen pinned).1
-
-@[spec_entry] theorem MessageLineage.active_recipient {state : State} {active : Notification}
-    (lineage : MessageLineage state) (coherent : ReservationCoherent state)
-    (present : state.notification = some active) : active.reservation.recipient = state.scenario.recipient := by
-  obtain ⟨frozen, pinned, reservation⟩ := coherent.activeFrozen active present
-  simpa only [reservation] using (lineage.frozenValid frozen pinned).1
-
 @[spec_entry] theorem insertMessage_lineage (state : State) (turn : Turn) (row : Storage.MessageRow)
     (lineage : MessageLineage state) : MessageLineage (insertMessage state turn row).1 := by
   unfold insertMessage

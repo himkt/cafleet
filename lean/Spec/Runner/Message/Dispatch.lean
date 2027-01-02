@@ -38,7 +38,7 @@ def notificationTargetFree (state : State) (active : Notification) : Bool :=
       checked.write.request turn.now = some write → preview.reservation = active.reservation → preview.rows = state.queued →
       let stamped := if checked.attemptedAt.isSome then checked else { checked with attemptedAt := some turn.previewAttemptStamp }
       let attemptEvidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
-      let sent := request { state with notification := some stamped, attemptEvidence } turn (.ptyWrite write) (some preview)
+      let sent := request { state with delivery := .writing stamped, attemptEvidence } turn (.ptyWrite write) (some preview)
       motive (if sent.response == .processLost then
         (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
       else match writeResult sent.response with
@@ -114,7 +114,7 @@ theorem advanceNotification_preserves (state : State) (turn : Turn) (active : No
       stamped.reservation = active.reservation → stamped.write = active.write →
       active.write.request turn.now = some write →
       let evidence := stamped.attemptedAt.map fun time => (⟨stamped.reservation, time⟩ : Queue.Attempt)
-      let sent := request { state with notification := some stamped, attemptEvidence := evidence }
+      let sent := request { state with delivery := .writing stamped, attemptEvidence := evidence }
         turn (.ptyWrite write) (some preview)
       motive sent.state ∧ motive (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write)) ∧
         ∀ result, motive (resolveNotificationWrite sent.state turn stamped sent.id write result).1) :

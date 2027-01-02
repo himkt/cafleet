@@ -238,10 +238,8 @@ private def checkDirectorRegistration : IO Unit := do
         after.placements.map (·.windowName), after.sessions.map (·.fleet))
       (0, some label, [some label], [some boot.id])
   let moved := some (launch.session, "@2", launch.paneId)
-  match Broker.registerFleet before boot launch "main" moved with
-  | .error cause =>
-    expectExact "Director refuses a changed pane context" cause (.paneContext context moved)
-  | .ok _ => throw (IO.userError "Director accepted a changed pane context")
+  expectFailure "Director refuses a changed pane context"
+    (Broker.registerFleet before boot launch "main" moved) (.paneContext context moved)
 
 #eval checkDirectorRegistration
 
