@@ -112,7 +112,7 @@ A recognized interaction selects a rule from the backend's measured layouts. The
 
 ## Conformance
 
-[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. The [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) maps Go CLI tests and release checks to these contracts.
+[Spec.lean](lean/Spec.lean) imports the Lean contract modules. Start with the module referenced by the operation and use its `[spec_entry]` declarations for supporting results. The [contributing guide](docs/docs/contributing.md#proofs-and-runtime-tests) maps Go CLI tests and native behavior checks to these contracts.
 
 ## Database schema
 

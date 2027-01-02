@@ -1,4 +1,4 @@
-import Spec.Runner
+import Spec.Runner.Message.Dispatch
 
 namespace Runner.Frame
 
@@ -128,12 +128,6 @@ private theorem finishProcessLossNonordinary (safe : Nonordinary state) :
 
 private theorem journalNonordinary {rows : MessageRows before.queued action after.queued}
     (safe : Nonordinary after) : Nonordinary (journal before after turn action rows) := safe
-
-private theorem chooseNonordinary {condition : Prop} [Decidable condition]
-    {selected fallback : State × List Effect}
-    (valid : Nonordinary selected.1) (otherwise : Nonordinary fallback.1) :
-    Nonordinary (if condition then selected else fallback).1 := by
-  split <;> assumption
 
 private theorem accountNonordinary (safe : Nonordinary state) :
     Nonordinary (applyAccounting state pending reply).1 := by
@@ -447,80 +441,14 @@ private theorem resolveNotificationNonordinary {active : Notification} {id : Req
 private theorem advanceNonordinary {active : Notification} (safe : Nonordinary state)
     (activeSafe : NonordinaryTarget active.write.target) :
     Nonordinary (advanceNotification state turn active echoChecked).1 := by
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split
-  · exact safe
-  split
-  · split
-    · exact fenceNonordinary (state := state) (owner := state.scenario.owner) safe
-    · exact safe
-  split
-  · split
-    · exact stopNonordinary safe activeSafe
-    · exact safe
-  split
+  apply advanceNotification_preserves state turn active echoChecked Nonordinary safe
   · exact fenceNonordinary (state := state) (owner := state.scenario.owner) safe
-  ·
-    let echoed := active.echoedPrefix state
-    have echoedWrite {next : Notification} (observed :
-        echoed.bind (fun count => some {active with echoed := count}) = some next) :
-        next.write = active.write := by
-      cases echo : echoed with
-      | none => simp [echo] at observed
-      | some count =>
-        simp [echo] at observed
-        subst next
-        rfl
-    have stampedWrite (next : Notification) :
-        (if next.attemptedAt.isSome then next else {next with attemptedAt := some turn.previewAttemptStamp}).write =
-          next.write := by
-      split <;> rfl
-    have targetSafe {next : Notification} (same : next.write = active.write) :
-        NonordinaryTarget next.write.target := by rwa [same]
-    have queued {next : Notification} (same : next.write = active.write) :
-        Nonordinary {state with notification := some next} := withNotification safe (targetSafe same)
-    have abandoned {current : State} {write : WriteRequest}
-        {preview : Option (ValidatedPreview current.scenario.owner turn.owner turn.paneLocked)}
-        (prepared : Nonordinary current) (legal : NonordinaryRequest (.ptyWrite write)) :
-        Nonordinary (abandonOutstandingStep turn (request current turn (.ptyWrite write) preview).state
-          ((request current turn (.ptyWrite write) preview).id, .ptyWrite write)) :=
-      abandonStepNonordinary (requestWithPreviewNonordinary prepared legal)
-    repeat' first
-      | exact stopNonordinary safe (targetSafe rfl)
-      | exact stopNonordinary safe (targetSafe (echoedWrite (by assumption)))
-      | (apply requestWithPreviewNonordinary
-         · first
-           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact queued (stampedWrite active)
-           | exact queued (echoedWrite (by assumption))
-           | exact queued rfl
-         · apply requestLiteralNonordinary _ (by assumption)
-           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
-      | (apply resolveNotificationNonordinary
-         · apply requestWithPreviewNonordinary
-           · first
-             | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-             | exact queued (stampedWrite active)
-             | exact queued (echoedWrite (by assumption))
-             | exact queued rfl
-           · apply requestLiteralNonordinary _ (by assumption)
-             first | exact activeSafe | exact targetSafe (echoedWrite (by assumption))
-         · first
-           | exact targetSafe ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact targetSafe (stampedWrite active)
-           | exact targetSafe (echoedWrite (by assumption))
-           | exact activeSafe)
-      | (apply abandoned
-         · first
-           | exact queued ((stampedWrite _).trans (echoedWrite (by assumption)))
-           | exact queued (stampedWrite active)
-           | exact queued (echoedWrite (by assumption))
-           | exact queued rfl
-         · apply requestLiteralNonordinary _ (by assumption)
-           first | exact activeSafe | exact targetSafe (echoedWrite (by assumption)))
-      | apply chooseNonordinary
-      | split
+  · exact stopNonordinary safe activeSafe
+  · intro stamped write preview _ same selected evidence sent
+    have target : NonordinaryTarget stamped.write.target := by rwa [same]
+    have next : Nonordinary sent.state :=
+      requestWithPreviewNonordinary (withNotification safe target) (requestLiteralNonordinary activeSafe selected)
+    exact ⟨next, abandonStepNonordinary next, fun _ => resolveNotificationNonordinary next target⟩
 
 private theorem startLiteralNonordinary {insertion : String} (safe : Nonordinary state) :
     Nonordinary (startLiteral state turn frozen insertion).1 := by

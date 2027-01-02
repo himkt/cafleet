@@ -19,15 +19,6 @@ private theorem noAwaitingLiteral_of_targetFree {state : State} {active : Notifi
     simpa only [same, beq_iff_eq] using pin.target
   exact Bool.noConfusion (clear.symm.trans (congrArg Bool.not blocked))
 
-private theorem stopNotification_echo_eq (state : State) (turn : Turn) (active checked : Notification)
-    (reservation : checked.reservation = active.reservation) (write : checked.write = active.write)
-    (effective : checked.effective = active.effective) (attempt : checked.attemptedAt = active.attemptedAt) :
-    stopNotification state turn checked false = stopNotification state turn active false := by
-  cases active
-  cases checked
-  dsimp only at reservation write effective attempt
-  subst_vars
-  rfl
 
 set_option maxHeartbeats 3000000 in
 @[spec_entry] theorem advanceNotification_supported (projection : MessageProjection) (state : State) (turn : Turn)

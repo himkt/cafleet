@@ -1,4 +1,4 @@
-import Spec.Runner
+import Spec.Runner.Message.Dispatch
 
 namespace Runner
 
@@ -117,14 +117,13 @@ theorem resolveNotificationWrite_scenario (state : State) (turn : Turn) (active 
 
 theorem advanceNotification_scenario (state : State) (turn : Turn) (active : Notification) (echo : Bool) :
     (advanceNotification state turn active echo).1.scenario = state.scenario := by
-  have selected (guard : Bool) (yes no : State × List Effect)
-      (onTrue : yes.1.scenario = state.scenario) (onFalse : no.1.scenario = state.scenario) :
-      (if guard then yes else no).1.scenario = state.scenario := by
-    split <;> assumption
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first | rfl | rw [stopNotification_scenario] | rw [abandonOutstandingStep_scenario] |
-    rw [resolveNotificationWrite_scenario] | apply selected | (dsimp only) | split
+  apply advanceNotification_preserves state turn active echo (fun next => next.scenario = state.scenario)
+  · rfl
+  · rfl
+  · exact stopNotification_scenario _ _ _ _
+  · intro stamped write preview _ _ _ evidence sent
+    exact ⟨rfl, abandonOutstandingStep_scenario turn sent.state _,
+      fun result => resolveNotificationWrite_scenario sent.state turn stamped sent.id write result⟩
 
 theorem startLiteral_scenario (state : State) (turn : Turn) (frozen : FrozenNotification) (insertion : String) :
     (startLiteral state turn frozen insertion).1.scenario = state.scenario := by

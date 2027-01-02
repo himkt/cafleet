@@ -1,4 +1,4 @@
-import Spec.Runner
+import Spec.Runner.Message.Dispatch
 
 namespace Runner
 
@@ -213,72 +213,15 @@ set_option maxHeartbeats 2000000 in
     (echoChecked : Bool) (consistent : ReservationCoherent state) (idle : state.pending = none)
     (backed : ∃ frozen, state.frozen = some frozen ∧ frozen.reservation = active.reservation) :
     ReservationCoherent (advanceNotification state turn active echoChecked).1 := by
-  obtain ⟨frozen, backing, same⟩ := backed
-  have issue (updated : Notification) (matching : frozen.reservation = updated.reservation)
-      (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) :
-      ReservationCoherent (match updated.write.request turn.now with
-        | some write =>
-          let stamped := if updated.attemptedAt.isSome then updated
-            else { updated with attemptedAt := some turn.previewAttemptStamp }
-          let evidence := stamped.attemptedAt.map fun attemptedAt =>
-            (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
-          let sent := request { state with notification := some stamped, attemptEvidence := evidence }
-            turn (.ptyWrite write) (some preview)
-          if sent.response == Response.processLost then
-            (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
-          else match writeResult sent.response with
-          | some result =>
-            let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
-            (outcome.1, sent.effect :: outcome.2)
-          | _ => (sent.state, [sent.effect])
-        | _ => stopNotification state turn updated false).1 := by
-    split
-    next write issued =>
-      let stamped := if updated.attemptedAt.isSome then updated
-        else { updated with attemptedAt := some turn.previewAttemptStamp }
-      have sameStamp : frozen.reservation = stamped.reservation := by
-        unfold stamped
-        split <;> exact matching
-      let evidence := stamped.attemptedAt.map fun attemptedAt =>
-        (⟨stamped.reservation, attemptedAt⟩ : Queue.Attempt)
-      let sent := request { state with notification := some stamped, attemptEvidence := evidence }
-        turn (.ptyWrite write) (some preview)
-      have next : ReservationCoherent sent.state := installedActive rfl idle backing sameStamp
-      change ReservationCoherent (if sent.response == Response.processLost then
-        (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write), [sent.effect])
-        else match writeResult sent.response with
-        | some result =>
-          let outcome := resolveNotificationWrite sent.state turn stamped sent.id write result
-          (outcome.1, sent.effect :: outcome.2)
-        | _ => (sent.state, [sent.effect])).1
-      split
-      · exact (abandoned_step sent.state turn (sent.id, .ptyWrite write) next).1
-      split
-      · exact resolve_literal_coherent _ _ _ _ _ _ idle ⟨frozen, backing, sameStamp⟩
-      · exact next
-    · exact stop_coherent _ _ _ _ idle
-  unfold advanceNotification
-  dsimp only [Id.run, Pure.pure, Bind.bind]
-  split
-  · exact consistent
-  split
-  · split
-    · exact noOperations rfl rfl
-    · exact consistent
-  split
-  · split
-    · exact stop_coherent _ _ _ _ idle
-    · exact consistent
-  split
+  apply advanceNotification_preserves state turn active echoChecked ReservationCoherent consistent
   · exact noOperations rfl rfl
-  split
-  · exact issue active same _
-  · generalize echoed : active.echoedPrefix state = kept
-    cases kept with
-    | none => exact stop_coherent _ _ _ _ idle
-    | some count =>
-      dsimp only [Option.bind]
-      exact issue { active with echoed := count } same _
+  · exact stop_coherent _ _ _ _ idle
+  · intro stamped write preview reservation _ _ evidence sent
+    obtain ⟨frozen, backing, same⟩ := backed
+    have matchesStamp := same.trans reservation.symm
+    have next : ReservationCoherent sent.state := installedActive rfl idle backing matchesStamp
+    exact ⟨next, (abandoned_step sent.state turn (sent.id, .ptyWrite write) next).1,
+      fun _ => resolve_literal_coherent _ _ _ _ _ _ idle ⟨frozen, backing, matchesStamp⟩⟩
 
 @[spec_entry] theorem start_literal_coherent (state : State) (turn : Turn) (frozen : FrozenNotification)
     (insertion : String) (idle : state.pending = none) (backing : state.frozen = some frozen) :

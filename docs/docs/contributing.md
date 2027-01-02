@@ -54,7 +54,7 @@ Keep executable scenarios in `lean/*Review.lean`. The proof task runs every matc
 
 State required theorem obligations with independent propositions in the verifier and review the `#print axioms` output when adding a result. Run `mise //:proof` locally on Linux or macOS. CI checks Lean on Ubuntu and the Go runtime on Linux and macOS. The proof task builds a temporary copy with the pinned Lean and Lake versions, treats warnings as errors and checks the module graph, independently stated theorem types and axiom dependencies. Each checked declaration's transitive axiom dependencies must be among `propext`, `Classical.choice` and `Quot.sound`.
 
-Run `mise //:test` for the Go unit tests. Check the effects of native operations during release acceptance. Use the guide’s operation links to identify the guarantees to check.
+Use the specification guide’s operation links to select the guarantees affected by a change. Run `mise //:test` for the Go tests. For changes to native interactions, verify the affected behavior in an isolated session.
 
 | Model and contract | What to verify in Go |
 |---|---|
@@ -64,7 +64,7 @@ Run `mise //:test` for the Go unit tests. Check the effects of native operations
 | `Input.lean` · Recover interrupted input | Distinguish a confirmed insert from a receipt reread. Check pane locking, runner synchronization and conditional settlement. |
 | `Input.lean` · Deliver terminal input | Exercise retained handoffs, expiry, suffix writes and reconciliation after possible progress. |
 
-The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. During release acceptance, check these assumptions against SQLite state and child bytes. Establish native execution and progress through their own observations.
+The models assume atomic transactions, correct ownership checks and exclusive writers. A retry from the beginning requires evidence of zero cumulative bytes under that exclusion. A short write followed by its remaining suffix counts as one attempt. Check these assumptions against SQLite state and the bytes written to the child. Verify native execution and progress separately.
 
 ### Installing the skills from your checkout
 
@@ -128,11 +128,11 @@ Record `yes` when every applicable requirement is established. Record `no` with 
 | Composer plans | For prompt and native exec each, empty-composer, typed-literal and post-submit captures with separate literal and submit-key stages. |
 | Request-bound answers | Allow and deny pre-stage captures and a continuation capture for each decision. Pin single-request semantics, focus/key stages, request-token revalidation and human/output race behavior. |
 
-Every claimed detector/composer/answer capability requires CAFleet-owned positive and adversarial replay fixtures, including redraw, wrapping, fragmented ANSI/UTF-8, alternate screens, competing forms and quoted transcript false positives. Every capture is real native PTY evidence from the installed native version on each registered multiplexer, including concurrent output/input and the observed-state race boundary. A submission plan is measured, not an assumed Enter mapping. [Release acceptance](#release-acceptance) owns the minimum policies, evidence fields and fault cases. A launch-help probe supplies no detector/composer/answer claim; missing minimum native evidence fails feature acceptance.
+For each new detector, composer or answer capability, capture the native behavior on each supported multiplexer. Record the frontend version, pane geometry and observed result. For submission and permission handling, verify the input bytes and the resulting native state. Add [replay fixtures](#native-screen-recording) and adversarial Go tests for redraws, fragmented ANSI and UTF-8, alternate screens, competing forms and quoted transcript text.
 
 ### Run a CAFleet Director delivery probe
 
-Use the candidate executable from the isolated release build and configure disposable backend homes. Run the probe on tmux and herdr against the frontend at the minimum version listed in the candidate's PTY delivery requirements. Use the [backend bindings](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/coding-agents.md) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/SPEC.md#recipient-pty-delivery) for expected outcomes.
+Build the candidate with `mise //:build` and configure disposable backend homes. Run the probe on tmux and herdr against the frontend at the minimum version listed in the candidate's PTY delivery requirements. Use the [backend bindings](https://github.com/himkt/cafleet/blob/main/assets/skills/cafleet/coding-agents.md) for selection and [Recipient PTY delivery](https://github.com/himkt/cafleet/blob/main/SPEC.md#recipient-pty-delivery) for expected outcomes.
 
 1. Create a fresh short absolute directory, such as one from `mktemp -d`, so the member runtime socket path fits. Run `cafleet setup --database-url <probe-url>` with a SQLite URL for a new database in that directory. Use the same URL on every CAFleet command in the probe.
 2. Start the candidate with `cafleet launch --database-url <probe-url> -- COMMAND [ARG...]` using the [interactive frontend](concepts/director.md#launch-and-register). Have the agent run `cafleet fleet create --name <name> --coding-agent <backend> --database-url <probe-url>`. Record the fleet and Director IDs, compare the JSON placement label with the live window label and confirm the wrapper binds only once. Verify live Director delivery status before creating a member.
@@ -145,7 +145,7 @@ Use the candidate executable from the isolated release build and configure dispo
 
 For message reconciliation, record PTY bytes, durable state and native consumption separately. Include the default macOS database layout. Exercise a busy reader that forces accounting rollback after a complete write. Observe a later sweep record the original attempt without another write for each recipient role. Check that a fresh accounting failure waits for the next eligible sweep and record any environment coverage gaps.
 
-## Testing and release acceptance
+## Testing
 
 Check observable behavior at the shortest independent level that can establish each requirement. Use the [test selection rule](https://github.com/himkt/cafleet/blob/main/.claude/rules/code-quality.md#test-placement) for test placement and shared helpers.
 
@@ -159,9 +159,9 @@ Use representative runtime scenarios to check [submission verification](https://
 
 ### Native screen recording
 
-Use the repository's `cafleet-screen-refresh` skill with the candidate executable, isolated homes and databases, and disposable tmux and herdr sessions. Record native screens, compare them with the detected events, and check inline and fetch inbox delivery and exact body recovery for both roles on each multiplexer. Keep the raw traces private. Review each new layout and its expected result before adding a sanitized recording.
+When a frontend introduces a new layout, capture it in a disposable session with an isolated home and database. Compare the visible screen with the detected event and derive the expected observation from the native screen. Keep raw traces private and review the sanitized fixture before adding it.
 
-Add each converted fixture by screen ID to `screens` in `assets/conformance/screens/<backend>.json`. Encode geometry family membership in the screen ID and notification membership and role in `notification_evidence`. Keep explicit `citations` for the remaining semantic subjects, including prompt cases outside the derived matrix. Record `native_version`, applicable `composer_evidence` and the `expected_observation` values verified on the live screen. Preserve separate captures even when their cells match and update affected expected observations when detector behavior changes.
+Add each converted fixture by screen ID to `screens` in `assets/conformance/screens/<backend>.json`. Encode geometry family membership in the screen ID and notification membership and role in `notification_evidence`. Keep explicit `citations` for the remaining semantic subjects, including prompt cases outside the derived matrix. Record `native_version`, applicable `composer_evidence` and the `expected_observation` values verified on the live screen. Preserve separate captures even when their cells match. When the detector changes, check the affected expectations against the native captures.
 
 Derive `cell_backgrounds` from the capture grid's per-cell `bg` and `cell_styles` from its per-cell foreground, faint, bold and inverse attributes. Fixture replay writes each row's text before applying the background and style runs. For a wide character, replay applies the run's attributes to the leading cell and lets the terminal-screen parser assign default attributes to the continuation cell, just as it does at runtime. See [Native screen conformance](#native-screen-conformance) and validate the fixture against the [detection contract](https://github.com/himkt/cafleet/blob/main/SPEC.md#backend-terminal-behavior).
 
@@ -169,62 +169,8 @@ Derive `cell_backgrounds` from the capture grid's per-cell `bg` and `cell_styles
 
 A runner SQLite attempt uses a bounded budget in place of the connection’s default five-second busy wait, cancels long-running statements within that deadline and restores the prior handler and connection hooks after the attempt.
 
-### Release acceptance
+## Releasing the CLI
 
-Use the existing [bump workflow](https://github.com/himkt/cafleet/blob/main/.github/workflows/bump.yml) to prepare a CLI version change. The root `VERSION` file supplies the canonical `X.Y.Z` version to the Go CLI and the [publication workflow](https://github.com/himkt/cafleet/blob/main/.github/workflows/release.yml). Verify the proposed version against `cafleet --version`, setup output, installed assets, the default database filename, the release tag and package names.
+Run the [bump workflow](https://github.com/himkt/cafleet/blob/main/.github/workflows/bump.yml) and choose the version increment. Review the generated pull request against the root `VERSION` file and check the [CI](https://github.com/himkt/cafleet/blob/main/.github/workflows/ci.yml), [documentation](https://github.com/himkt/cafleet/blob/main/.github/workflows/docs.yml) and [release](https://github.com/himkt/cafleet/blob/main/.github/workflows/release.yml) workflow results.
 
-Build the candidate in an isolated checkout with the normal release version and run `mise //docs:build` for the site. Preserve the active fleet’s installed executable and assets. Verify fresh setup in isolated homes, including the versioned schema and packaged skill, preset and extension bytes. Launch disposable tmux and herdr fleets with the candidate. Verify that an explicitly selected database from a different release is refused before mutation and that its database and existing sidecars retain their bytes. Inspect the old history with its matching release. Verify the candidate’s control protocol 3 and refusal of a version 2 frame before dispatch.
-
-Build from a clean checkout with `mise //:build`. The release workflow builds the CLI with `CGO_ENABLED=0` for each configured target. Exercise the executable on its target architecture, check the archive and Homebrew keg layout and run setup with disposable state.
-
-Acceptance evidence for every declared detector, composer and answer capability consists of synthetic terminal replay and real native PTYs on each registered multiplexer.
-
-The release minimum is a real interactive permission request under Claude's native `default` policy and under Codex's native `on-request` policy with `workspace-write`, each on both tmux and herdr. Acceptance records pin exact installed CLI versions alongside the candidate CAFleet version, and their permitted disposable fixtures actually reach the native approval surface. Every minimum case demonstrates blocked-model-independent detection, a committed actionable event/inbox record, Director receipt and a preserved original request. Separate fresh requests cover verified Director-auto allow and deny, user-authorized responses under non-auto/unknown modes, manual original-surface input and a user-executed complete bound command. The records show zero response bytes before required user permission. Acceptance requires native availability and direct evidence for every required case. Apply the declared acceptance gates for every exercised backend.
-
-Automatic-mode acceptance covers Claude `auto` and Codex `approve-for-me` on both tmux and herdr, with automatic review available for the account and model: the omitted-default launch, an auto-approved fixture, an auto-refused fixture whose refusal the member routes to the Director, and, where the native host shows one, an escalated form answered allow and deny. A later-version case repeats the launch, auto-approved, auto-refused and escalated cases on a native version newer than the current native recordings, recording each UI difference that failed to match. A fixture that does not produce its intended screen is a recorded limit for that backend, not a pass.
-
-Delivery acceptance covers every bundled backend on each registered multiplexer, using isolated native sessions and databases and benign marker commands:
-
-| Case | Required evidence |
-|---|---|
-| Backend selection | Detection, both composer operations and each available semantic answer select by backend and retain actual run/capture identities |
-| Native operation plans | A fetch reference and a direct prompt each create a native user turn. Exact message lookup verifies the original payload. Native exec runs a harmless marker command and exposes its result. |
-| Busy composer | Both explicit input and notifications wait for verified empty chat. After a reserved notification clears, observe eligible explicit input before the next fresh notification. Check release of a due draft before the next inbox sweep in the controlled runner case. |
-| Interaction deferral | Permission and question remain open with no Escape/literal bytes; answering on the original native surface yields closure, the queued prompt first and then the pending preview, without another send |
-| Adversarial transition | A candidate or superseding interaction appearing during chunks/settles stops the write at its complete prefix, keyboard/pointer input there leaves the write running, and observer/owner loss and partial stages follow the complete-prefix stop outcomes |
-| Durable retry | A queued prompt or exec uses the measured submission plan and retains one ID/digest after composer changes and repeated queries; duplicate keys, conflicting digests, lost replies and storage failures avoid duplicate dispatch |
-| Deferred failure and liveness | After closure with a busy pane lock and no further output/commands, the runner timer either delivers when the lock frees or publishes not submitted at the deadline; temporary storage/observer failure and terminal-commit recovery preserve deferred-input FIFO and result visibility |
-| Schema and reporting | Fresh-schema initialization, canonical digest validation, referential integrity, sequence preservation, self-send/no-pane output and durable reason/state projection for ordinary and history receipts |
-
-Run each submission probe separately for every bundled backend on both tmux and herdr using the installed evidence versions. Verify versions from the capturing server's pane. Record commands, screen fixtures, literal and submit bytes, and timing. Identify the actual stage at each intervention.
-
-| Operation and probe | Required result |
-|---|---|
-| Prompt and exec separately, pointer at 0.3 s | Hover, wheel and click during settle or between chunks leave the write running. Verify submission for unchanged text and revocation of any permission token. |
-| Verified prompt and exec separately, type `x` at 0.3 s | A visible edit that persists through the pre-submit check withholds Enter. Verify `uncertain` with `literal_mismatch` at stage `partial`. |
-| Verified prompt and exec separately, key racing the final check | A key arriving between the last check and Enter can join submission. Record the submitted text and post-submit result. |
-| Verified prompt and exec separately, ineffective submit key | Post-submit verification ends as `uncertain/submit_unconfirmed` at stage `submitted`. |
-| Uncertain prompt or exec | A queued exec and a notification both wait for receipt reconciliation. After a possible explicit literal write, notification admission also waits for fresh, verified empty chat. |
-| Staged message, pointer or keyboard at 0.3 s | Verify that editing disarms Enter, motion alone preserves eligibility and the recorded row stays `sent`. |
-| Message write boundaries | Zero bytes leave the message `queued`, a short or uncertain write yields `uncertain`, and a complete write becomes `sent` before Enter. Finish a known open paste frame before forwarding human input. |
-| Message reference fit on both roles | Use a pane that holds the reference and a pane where it cannot fit. Check exact reference bytes and body lookup at the passing boundary, zero bytes while held, and delivery after fresh admissible output. Exercise ordinary and bound records. |
-
-Unit tests also exercise interaction stops, close-stage failures, schema constraints, projection and recovery. Measurements establish submitted native input separately from model consumption, permission decisions and command completion.
-
-Live acceptance records carry the source/installed CAFleet version, native CLI version, native configuration/mode, matched rule and answer IDs, request identity/token, receipt/stage, multiplexer, terminal size, cwd and metadata evidence. They include a permitted operation, an ordinary command failure after allow, an actual permission refusal, an approval that blocks the model, both supported answer routes and observed continuation. The exercised cases cover stale tokens/epochs/events, same/different operation keys, a second answer for an already answered episode, partial writes/lost replies, redraw, fragmented ANSI/UTF-8, primary/alternate screens, resize, title-only prompts, question/trust/update screens, transcript quotes, identical requests, concurrent human/output/input, slow display, database locks, event-channel pressure, startup compensation, runner hard kill and deletion. Unavailable native modes or unobserved cases remain explicit coverage limits and cannot pass the required release gate.
-
-Acceptance also covers these transport, lifecycle and persistence cases:
-
-- In the controlled startup fixture, capture the computed permission segment in the test-only sink before the prepared acknowledgment. Compare it with the positional slice of the synthetic child’s actual argv and with independently expected tokens for the declared mode. Use distinct prompt, model and unrelated flag values and require the sink to contain exactly the permission tokens.
-- On tmux and herdr, run the candidate binary through the isolated native shim and compare the positional permission slice of the real child argv with resolved mode and independently expected tokens. Use a distinctive valid startup prompt and supported native model and flags. Keep the journal, provider records, command arguments, snapshots, traces and raw errors in a private working directory. Export only an allowlisted report with versions, backend, mode, permission tokens and comparison status or a fixed failure checkpoint. Scan the report for the prompt, model and unrelated argument markers before export, including on failure.
-- Equal run IDs across sibling databases, and replacement at an unchanged path. Verify permission frame authority from the envelope and answer binding from the current request token.
-- Balanced overflow placement, safe refill, shared-window skip, and identity preservation across live layout changes and deletion.
-- Identical flat doctor checks on terminal and redirected stdout, with the same check order and values in JSON.
-- A held write transaction and a long statement, showing that restoration and exit are independent of the connection's default timeout.
-- A child exiting while its descendant holds the slave, exit during a stalled display and a locked database, and deadline-bounded terminal restoration.
-- Timeout followed by the original runner's recovery, and concurrent recovery attempts.
-- A command containing a known secret, which is absent from every database/message field.
-- Hard kill with uncommitted transitions, loss closure after a committed opening, concurrent recovery, interruption during recovery, and deregistration before recovery with archived rather than fabricated inbox records.
-- A live unlinked lock resolved by `member delete`, verified death, unknown identity reporting `live_or_unreachable` and concurrent database-only recovery.
-- Cross-invocation accepted-then-failed-stamp recovery, queued-then-drained delivery after interaction closure, disconnected partial writes, receipt retirement followed by a delayed request, and a lost explicit-command stdout result.
-- Every registered backend's omitted-policy argv and each adapter-declared explicit policy.
+The release workflow builds the CLI with `CGO_ENABLED=0` and packages an archive and a Homebrew bottle for each target in its build matrix. To publish, merge the generated pull request into `main`. The workflow checks that the source branch belongs to this repository and starts with `bump-`. It rebuilds the packages at the merge commit and publishes them on GitHub Releases with the version from `VERSION` as the tag.

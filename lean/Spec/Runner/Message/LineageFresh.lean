@@ -1,5 +1,6 @@
-import Spec.Runner.Message.Lineage
 import Spec.Runner.Frame
+import Spec.Runner.Message.Dispatch
+import Spec.Runner.Message.Lineage
 
 namespace Runner
 
@@ -770,112 +771,27 @@ theorem MessageFresh.prepareInbox (fresh : MessageFresh state) :
     then {inspected with ordinaryBarrier := none} else inspected)
   split <;> exact inspectedFresh.same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
 
-set_option maxHeartbeats 1200000 in
 theorem MessageFresh.advanceNotification {active : Notification} (fresh : MessageFresh state)
     (bound : active.write.attempt ≤ state.occurrence) :
     MessageFresh (Runner.advanceNotification state turn active echoChecked).1 := by
-  let echoed := active.echoedPrefix state
-  have freshEcho {observed : Notification}
-      (accepted : echoed.bind (fun echoed => some {active with echoed}) = some observed) :
-      observed.write.attempt ≤ state.occurrence := by
-    cases found : echoed with
-    | none => rw [found] at accepted; cases accepted
-    | some value => rw [found] at accepted; cases accepted; exact bound
-  let updated (observed : Notification) :=
-    if observed.attemptedAt.isSome then observed else {observed with attemptedAt := some turn.previewAttemptStamp}
-  let staged (observed : Notification) :=
-    let attemptEvidence := (updated observed).attemptedAt.map fun attemptedAt =>
-      (⟨(updated observed).reservation, attemptedAt⟩ : Queue.Attempt)
-    {state with notification := some (updated observed), attemptEvidence}
-  let exchange (observed : Notification) (write : WriteRequest)
-      (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked) :=
-    Runner.request (staged observed) turn (.ptyWrite write) (some preview)
-  have issued {observed : Notification} {write : WriteRequest}
-      (preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked)
-      (originalBound : observed.write.attempt ≤ state.occurrence)
-      (selected : observed.write.request turn.now = some write) :
-      let sent := exchange observed write preview
-      MessageFresh sent.state ∧
-        MessageFresh (abandonOutstandingStep turn sent.state (sent.id, .ptyWrite write)) ∧
-        ∀ result, MessageFresh
-          (resolveNotificationWrite sent.state turn (updated observed) sent.id write result).1 := by
-    have updatedBound : (updated observed).write.attempt ≤ (staged observed).occurrence := by
-      unfold updated
-      split <;> exact originalBound
-    have stagedFresh : MessageFresh (staged observed) :=
-      (replaceNotificationFresh fresh updatedBound).same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
-    let sent := exchange observed write preview
-    have sentFresh : MessageFresh sent.state := stagedFresh.request (by
-      intro candidate _ requested _
-      have same := Request.ptyWrite.inj requested
-      subst candidate
-      exact Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) originalBound)
-    have ordered : write.attempt ≤ sent.id.occurrence ∧ sent.id.precedes sent.state.nextId :=
-      ⟨Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) originalBound,
-        .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
-    have abandoned := (abandonStepFresh (turn := turn) (entry := (sent.id, .ptyWrite write)) sentFresh (by
-      intro id candidate notificationDestination issued _
-      obtain ⟨rfl, same⟩ := Prod.mk.inj issued
-      cases Request.ptyWrite.inj same
-      exact ordered)).1
-    refine ⟨sentFresh, abandoned, ?_⟩
-    intro result
-    exact sentFresh.resolveNotification (active := updated observed)
-      (Nat.le_trans updatedBound (Nat.le_succ _))
-      (by intro _ _; exact ordered)
-  unfold Runner.advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  split
-  · exact fresh
-  split
-  · split
-    · exact journalFresh (fenceFresh (state := state) (owner := state.scenario.owner) fresh)
-    · exact fresh
-  split
-  · split
-    · exact fresh.stopNotification bound
-    · exact fresh
-  split
+  apply advanceNotification_preserves state turn active echoChecked MessageFresh fresh
   · exact journalFresh (fenceFresh (state := state) (owner := state.scenario.owner) fresh)
-  · rename_i unready validated
-    have verified : turn.owner = .verified state.scenario.owner := by
-      have unowned : ¬(!state.owns turn) = true := by assumption
-      by_cases different : turn.owner = .verified state.scenario.owner
-      · exact different
-      · exact False.elim (unowned (by simp [State.owns, different]))
-    have exclusive : turn.paneLocked = true := by
-      cases held : turn.paneLocked with
-      | true => rfl
-      | false => exact False.elim (unready (by simp [held]))
-    let preview : ValidatedPreview state.scenario.owner turn.owner turn.paneLocked :=
-      ⟨active.reservation, state.queued, state.queueSnapshot, validated, verified, exclusive⟩
-    split
-    · split
-      · rename_i write selected
-        have sent := issued preview bound selected
-        change MessageFresh
-          (if (exchange active write preview).response == .processLost then (_ : State × List Effect) else _).1
-        split
-        · exact sent.2.1
-        split
-        · exact sent.2.2 _
-        · exact sent.1
-      · exact fresh.stopNotification bound
-    · split
-      · rename_i observed accepted
-        have observedBound := freshEcho accepted
-        split
-        · rename_i write selected
-          have sent := issued preview observedBound selected
-          change MessageFresh
-            (if (exchange observed write preview).response == .processLost then (_ : State × List Effect) else _).1
-          split
-          · exact sent.2.1
-          split
-          · exact sent.2.2 _
-          · exact sent.1
-        · exact fresh.stopNotification observedBound
-      · exact fresh.stopNotification bound
+  · exact fresh.stopNotification bound
+  · intro stamped write preview _ same selected evidence sent
+    have stampedBound : stamped.write.attempt ≤ state.occurrence := by rwa [same]
+    have staged : MessageFresh { state with notification := some stamped, attemptEvidence := evidence } :=
+      (replaceNotificationFresh fresh stampedBound).same rfl rfl rfl rfl rfl rfl rfl (Nat.le_refl _)
+    have next : MessageFresh sent.state := staged.requestLiteral bound selected
+    have ordered : write.attempt ≤ sent.id.occurrence ∧ sent.id.precedes sent.state.nextId :=
+      ⟨Nat.le_trans (Nat.le_of_eq (ActiveWrite.request_matches selected).2.2.1) bound,
+        .inr ⟨rfl, Nat.lt_succ_self _⟩⟩
+    refine ⟨next, ?_, fun _ => next.resolveNotification (Nat.le_trans stampedBound (Nat.le_succ _))
+      (fun _ _ => ordered)⟩
+    apply (abandonStepFresh (turn := turn) (entry := (sent.id, .ptyWrite write)) next ?_).1
+    intro id candidate _ issued _
+    obtain ⟨rfl, sameRequest⟩ := Prod.mk.inj issued
+    cases Request.ptyWrite.inj sameRequest
+    exact ordered
 
 private theorem startLiteralFresh {insertion : String} (fresh : MessageFresh state) :
     MessageFresh (startLiteral state turn frozen insertion).1 := by

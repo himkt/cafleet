@@ -211,19 +211,6 @@ theorem foldl_lateReply_unawaited (turn : Turn) (allow : Bool) (replies : List R
     simpa only [List.foldl_cons, lateReply_unawaited initial.1 turn reply allow (fresh reply (by simp)),
       List.append_nil] using ih (fun later member => fresh later (by simp [member]))
 
-theorem notificationEcho_preserves (state : State) (active next : Notification) (echoChecked : Bool)
-    (checked : (if echoChecked then some active else do
-      let echoed ← active.echoedPrefix state
-      return { active with echoed }) = some next) :
-    next.reservation = active.reservation ∧ next.write = active.write ∧
-      next.effective = active.effective ∧ next.attemptedAt = active.attemptedAt := by
-  split at checked
-  · cases checked
-    exact ⟨rfl, rfl, rfl, rfl⟩
-  · change (Option.bind _ fun echoed => some { active with echoed }) = some next at checked
-    obtain ⟨echoed, _, same⟩ := Option.bind_eq_some_iff.mp checked
-    cases same
-    exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem messageAttemptSeen_reissue (notificationDestination : MessageTarget) (writes : List WriteRecord)
     (first next : WriteRecord) (channel : next.requestId.invocation = first.requestId.invocation)

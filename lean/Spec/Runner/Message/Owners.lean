@@ -1,3 +1,4 @@
+import Spec.Runner.Message.Dispatch
 import Spec.Runner.Message.Identity
 
 namespace Runner
@@ -198,20 +199,12 @@ theorem resolveNotificationWrite_local (safe : LocalJournal key state) :
 
 theorem advanceNotification_local (safe : LocalJournal key state) :
     LocalJournal key (advanceNotification state turn active echoChecked).1 := by
-  have selected (guard : Bool) (yes no : State × List Effect)
-      (onTrue : LocalJournal key yes.1) (onFalse : LocalJournal key no.1) :
-      LocalJournal key (if guard then yes else no).1 := by
-    split <;> assumption
-  unfold advanceNotification
-  dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-  repeat' first
-    | exact safe
-    | (apply append <;> exact safe)
-    | (apply resolveNotificationWrite_local; exact safe)
-    | (apply stopNotification_local; exact safe)
-    | (apply abandon_step_local; exact safe)
-    | apply selected
-    | split
+  apply advanceNotification_preserves state turn active echoChecked (LocalJournal key) safe
+  · apply append <;> exact safe
+  · exact stopNotification_local safe
+  · intro stamped write preview _ _ _ evidence sent
+    have next : LocalJournal key sent.state := safe
+    exact ⟨next, abandon_step_local next, fun _ => resolveNotificationWrite_local next⟩
 
 theorem startLiteral_local (safe : LocalJournal key state) :
     LocalJournal key (startLiteral state turn frozen text).1 := by

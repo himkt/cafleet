@@ -376,15 +376,15 @@ private def checkLiteralStartupPrompt : IO Unit := do
     expectExact "member startup rejects a multiline database URL"
       (Cli.Member.renderSpawnPrompt body 31 203 207 "codex" (some (url ++ suffix))).isOk false
 
-private def checkRecorderPermissionSegment : IO Unit := do
+private def checkEmittedPermissionArgv : IO Unit := do
   let emitted := ["/bin/codex", "--no-daemon", "--ask-for-approval", "never",
     "--sandbox", "workspace-write", "--model", "review", "private prompt"]
-  expectSuccess "recorder reads only the permission segment from the actual child argv"
+  expectSuccess "launch validation extracts only the permission arguments from the child argv"
     (Backend.emittedPermissionArgv .codex (some "never") "never" emitted)
     ["--ask-for-approval", "never", "--sandbox", "workspace-write"]
   let changed := emitted.map fun arg => if arg == "workspace-write" then "read-only" else arg
   for (resolved, argv) in [("never", changed), ("on-request", emitted)] do
-    expectExact "recorder rejects emitted permission argv inconsistent with the launch policy"
+    expectExact "launch validation rejects permission arguments inconsistent with the launch policy"
       (Backend.emittedPermissionArgv .codex (some "never") resolved argv).isOk false
 
 private def shutdownFrame (cleanupState : String) : Wire.Value :=
@@ -656,7 +656,7 @@ private def checkHerdrResidualRestore : IO Unit := do
     ("show Director delivery", checkDirectorDelivery),
     ("creation deadline", checkCreateDeadline), ("creation handshake", checkCreateHandshake),
     ("creation mode intent", checkCreateModeIntent), ("literal startup prompt", checkLiteralStartupPrompt),
-    ("recorder permission segment", checkRecorderPermissionSegment), ("deletion retry", checkDeleteBackoff),
+    ("emitted permission arguments", checkEmittedPermissionArgv), ("deletion retry", checkDeleteBackoff),
     ("deletion run identity", checkDeleteRunIdentity),
     ("deletion incomplete shutdown", checkDeleteIncompleteShutdown),
     ("tmux right-column argv", checkTmuxRightColumnArgv), ("live placement", checkLivePlacement),

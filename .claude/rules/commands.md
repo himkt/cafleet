@@ -6,9 +6,9 @@ Run project operations through their full mise monorepo task paths from any dire
 
 Use the Go version pinned in `mise.toml` for the root module declared in [`go.mod`](../../go.mod). The build and check tasks depend on `mise //:go-generate`, which embeds the CLI version from [`VERSION`](../../VERSION), the SQLite schema and the shipped assets. Run generation before an isolated Go command that compiles the root package. Build and install the shipping binary with `CGO_ENABLED=0`. Run `mise //:go-race` on native test hosts with a C toolchain for the instrumented test binaries.
 
-Use `mise //:build` to produce `target/release/cafleet`, including for the native screen recorder. Use `mise //:install` to install the built CLI. Reinstall when the installed executable should reflect source changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
+Use `mise //:build` to produce `target/release/cafleet`. Use `mise //:install` to install the built CLI. Reinstall when the installed executable should reflect source changes. Preserve an active fleet's installed runtime and assets during implementation. The release CI workflow owns publication.
 
-Run `mise //:test` for Go tests and select deterministic package tests for focused checks. Follow [Development](../../docs/docs/contributing.md#development) for the full Go validation workflow. Use disposable homes, configurations, databases, runtime directories and sessions for native acceptance.
+Run `mise //:test` for Go tests and select deterministic package tests for focused checks. Follow [Development](../../docs/docs/contributing.md#development) for the full Go validation workflow. Use disposable homes, configurations, databases, runtime directories and sessions for native tests.
 
 Keep screen modeling behind `internal/screen` and terminal input classification, PTYs and attached terminal operations behind `internal/terminal`. Keep process identity, child supervision and runner scheduling in their owning packages.
 

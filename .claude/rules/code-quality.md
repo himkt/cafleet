@@ -15,7 +15,7 @@ Express intent through names, types and control flow. Use comments for invariant
 
 ## Test placement
 
-Keep each test group that detects a distinct material failure or checks behavior required by the [conformance and release requirements](../../docs/docs/contributing.md#testing-and-release-acceptance). Identify the defect and its observable consequence, then choose the shortest independent check at each required conformance level. When replacing tests, transfer unique assertions first and remove superseded cases and any fixtures or helpers they alone used.
+Keep each test group that detects a distinct material failure or checks behavior required by the [conformance requirements](../../docs/docs/contributing.md#testing). Identify the defect and its observable consequence, then choose the shortest independent check at each required conformance level. When replacing tests, transfer unique assertions first and remove superseded cases and any fixtures or helpers they alone used.
 
 ### Go CLI tests
 

@@ -16,7 +16,7 @@ Follow the [command rule](.claude/rules/commands.md) for project tasks and valid
 
 ## Test selection
 
-Before adding a test or table row, identify the observable failure it would catch and check which existing tests already cover it. Add a case only for a distinct material failure or a check required by the [conformance and release requirements](docs/docs/contributing.md#testing-and-release-acceptance). If existing checks already cover the change, leave the suite as it is.
+Before adding a test or table row, identify the observable failure it would catch and check which existing tests already cover it. Add a case only for a distinct material failure or a check required by the [conformance requirements](docs/docs/contributing.md#testing). If existing checks already cover the change, leave the suite as it is.
 
 - Write focused unit tests for the behavior of the owning package. Extend an existing scenario or fixture when it can expose the failure. Derive expected results from the contract. Check observable effects such as returned values and bytes written to an in-memory stream.
 - Replay every recorded screen. Use representative runtime scenarios for distinct boundaries and outcomes. For example, compare every `unsubmitted_literal` fixture with its `expected_literal`, then test submission with a draft that persists until the deadline and an empty editor that confirms success.
