@@ -5,80 +5,6 @@ import Spec.Runner.Message.LineageKeys
 
 namespace Runner
 
-private theorem requestHuman_lineage (safe : MessageLineage state) (human : write.target = .human) :
-    MessageLineage (request state turn (.ptyWrite write)).state := by
-  have old {id : RequestId} {pendingWrite : WriteRequest} {notificationDestination : MessageTarget}
-      (pending : (id, Request.ptyWrite pendingWrite) ∈
-      (request state turn (.ptyWrite write)).state.awaiting)
-      (target : pendingWrite.target = .message notificationDestination) :
-      (id, Request.ptyWrite pendingWrite) ∈ state.awaiting := by
-    unfold request at pending
-    dsimp only at pending
-    split at pending
-    · rcases List.mem_append.mp pending with already | added
-      · exact already
-      · have same := List.mem_singleton.mp added
-        have requests := Prod.mk.inj same |>.2
-        cases requests
-        rw [human] at target
-        contradiction
-    · exact pending
-  refine {safe with
-    awaitingLiteral := ?_
-    awaitingKey := ?_
-    awaitingOrder := ?_
-    awaitingStage := ?_
-    singleLiteral := ?_
-    messageWriteOrder := ?_}
-  · intro id pending notificationDestination member target literal
-    obtain ⟨active, installed, authority, channel, pinned⟩ :=
-      safe.awaitingLiteral id pending notificationDestination (old member target) target literal
-    exact ⟨active, installed, request_preserves_literalAuthority state turn (.ptyWrite write) none id active authority,
-      channel, pinned⟩
-  · intro id pending notificationDestination member target stage
-    exact safe.awaitingKey id pending notificationDestination (old member target) target stage
-  · intro id pending notificationDestination member target
-    obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending notificationDestination (old member target) target
-    exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
-  · intro id pending notificationDestination member target
-    exact safe.awaitingStage id pending notificationDestination (old member target) target
-  · intro id prior otherId other notificationDestination otherDestination member otherMember target otherTarget literal otherLiteral
-    exact safe.singleLiteral id prior otherId other notificationDestination otherDestination (old member target)
-      (old otherMember otherTarget) target otherTarget literal otherLiteral
-  · intro record member notificationDestination target
-    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member notificationDestination target
-    rcases earlier with previous | ⟨channel, occurrence⟩
-    · exact ⟨attempt, .inl previous⟩
-    · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩
-
-private theorem recordHuman_lineage {id : RequestId} (safe : MessageLineage state)
-    (human : write.target = .human) : MessageLineage (recordWrite state id write result).1 := by
-  refine safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
-    fun _ present => present, rfl, rfl, Nat.le_refl _, ⟨[⟨id, write, result⟩], rfl, ?_⟩⟩
-  intro record member notificationDestination target
-  rw [List.mem_singleton.mp member] at target
-  simp [human] at target
-
-private theorem humanWrite_lineage (safe : MessageLineage state)
-    (changed : humanWrite state count = .ok next) : MessageLineage next := by
-  unfold humanWrite at changed
-  dsimp only at changed
-  cases observed : OuterInput.forward state.outer count (snapshot state).screenSeq
-      (inspectEditor state).verifiedChat with
-  | error cause =>
-    rw [observed] at changed
-    cases changed
-  | ok outer =>
-    rw [observed] at changed
-    cases changed
-    refine safe.reframe (.same rfl rfl rfl rfl rfl rfl rfl ?_ rfl rfl rfl (Nat.le_refl _) rfl)
-    intro authority installed
-    change (if state.outer.pendingSubmits.length > outer.pendingSubmits.length then none
-      else state.enter) = some authority at installed
-    split at installed
-    · contradiction
-    · exact installed
-
 private theorem forwardHuman_lineage (safe : MessageLineage state) (turn : Turn) :
     MessageLineage (forwardHuman state turn).1 := by
   unfold forwardHuman
@@ -87,18 +13,18 @@ private theorem forwardHuman_lineage (safe : MessageLineage state) (turn : Turn)
   · exact safe
   let write : WriteRequest := ⟨.human, .forward, state.occurrence, 0, state.outer.retained⟩
   let sent := request state turn (.ptyWrite write)
-  have sentSafe : MessageLineage sent.state := requestHuman_lineage safe rfl
+  have sentSafe : MessageLineage sent.state :=
+    safe.requestNonMessage turn (.ptyWrite write) (by
+      intro candidate destination issued
+      cases issued
+      simp [write])
   have logged (result : WriteResult) : MessageLineage (recordWrite sent.state sent.id write result).1 :=
     recordHuman_lineage sentSafe rfl
-  have stopped (result : WriteResult) :
-      MessageLineage {(recordWrite sent.state sent.id write result).1 with transportStopped := true} := by
-    refine (logged result).reframe ?_
-    exact .same rfl rfl rfl rfl rfl rfl rfl (fun _ installed => installed) rfl rfl rfl (Nat.le_refl _) rfl
   dsimp only [recordWrite, Prod.fst, Prod.snd]
   repeat' first
     | exact sentSafe
     | exact logged _
-    | exact stopped _
+    | exact stoppedTransport_lineage (logged _)
     | (apply humanWrite_lineage _ (by assumption); exact logged _)
     | split
 

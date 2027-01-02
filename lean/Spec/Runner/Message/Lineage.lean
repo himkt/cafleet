@@ -141,6 +141,49 @@ theorem MessageLineage.reframe {before after : State} (lineage : MessageLineage 
     · exact current.2
   exact Nat.lt_of_le_of_lt attempt earlier
 
+theorem MessageLineage.requestNonMessage (safe : MessageLineage state) (turn : Turn) (operation : Request)
+    (other : ∀ write destination, operation = .ptyWrite write → write.target ≠ .message destination) :
+    MessageLineage (request state turn operation).state := by
+  have old {id : RequestId} {write : WriteRequest} {destination : MessageTarget}
+      (pending : (id, Request.ptyWrite write) ∈ (request state turn operation).state.awaiting)
+      (target : write.target = .message destination) :
+      (id, Request.ptyWrite write) ∈ state.awaiting := by
+    change (id, Request.ptyWrite write) ∈
+      (if (request state turn operation).response == .outstanding then
+        state.awaiting ++ [(state.nextId, operation)] else state.awaiting) at pending
+    split at pending
+    · rcases List.mem_append.mp pending with prior | added
+      · exact prior
+      · exact (other write destination (Prod.mk.inj (List.mem_singleton.mp added)).2.symm target).elim
+    · exact pending
+  refine {safe with
+    awaitingLiteral := ?_
+    awaitingKey := ?_
+    awaitingOrder := ?_
+    awaitingStage := ?_
+    singleLiteral := ?_
+    messageWriteOrder := ?_}
+  · intro id pending destination member target literal
+    obtain ⟨active, installed, authority, channel, pinned⟩ :=
+      safe.awaitingLiteral id pending destination (old member target) target literal
+    exact ⟨active, installed, request_preserves_literalAuthority state turn operation none id active authority,
+      channel, pinned⟩
+  · intro id pending destination member target stage
+    exact safe.awaitingKey id pending destination (old member target) target stage
+  · intro id pending destination member target
+    obtain ⟨attempt, channel, occurrence⟩ := safe.awaitingOrder id pending destination (old member target) target
+    exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
+  · intro id pending destination member target
+    exact safe.awaitingStage id pending destination (old member target) target
+  · intro id prior otherId other destination otherDestination member otherMember target otherTarget literal otherLiteral
+    exact safe.singleLiteral id prior otherId other destination otherDestination (old member target)
+      (old otherMember otherTarget) target otherTarget literal otherLiteral
+  · intro record member destination target
+    obtain ⟨attempt, earlier⟩ := safe.messageWriteOrder record member destination target
+    rcases earlier with previous | ⟨channel, occurrence⟩
+    · exact ⟨attempt, .inl previous⟩
+    · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩
+
 theorem MessageLineage.consumeLiteral {state : State} (lineage : MessageLineage state)
     {id : RequestId} {write : WriteRequest} {notificationDestination : MessageTarget}
     (pending : (id, Request.ptyWrite write) ∈ state.awaiting)

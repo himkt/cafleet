@@ -1,40 +1,9 @@
+import Spec.Runner.Message.LineageAdmin
 import Spec.Runner.Message.LineageKeys
 import Spec.Runner.Message.LineageResolve
 import Spec.Runner.Message.Literal
 
 namespace Runner
-
-private theorem humanRecord_lineage {id : RequestId} (safe : MessageLineage state) (target : write.target = .human) :
-    MessageLineage (recordWrite state id write result).1 := by
-  apply safe.reframe
-  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, rfl, rfl, Nat.le_refl _, ?_⟩
-  · exact fun _ installed => installed
-  · exact fun _ member => member
-  · refine ⟨[⟨id, write, result⟩], rfl, ?_⟩
-    intro record member notificationDestination
-    rw [List.mem_singleton.mp member]
-    simp [target]
-
-private theorem humanWrite_lineage (safe : MessageLineage state)
-    (changed : humanWrite state count = .ok next) : MessageLineage next := by
-  cases forwarded : OuterInput.forward state.outer count (snapshot state).screenSeq
-    (inspectEditor state).verifiedChat with
-  | error cause => simp [humanWrite, forwarded, Bind.bind, Except.bind] at changed
-  | ok outer =>
-    simp only [humanWrite, forwarded, Bind.bind, Except.bind, Pure.pure, Except.pure] at changed
-    cases changed
-    exact safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, by
-      intro authority installed
-      change (if state.outer.pendingSubmits.length > outer.pendingSubmits.length
-        then none else state.enter) = some authority at installed
-      split at installed
-      · contradiction
-      · exact installed, fun _ member => member, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
-
-private theorem stoppedTransport_lineage (safe : MessageLineage state) :
-    MessageLineage { state with transportStopped := true } :=
-  safe.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ installed => installed,
-    fun _ member => member, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
 
 private theorem abandon_reply_state (state : State) (turn : Turn) (entry : RequestId × Request)
     (awaiting : List (RequestId × Request)) :
@@ -46,13 +15,6 @@ private theorem abandon_reply_state (state : State) (turn : Turn) (entry : Reque
     cases target : write.target <;>
       simp [abandonOutstandingStep, target, recordWrite, journal, messageMicrostep, State.messagePhase,
         State.pending, State.notification, State.frozen]
-
-private theorem abandoned_awaiting (state : State) (turn : Turn) (entry : RequestId × Request) :
-    (abandonOutstandingStep turn state entry).awaiting = state.awaiting := by
-  rcases entry with ⟨id, operation⟩
-  cases operation <;> try rfl
-  case ptyWrite write =>
-    cases target : write.target <;> simp [abandonOutstandingStep, target, recordWrite, journal]
 
 theorem lateReply_processLost (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
     (running : state.processLost = false) (waiting : (reply.id, reply.request) ∈ state.awaiting)
@@ -78,7 +40,7 @@ private theorem lateReply_lineage (state : State) (turn : Turn) (reply : Reply)
       refine recorded.reframe ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, fun _ present => present,
         ?_, rfl, rfl, Nat.le_refl _, ⟨[], by simp, by simp⟩⟩
       intro entry present
-      rw [abandoned_awaiting]
+      rw [abandon_step_awaiting]
       exact (List.mem_filter.mp present).1
     have survives : (response == .processLost) = false := by
       cases response <;> first | rfl | exact False.elim (lost rfl)
@@ -124,7 +86,7 @@ private theorem lateReply_lineage (state : State) (turn : Turn) (reply : Reply)
               (closing := active) closing (key (.inl stage)) turn result
         case human.forward =>
           have recorded (result : WriteResult) :=
-            humanRecord_lineage (id := id) (result := result) filteredSafe target
+            recordHuman_lineage (id := id) (result := result) filteredSafe target
           cases result <;> try exact recorded _
           case accepted bytes =>
             cases changed : humanWrite (recordWrite filtered id write (.accepted bytes)).1 bytes with

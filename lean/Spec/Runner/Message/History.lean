@@ -22,6 +22,9 @@ theorem Reachable.lineage (history : Reachable turns effects state) :
   | extend prior transition previous =>
     exact prior.step_lineage transition previous.1 previous.2
 
+@[spec_entry] theorem reachable_authorityFrontier (history : Reachable turns effects state) :
+    state.authorityFrontier := history.lineage.2.frontier
+
 theorem Reachable.message_advance (projection : MessageProjection)
     (history : Reachable turns effects before) (transition : step before turn emitted after) :
     projection.Advance before after := by
@@ -42,15 +45,16 @@ theorem Reachable.projected (projection : MessageProjection) (history : Reachabl
 theorem message_projection (history : Reachable turns effects state) (key : RecipientKey) :
     let projection := MessageProjection.forHistory key state
     Messaging.Reachable key.recipient.toNat (projection.events state)
-      (projection.view state).rows (projection.view state).live :=
-  messaging_projection (history.projected (MessageProjection.forHistory key state))
+      (projection.view state).rows (projection.view state).live := by
+  obtain ⟨_, path⟩ := history.projected (MessageProjection.forHistory key state)
+  exact messaging_projection path
 
 theorem message_attempt_count (history : Reachable turns effects state) (key : RecipientKey)
     (id : Int) (positive : 0 < id) :
     countAttempts (messageTarget key id) state.writes =
-      Messaging.attempts id.toNat ((MessageProjection.forHistory key state).events state) :=
-  messaging_attempt_count (history.projected (MessageProjection.forHistory key state))
-    id positive
+      Messaging.attempts id.toNat ((MessageProjection.forHistory key state).events state) := by
+  obtain ⟨_, path⟩ := history.projected (MessageProjection.forHistory key state)
+  exact messaging_attempt_count path id positive
 
 theorem message_attempt_bound (history : Reachable turns effects state) (key : RecipientKey)
     (id : Int) (positive : 0 < id) :

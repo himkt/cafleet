@@ -19,48 +19,6 @@ private theorem reserve_result {rows stored : List Storage.MessageRow} {reservat
   exact Queue.validate_of_reserved_row (Queue.reserve_preserves_snapshot reservation before written)
     membership (by simp [Queue.matchesReservation, reserved, identity, queued.2.1])
 
-private theorem requestReserve_messageLineage (state : State) (turn : Turn) (reservation : Queue.Reservation)
-    (lineage : MessageLineage state) :
-    MessageLineage (request state turn (.reserve state.scenario.owner reservation)).state := by
-  let operation := Request.reserve state.scenario.owner reservation
-  let exchange := request state turn operation
-  have existing (id : RequestId) (write : WriteRequest)
-      (found : (id, Request.ptyWrite write) ∈ exchange.state.awaiting) :
-      (id, Request.ptyWrite write) ∈ state.awaiting := by
-    change (id, Request.ptyWrite write) ∈
-      (if exchange.response == .outstanding then state.awaiting ++ [(state.nextId, operation)]
-        else state.awaiting) at found
-    split at found
-    · simpa [operation] using found
-    · exact found
-  exact {
-    frozenValid := lineage.frozenValid
-    pendingOwner := lineage.pendingOwner
-    activeTarget := lineage.activeTarget
-    activeEffect := lineage.activeEffect
-    activeProgress := lineage.activeProgress
-    awaitingLiteral := by
-      intro id write destination found target stage
-      obtain ⟨active, installed, authority, channel, pinned⟩ :=
-        lineage.awaitingLiteral id write destination (existing id write found) target stage
-      exact ⟨active, installed, request_preserves_literalAuthority state turn operation none id active authority,
-        channel, pinned⟩
-    awaitingKey := fun id write startLiteralLineage found => lineage.awaitingKey id write startLiteralLineage (existing id write found)
-    closingSeen := lineage.closingSeen
-    enterSeen := lineage.enterSeen
-    awaitingOrder := by
-      intro id write startLiteralLineage found target
-      obtain ⟨attempt, channel, occurrence⟩ := lineage.awaitingOrder id write startLiteralLineage (existing id write found) target
-      exact ⟨attempt, channel, Nat.lt_succ_of_lt occurrence⟩
-    awaitingStage := fun id write startLiteralLineage found => lineage.awaitingStage id write startLiteralLineage (existing id write found)
-    singleLiteral := fun id first otherId other firstDestination otherDestination found also =>
-      lineage.singleLiteral id first otherId other firstDestination otherDestination (existing id first found) (existing otherId other also)
-    messageWriteOrder := by
-      intro record found startLiteralLineage target
-      obtain ⟨attempt, older | ⟨channel, occurrence⟩⟩ := lineage.messageWriteOrder record found startLiteralLineage target
-      · exact ⟨attempt, .inl older⟩
-      · exact ⟨attempt, .inr ⟨channel, Nat.lt_succ_of_lt occurrence⟩⟩ }
-
 private theorem installedReserve_messageLineage {state : State} {frozen : FrozenNotification}
     {stored : List Storage.MessageRow} {snapshot : ∀ key, Queue.Snapshot stored key}
     (lineage : MessageLineage state) (inactive : state.notification = none)
@@ -133,7 +91,8 @@ private theorem installedReserve_messageLineage {state : State} {frozen : Frozen
             let reservation : Queue.Reservation := ⟨row.recipient, row.id, turn.previewReservationStamp⟩
             let sent := request state turn (.reserve state.scenario.owner reservation)
             have issued : MessageLineage sent.state ∧ projection.Advance state sent.state :=
-              ⟨requestReserve_messageLineage state turn reservation lineage, .frame projection rfl rfl rfl rfl rfl⟩
+              ⟨lineage.requestNonMessage turn (.reserve state.scenario.owner reservation) (by simp),
+                .frame projection rfl rfl rfl rfl rfl⟩
             split
             · exact unchanged
             · rename_i stored committed

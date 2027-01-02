@@ -2,7 +2,6 @@ import Spec.Runner.Coherence
 import Spec.Runner.Message.ActiveInbox
 import Spec.Runner.Message.ActiveRestart
 import Spec.Runner.Message.ActiveTransport
-import Spec.Runner.Message.Frontier
 import Spec.Runner.Message.LineageInbox
 import Spec.Runner.Message.LineageRestart
 import Spec.Runner.Message.LineageService
@@ -110,7 +109,7 @@ private theorem serviceSupported (projection : MessageProjection)
         (serviceMandatory_notificationLive prepared turn pending preparedLive preparedIsolated)
     · exact publish _ (Identity.inbox_scenario prepared turn)
         (serviceInbox_supported projection prepared turn preparedSafe
-          (fresh.prepareTransport allowed).prepareInbox (reachable_prepared_frontier history allowed)
+          (fresh.prepareTransport allowed).prepareInbox
           valid preparedDb preparedRecipient)
         (serviceInbox_notificationLive prepared turn preparedLive preparedIsolated)
 

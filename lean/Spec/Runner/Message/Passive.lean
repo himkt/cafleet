@@ -98,13 +98,13 @@ theorem insertMessage_passive (safe : Passive recipient state) :
   unfold Passive
   rw [frame.1, frame.2.1]
   refine ⟨safe.active, safe.frozen, ?_, ?_, frame.2.2⟩
-  · rcases branches with ⟨messages, rows⟩ | ⟨entry, messages, action, _, _, _, rows, _⟩
+  · rcases branches with ⟨messages, rows⟩ | ⟨entry, messages, action, _, rows, _⟩
     · rw [messages, rows]
       exact safe.rows
     rw [messages, rows]
     by_cases own : row.recipient = recipient <;>
       simp [action, passiveRows, passiveInsert, own, List.filter_append, safe.rows]
-  · rcases branches with ⟨messages, _⟩ | ⟨entry, messages, action, _, _, _, _, positive, queued, unused, fresh⟩
+  · rcases branches with ⟨messages, _⟩ | ⟨entry, messages, action, _, _, positive, queued, unused, fresh⟩
     · rw [messages]
       exact safe.valid
     rw [messages]

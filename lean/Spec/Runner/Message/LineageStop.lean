@@ -379,7 +379,7 @@ theorem abandonOutstandingStep_lineage {state : State} {turn : Turn} {entry : Re
       simp only [abandonOutstandingStep, target]
       simpa only [recordWrite, unchanged] using recorded
 
-private theorem abandon_step_awaiting (turn : Turn) (state : State) (entry : RequestId × Request) :
+theorem abandon_step_awaiting (turn : Turn) (state : State) (entry : RequestId × Request) :
     (abandonOutstandingStep turn state entry).awaiting = state.awaiting := by
   obtain ⟨id, request⟩ := entry
   cases request <;> try rfl

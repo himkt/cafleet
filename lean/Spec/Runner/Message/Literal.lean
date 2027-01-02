@@ -36,20 +36,20 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     else .reserved checked.reservation) at beforePhase
   change after.messagePhase = (if messageAttemptSeen notificationDestination before.writes record || record.possiblyEffective
     then .writing checked.reservation else .reserved checked.reservation) at afterPhase
-  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked (move := entry) previousRows target
+  obtain ⟨_, matched⟩ := authority.matches_after_inserts projection checked before previousRows target
   rw [congrArg projection.owner owner] at matched
   by_cases seen : messageAttemptSeen notificationDestination before.writes record = true
   · have first : firstMessageEffect projection.key before.writes record = none := by
       simpa [seen] using firstEffect
     by_cases effective : record.possiblyEffective = true
     · have event : projection.eventsAt entry = some .suffix := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen, stage, effective]
       simp only [beforePhase, afterPhase, seen, Bool.true_or, ite_true, MessageProjection.phase,
         event, MessageView.ofRows]
       exact .laterWrite first (.suffix matched)
     · have event : projection.eventsAt entry = none := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen, stage, effective]
       simp only [beforePhase, afterPhase, seen, Bool.true_or, ite_true, event]
       exact .idleRecord first
@@ -57,7 +57,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     · have first : firstMessageEffect projection.key before.writes record = some notificationDestination.id := by
         simpa [seen, effective] using firstEffect
       have event : projection.eventsAt entry = some (.write notificationDestination.id.toNat) := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard]
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard]
       have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       simp only [beforePhase, afterPhase, unseen, effective, Bool.false_or, Bool.false_eq_true, ite_false,
         ite_true, MessageProjection.phase, event, MessageView.ofRows]
@@ -65,7 +65,7 @@ theorem literalJournal_advance (projection : MessageProjection) (before after : 
     · have first : firstMessageEffect projection.key before.writes record = none := by
         simpa [effective] using firstEffect
       have event : projection.eventsAt entry = none := by
-        simp [entry, MessageProjection.eventsAt, messageMicrostep, database, recipient, first, guard,
+        simp [entry, MessageProjection.eventsAt, messageMicrostep, ← database, ← recipient, first, guard,
           beforePhase, seen]
       have unseen : messageAttemptSeen notificationDestination before.writes record = false := Bool.eq_false_iff.mpr seen
       have noEffect : record.possiblyEffective = false := Bool.eq_false_iff.mpr effective

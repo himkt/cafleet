@@ -1,4 +1,3 @@
-import Spec.Runner.Message.Frontier
 import Spec.Runner.Message.LineageFresh
 import Spec.Runner.Message.LineageReserve
 import Spec.Runner.Message.LineageService
@@ -71,7 +70,7 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
 
 @[spec_entry] theorem serviceInbox_supported (projection : MessageProjection) (prepared : PreparedInbox)
     (turn : Turn) (lineage : MessageLineage prepared.state)
-    (fresh : MessageFresh prepared.state) (frontier : prepared.state.authorityFrontier)
+    (fresh : MessageFresh prepared.state)
     (valid : turn.validReplySupply = true)
     (database : projection.key.database = prepared.state.scenario.owner.database)
     (recipient : projection.key.recipient = prepared.state.scenario.recipient) :
@@ -126,10 +125,6 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   have ordinaryRunning : ordinary.status = .running := fields.status.trans running
   have ordinaryUnfenced : ordinary.fenced = false := fields.fenced.trans unfenced
   have ordinaryFresh : MessageFresh ordinary := fresh.serviceEnter.serviceOrdinary
-  have enteredFrontier : entered.authorityFrontier := serviceEnter_authorityFrontier frontier fresh.channel
-  have enteredFresh : MessageFresh entered := fresh.serviceEnter
-  have ordinaryFrontier : ordinary.authorityFrontier :=
-    serviceOrdinary_authorityFrontier enteredFrontier enteredFresh.channel
   have ordinaryDatabase : projection.key.database = ordinary.scenario.owner.database :=
     database.trans (congrArg (·.owner.database) fields.scenario).symm
   have ordinaryRecipient : projection.key.recipient = ordinary.scenario.recipient :=
@@ -137,13 +132,13 @@ private theorem ordinary_stable (state : State) (turn : Turn) (editor : Editor.I
   split
   next active present =>
     obtain ⟨laterLineage, laterAdvance⟩ := advanceNotification_supported projection ordinary turn active false
-      served ordinaryFrontier present (ordinaryFresh.active active present) ordinaryRunning
+      served ordinaryFresh.frontier present (ordinaryFresh.active active present) ordinaryRunning
       ordinaryUnfenced valid ordinaryDatabase ordinaryRecipient
     exact ⟨laterLineage, projected.trans laterAdvance⟩
   next absent =>
     split
     · obtain ⟨laterLineage, laterAdvance⟩ := startNotification_supported projection ordinary turn prepared.editor
-        served ordinaryFrontier ordinaryIdle
+        served ordinaryFresh.frontier ordinaryIdle
         (Option.eq_none_iff_forall_ne_some.mpr absent) ordinaryRunning valid ordinaryDatabase ordinaryRecipient
       exact ⟨laterLineage, projected.trans laterAdvance⟩
     · exact ⟨served, projected⟩

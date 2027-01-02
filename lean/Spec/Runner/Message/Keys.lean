@@ -20,8 +20,12 @@ private theorem keyJournal_advance (projection : MessageProjection) (before afte
     sameQueue.symm ▸ MessageRows.unchanged
   apply journal_advance projection before after turn (.write record) rowsEffect sameMessages
   have noEvent : projection.eventsAt (messageMicrostep before after turn (.write record) rowsEffect) = none := by
-    cases phase : before.messagePhase <;>
-      simp [MessageProjection.eventsAt, messageMicrostep, guard, first, phase, notLiteral]
+    by_cases database : before.scenario.owner.database = projection.key.database
+    · by_cases recipient : before.scenario.recipient = projection.key.recipient
+      · cases phase : before.messagePhase <;>
+          simp [MessageProjection.eventsAt, messageMicrostep, database, recipient, guard, first, phase, notLiteral]
+      · simp [MessageProjection.eventsAt, messageMicrostep, recipient, guard]
+    · simp [MessageProjection.eventsAt, messageMicrostep, database, guard]
   rw [noEvent, appended]
   unfold MessageProjection.view
   rw [sameScenario, sameQueue, samePhase]

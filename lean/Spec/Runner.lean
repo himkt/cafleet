@@ -160,23 +160,14 @@ structure DirectorRelay where
   status : DirectorStatus.State := {}
 
 structure MessageMicrostep where
-  beforeRows : List Storage.MessageRow
-  afterRows : List Storage.MessageRow
-  beforeSnapshot : ∀ recipient, Queue.Snapshot beforeRows recipient
-  afterSnapshot : ∀ recipient, Queue.Snapshot afterRows recipient
-  beforePhase : MessagePhase
-  afterPhase : MessagePhase
   owner : Lifecycle.Ownership
   afterOwner : Lifecycle.Ownership
   recipient : Int
-  observedOwner : OwnerObservation
-  priorOwner : Lifecycle.ProcessEvidence
-  paneLocked : Bool
-  attemptEvidence : Option Queue.Attempt
-  requestAuthority : Option RequestAuthority
-  priorWrites : List WriteRecord
   action : MessageAction
-  rowEffect : MessageRows beforeRows action afterRows
+  beforePhase : MessagePhase
+  afterPhase : MessagePhase
+  rowsChanged : Bool
+  firstEffect : Option Int
   deriving DecidableEq, Repr
 
 theorem emptyQueueSnapshot (recipient : Int) : Queue.Snapshot [] recipient := by
@@ -255,29 +246,19 @@ def State.messagePhase (state : State) : MessagePhase :=
   else if let some frozen := state.frozen then .reserved frozen.reservation
   else .idle
 
-def messageMicrostep (before after : State) (turn : Turn) (action : MessageAction)
-    (rowEffect : MessageRows before.queued action after.queued) : MessageMicrostep :=
-  let authority := match action with
-    | .write record => (before.requestAuthorities.find? (·.1 == record.requestId)).map (·.2)
-    | _ => none
-  {
-    beforeRows := before.queued
-    afterRows := after.queued
-    beforeSnapshot := before.queueSnapshot
-    afterSnapshot := after.queueSnapshot
-    beforePhase := before.messagePhase
-    afterPhase := after.messagePhase
-    owner := before.scenario.owner
+def messageMicrostep (before after : State) (_turn : Turn) (action : MessageAction)
+    (_rowEffect : MessageRows before.queued action after.queued) : MessageMicrostep :=
+  { owner := before.scenario.owner
     afterOwner := after.scenario.owner
     recipient := before.scenario.recipient
-    observedOwner := turn.owner
-    priorOwner := turn.priorOwner
-    paneLocked := turn.paneLocked
-    attemptEvidence := before.attemptEvidence
-    requestAuthority := authority
-    priorWrites := before.writes
-    action := action
-    rowEffect := rowEffect }
+    action
+    beforePhase := before.messagePhase
+    afterPhase := after.messagePhase
+    rowsChanged := before.queued != after.queued
+    firstEffect := match action with
+      | .write record =>
+        firstMessageEffect ⟨before.scenario.owner.database, before.scenario.recipient⟩ before.writes record
+      | _ => none }
 
 def journal (before after : State) (turn : Turn) (action : MessageAction)
     (rowEffect : MessageRows before.queued action after.queued := by exact .unchanged) : State :=
@@ -538,7 +519,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
     next.scenario = state.scenario ∧ next.messagePhase = state.messagePhase ∧ next.writes = state.writes ∧
     ((next.messages = state.messages ∧ next.queued = state.queued) ∨
       (∃ entry, next.messages = state.messages ++ [entry] ∧ entry.action = .insert row ∧
-        entry.beforeRows = state.queued ∧ entry.afterRows = next.queued ∧ entry.owner = state.scenario.owner ∧
+        entry.owner = state.scenario.owner ∧
         next.queued = state.queued ++ [row] ∧
         0 < row.id ∧ row.status = "queued" ∧ row.previewReservedAt = none ∧
         (∀ old ∈ state.queued, old.id ≠ row.id))) := by
@@ -547,7 +528,7 @@ theorem insertMessage_journal (state : State) (turn : Turn) (row : Storage.Messa
   split
   · exact ⟨rfl, rfl, rfl, Or.inl ⟨rfl, rfl⟩⟩
   · next allowed =>
-    refine ⟨rfl, rfl, rfl, Or.inr ⟨_, rfl, rfl, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩⟩
+    refine ⟨rfl, rfl, rfl, Or.inr ⟨_, rfl, rfl, rfl, rfl, ?_, ?_, ?_, ?_⟩⟩
     · by_cases h : row.id ≤ 0
       · exact False.elim (allowed (by simp [h]))
       · omega
