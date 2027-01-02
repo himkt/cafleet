@@ -75,7 +75,7 @@ private theorem serviceSupported (projection : MessageProjection)
       (prepareInbox_advance projection transported turn (serviceClosing_lineage_advance projection safe turn db))
     have preparedSafe := prepareInbox_lineage safe turn
     have preparedLive := prepareInbox_notificationLive transported turn live
-    have preparedIsolated := prepareInbox_notificationIsolated transported turn live
+    have preparedIsolated := prepareInbox_notificationIsolated transported turn
       (prepareTransport_notificationIsolated before turn history.notificationIsolated)
     have fields := prepareInbox_fields transported turn
     have preparedDb : projection.key.database = prepared.state.scenario.owner.database := by

@@ -92,20 +92,17 @@ private theorem abandon_active_origin {state : State} {turn : Turn} {active : No
   rw [installed] at retained
   exact Option.map_eq_some_iff.mp retained.symm
 
+def NotificationCondition (P : Status → Bool → Option Closing → Prop) (state : State) : Prop :=
+  ∀ active, state.notification = some active → P state.status state.fenced state.closing
+
 @[spec_entry] theorem reopen_active_live (state : State) (turn : Turn)
-    (live : ∀ active, state.notification = some active →
-      state.status = .running ∧ state.fenced = false ∧ state.closing = none) :
-    ∀ active, (reopen state turn).1.notification = some active →
-      (reopen state turn).1.status = .running ∧ (reopen state turn).1.fenced = false ∧
-        (reopen state turn).1.closing = none := by
+    (live : NotificationCondition P state) : NotificationCondition P (reopen state turn).1 := by
   have context := abandon_fold_context turn state.awaiting {state with awaiting := []}
-  have old (active : Notification) (installed : (abandonOutstanding state turn).notification = some active) :
-      (abandonOutstanding state turn).status = .running ∧ (abandonOutstanding state turn).fenced = false ∧
-        (abandonOutstanding state turn).closing = none := by
+  have old : NotificationCondition P (abandonOutstanding state turn) := by
+    intro active installed
     obtain ⟨prior, present, _⟩ := abandon_active_origin installed
-    obtain ⟨running, unfenced, _⟩ := live prior present
-    exact ⟨context.1.trans running, context.2.1.trans unfenced,
-      State.notification_noClosing installed⟩
+    rw [State.notification_noClosing installed, ← State.notification_noClosing present]
+    exact context.1.symm ▸ context.2.1.symm ▸ live prior present
   unfold reopen
   simp only [Id.run]
   repeat' first | exact live | exact old | (intro active installed; cases installed; done) | split

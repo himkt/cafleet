@@ -4,14 +4,12 @@ namespace Runner
 
 structure JournalFields where
   scenario : Scenario
-  pending : Option Accounting
-  notification : Option Notification
   frozen : Option FrozenNotification
   queued : List Storage.MessageRow
   messages : List MessageMicrostep
 
 def journalFields (s : State) : JournalFields :=
-  ⟨s.scenario, s.pending, s.notification, s.frozen, s.queued, s.messages⟩
+  ⟨s.scenario, s.frozen, s.queued, s.messages⟩
 
 namespace JournalFields
 

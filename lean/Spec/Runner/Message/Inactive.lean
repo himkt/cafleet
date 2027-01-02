@@ -16,7 +16,8 @@ private theorem passive_view (projection : MessageProjection) (state : State)
     (database : projection.key.database = state.scenario.owner.database)
     (safe : Passive projection.key.recipient state) :
     projection.view state = passiveView projection (passiveRows projection.key.recipient state.messages) := by
-  rw [← safe.rows, projection.view_local state database, ite_eq_right (Ne.symm safe.active)]
+  have other : state.scenario.recipient ≠ projection.key.recipient := safe.active
+  rw [← safe.rows, projection.view_local state database, ite_eq_right (Ne.symm other)]
   simp only [passiveView, MessageView.ofRows, Queue.projected_filter]
 
 private theorem passive_events (projection : MessageProjection) (state : State)

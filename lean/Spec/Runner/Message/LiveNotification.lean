@@ -8,7 +8,7 @@ namespace Runner
     (active : Notification) (echoChecked : Bool) (installed : state.notification = some active)
     (live : NotificationLive state) : NotificationLive (advanceNotification state turn active echoChecked).1 := by
   apply advanceNotification_preserves state turn active echoChecked NotificationLive live
-  · exact NotificationLive.empty rfl
+  · exact NotificationCondition.empty rfl
   · exact stopNotification_notificationLive _ _ _ _
   · intro stamped write preview _ _ _ evidence sent
     obtain ⟨running, unfenced, _⟩ := live active installed
@@ -38,7 +38,7 @@ private theorem startLiteral_notificationLive (state : State) (turn : Turn) (fro
       · simp [State.owns, blocked] at rejected
     repeat' first
       | exact live.frame rfl rfl rfl rfl
-      | exact NotificationLive.empty rfl
+      | exact NotificationCondition.empty rfl
       | exact startLiteral_notificationLive _ _ _ _ running unfenced
       | split
 

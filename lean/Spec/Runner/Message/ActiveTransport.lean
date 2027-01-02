@@ -12,30 +12,29 @@ import Spec.Runner.Message.Reachable
 
 namespace Runner
 
-@[spec_entry] def NotificationLive (state : State) : Prop :=
-  ∀ active, state.notification = some active →
-    state.status = .running ∧ state.fenced = false ∧ state.closing = none
+@[spec_entry] abbrev NotificationLive :=
+  NotificationCondition (fun status fenced closing => status = .running ∧ fenced = false ∧ closing = none)
 
-theorem NotificationLive.empty (empty : state.notification = none) : NotificationLive state := by
+theorem NotificationCondition.empty (empty : state.notification = none) : NotificationCondition P state := by
   intro active installed
   rw [empty] at installed
   contradiction
 
-theorem NotificationLive.frame {before after : State} (live : NotificationLive before)
+theorem NotificationCondition.frame {before after : State} (live : NotificationCondition P before)
     (notification : after.notification = before.notification)
     (status : after.status = before.status) (fenced : after.fenced = before.fenced)
-    (closing : after.closing = before.closing) : NotificationLive after := by
+    (closing : after.closing = before.closing) : NotificationCondition P after := by
   intro active installed
   rw [status, fenced, closing]
   exact live active (notification ▸ installed)
 
 theorem stopNotification_notificationLive (state : State) (turn : Turn)
     (active : Notification) (unknown : Bool) : NotificationLive (stopNotification state turn active unknown).1 :=
-  .empty (stop_notification_none state turn active unknown)
+  NotificationCondition.empty (stop_notification_none state turn active unknown)
 
 theorem abandonOutstandingStep_notificationLive (state : State) (turn : Turn)
-    (entry : RequestId × Request) (live : NotificationLive state) :
-    NotificationLive (abandonOutstandingStep turn state entry) := by
+    (entry : RequestId × Request) (live : NotificationCondition P state) :
+    NotificationCondition P (abandonOutstandingStep turn state entry) := by
   rcases entry with ⟨id, operation⟩
   unfold abandonOutstandingStep
   split
@@ -49,40 +48,40 @@ theorem abandonOutstandingStep_notificationLive (state : State) (turn : Turn)
       cases saved : state.notification with
       | none => simp [saved] at installed
       | some previous =>
-        obtain ⟨running, unfenced, _⟩ := live previous saved
-        exact ⟨running, unfenced, noClosing⟩
+        rw [noClosing, ← State.notification_noClosing saved]
+        exact live previous saved
   · exact live
 
-theorem resolve_notification_live {id : RequestId} (live : NotificationLive state)
+theorem resolve_notification_live {id : RequestId} (live : NotificationCondition P state)
     (installed : state.notification = some active) :
-    NotificationLive (resolveNotificationWrite state turn active id write result).1 := by
+    NotificationCondition P (resolveNotificationWrite state turn active id write result).1 := by
   have ready := live active installed
+  rw [State.notification_noClosing installed] at ready
   unfold resolveNotificationWrite
   split
-  · intro next present
-    exact ⟨ready.1, ready.2.1, State.notification_noClosing present⟩
+  · exact fun _ _ => ready
   · cases write.target
     all_goals first
-      | exact NotificationLive.empty complete_notification_none
-      | (intro next present; exact ⟨ready.1, ready.2.1, State.notification_noClosing present⟩)
-  · exact NotificationLive.empty (stop_notification_none _ _ _ _)
-  · exact NotificationLive.empty (stop_notification_none _ _ _ _)
+      | exact NotificationCondition.empty complete_notification_none
+      | exact fun _ _ => ready
+  · exact NotificationCondition.empty (stop_notification_none _ _ _ _)
+  · exact NotificationCondition.empty (stop_notification_none _ _ _ _)
 
 private theorem resolve_closing_live {id : RequestId} :
-    NotificationLive (resolveClosing state turn closing id write result).1 := by
-  apply NotificationLive.empty
+    NotificationCondition P (resolveClosing state turn closing id write result).1 := by
+  apply NotificationCondition.empty
   unfold resolveClosing
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   split <;> rfl
 
-private theorem resolve_enter_live {id : RequestId} (live : NotificationLive state) :
-    NotificationLive (resolveEnter state turn id write result) := by
+private theorem resolve_enter_live {id : RequestId} (live : NotificationCondition P state) :
+    NotificationCondition P (resolveEnter state turn id write result) := by
   unfold resolveEnter
   dsimp only
   split <;> exact live.frame rfl rfl rfl rfl
 
-private theorem human_live (live : NotificationLive state) (written : humanWrite state count = .ok after) :
-    NotificationLive after := by
+private theorem human_live (live : NotificationCondition P state) (written : humanWrite state count = .ok after) :
+    NotificationCondition P after := by
   cases forwarded : OuterInput.forward state.outer count (snapshot state).screenSeq
     (inspectEditor state).verifiedChat with
   | error cause => simp [humanWrite, forwarded, Bind.bind, Except.bind] at written
@@ -92,8 +91,8 @@ private theorem human_live (live : NotificationLive state) (written : humanWrite
     exact live.frame rfl rfl rfl rfl
 
 private theorem late_reply_live (state : State) (turn : Turn) (reply : Reply) (allow : Bool)
-    (live : NotificationLive state) : NotificationLive (lateReply state turn reply allow).1 := by
-  have abandoned : NotificationLive (abandonOutstandingStep turn
+    (live : NotificationCondition P state) : NotificationCondition P (lateReply state turn reply allow).1 := by
+  have abandoned : NotificationCondition P (abandonOutstandingStep turn
       { state with processLost := true, awaiting := state.awaiting.filter (· != (reply.id, reply.request)) }
       (reply.id, reply.request)) :=
     abandonOutstandingStep_notificationLive _ turn _ (live.frame rfl rfl rfl rfl)
@@ -107,7 +106,7 @@ private theorem late_reply_live (state : State) (turn : Turn) (reply : Reply) (a
        · assumption)
     | exact resolve_closing_live
     | exact resolve_enter_live (live.frame rfl rfl rfl rfl)
-    | (apply human_live _ (by assumption); exact live.frame rfl rfl rfl rfl)
+    | (apply human_live (P := P) _ (by assumption); exact live.frame rfl rfl rfl rfl)
     | split
 
 private theorem activeLateReply (projection : MessageProjection) (state : State) (turn : Turn)
@@ -159,8 +158,8 @@ private theorem activeLateReply (projection : MessageProjection) (state : State)
     exact .refl projection state
 
 private theorem replyFold_live (turn : Turn) (allow : Bool) (replies : List Reply)
-    (initial : State × List Effect) (live : NotificationLive initial.1) :
-    NotificationLive (replies.foldl (replyFoldStep turn allow) initial).1 := by
+    (initial : State × List Effect) (live : NotificationCondition P initial.1) :
+    NotificationCondition P (replies.foldl (replyFoldStep turn allow) initial).1 := by
   induction replies generalizing initial with
   | nil => exact live
   | cons reply rest ih =>
@@ -190,20 +189,20 @@ private theorem beforeReplies_lineage (state : State) (turn : Turn) (safe : Mess
   · exact ingested
 
 private theorem beforeReplies_live (state : State) (turn : Turn)
-    (live : NotificationLive (reopen state turn).1) : NotificationLive (beforeTransportReplies state turn) := by
+    (live : NotificationCondition P (reopen state turn).1) : NotificationCondition P (beforeTransportReplies state turn) := by
   have fold (rows : List Storage.MessageRow) (initial : State × List Effect)
-      (valid : NotificationLive initial.1) :
-      NotificationLive (rows.foldl (fun (acc : State × List Effect) row =>
+      (valid : NotificationCondition P initial.1) :
+      NotificationCondition P (rows.foldl (fun (acc : State × List Effect) row =>
         let emitted := insertMessage acc.1 turn row
         (emitted.1, acc.2 ++ emitted.2)) initial).1 := by
     induction rows generalizing initial with
     | nil => exact valid
     | cons row rows ih =>
-      have inserted : NotificationLive (insertMessage initial.1 turn row).1 := by
+      have inserted : NotificationCondition P (insertMessage initial.1 turn row).1 := by
         unfold insertMessage
         split <;> exact valid.frame rfl rfl rfl rfl
       exact ih _ inserted
-  have housed : NotificationLive (serviceHousekeeping (reopen state turn).1 turn).1 := by
+  have housed : NotificationCondition P (serviceHousekeeping (reopen state turn).1 turn).1 := by
     unfold serviceHousekeeping
     repeat' first | exact live.frame rfl rfl rfl rfl | (dsimp only) | split
   unfold beforeTransportReplies
@@ -214,10 +213,15 @@ private theorem beforeReplies_live (state : State) (turn : Turn)
   split <;> exact housed.frame rfl rfl rfl rfl
 
 @[spec_entry] theorem prepareTransport_notificationLive (state : State) (turn : Turn)
-    (live : NotificationLive state) : NotificationLive (prepareTransport state turn).1 := by
+    (live : NotificationCondition P state) : NotificationCondition P (prepareTransport state turn).1 := by
   rw [prepareTransport_replyFold]
   exact replyFold_live turn state.pending.isNone turn.replies (beforeTransportReplies state turn, [])
     (beforeReplies_live state turn (reopen_active_live state turn live))
+
+@[spec_entry] theorem prepareTransport_notification_none (state : State) (turn : Turn)
+    (inactive : state.notification = none) : (prepareTransport state turn).1.notification = none := by
+  have absent : NotificationCondition (fun _ _ _ => False) state := NotificationCondition.empty inactive
+  exact Option.eq_none_iff_forall_ne_some.mpr (prepareTransport_notificationLive state turn absent)
 
 @[spec_entry] theorem activeTransport (projection : MessageProjection) (before : State) (turn : Turn)
     (admitted : Admissible before turn) (lineage : MessageLineage before)

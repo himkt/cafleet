@@ -11,7 +11,7 @@ private def NotificationOperational (state : State) : Prop :=
 
 private theorem operational_empty {state : State} (empty : state.notification = none) :
     NotificationOperational state :=
-  ⟨NotificationLive.empty empty, NotificationIsolated.empty empty⟩
+  ⟨NotificationCondition.empty empty, NotificationIsolated.empty empty⟩
 
 private theorem operational_frame {before after : State} (operational : NotificationOperational before)
     (notification : after.notification = before.notification)
@@ -207,7 +207,7 @@ private theorem service_operational (state : State) (turn : Turn) (operational :
   · let prepared := prepareInbox transported turn
     have supported : NotificationOperational prepared.state :=
       ⟨prepareInbox_notificationLive transported turn live,
-        prepareInbox_notificationIsolated transported turn live isolated⟩
+        prepareInbox_notificationIsolated transported turn isolated⟩
     have finish (worked : State) (valid : NotificationOperational worked) :
         NotificationOperational (finishPrepared state worked turn prepared.drainReady).1 :=
       ⟨finishPrepared_notificationLive state worked turn prepared.drainReady valid.1 valid.2.cleared,

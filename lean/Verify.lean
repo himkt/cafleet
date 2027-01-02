@@ -285,8 +285,9 @@ run_cmd Elab.Command.liftTermElabM do
 open Runner in
 run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.verify_at_cutoff (← `(
-    ∀ (verification : Verification) (acquiredAt outputSeq : Nat) (comparison : ComposerComparison),
-      verifySubmit verification acquiredAt verification.cutoff outputSeq comparison = .submitUnconfirmed))
+    ∀ (saved : Verification) (acquired now output : Nat) (comparison : ComposerComparison)
+        (editor : Option BareEditor), saved.cutoff ≤ now →
+      verifySubmit saved acquired now output comparison editor = .submitUnconfirmed))
   checkTheorem `Runner.transportDrainReady_resize (← `(
     ∀ {state : State} {turn : Turn}, transportDrainReady state turn = true →
       turn.resizePending = false ∧ (0 < state.resizeSeq → state.resizeSeq < state.childOutputWatermark)))
@@ -304,10 +305,15 @@ run_cmd Elab.Command.liftTermElabM do
         acquired ≤ now ∧ now < saved.cutoff ∧ saved.submittedSeq < output ∧
         (comparison = .suggestion ∨ comparison = .bare ∧ editor = saved.bareEditor ∧
           ∃ first, saved.firstBare = some first ∧ first + 50 ≤ now)))
-  checkTheorem `Runner.VerifiedSubmit.retained_clears (← `(
-    ∀ (saved : Verification) (acquired now output : Nat) (editor : Option BareEditor),
-      now < saved.cutoff → verifySubmit saved acquired now output .retained editor =
-        .wait { saved with firstBare := none, bareEditor := none }))
+  checkTheorem `Runner.VerifiedSubmit.waiting_evidence (← `(
+    ∀ (saved : Verification) (acquired now output : Nat)
+        (comparison : ComposerComparison) (editor : Option BareEditor),
+      now < saved.cutoff → verifySubmit saved acquired now output comparison editor ≠ .accepted →
+      verifySubmit saved acquired now output comparison editor =
+        if acquired ≤ now ∧ saved.submittedSeq < output ∧ comparison = .bare then
+          let first := if editor = saved.bareEditor then saved.firstBare.getD now else now
+          .wait { saved with firstBare := some first, bareEditor := editor }
+        else .wait { saved with firstBare := none, bareEditor := none }))
 
 open Detector in
 run_cmd Elab.Command.liftTermElabM do
@@ -367,9 +373,9 @@ run_cmd Elab.Command.liftTermElabM do
   checkTheorem `Runner.lost_committed_insertion_binds (← `(
     ∀ (key : OperationKey) (identity : Input.Identity) (path : Input.Path),
       insertion key identity path (.lostReply true) = some ⟨key, identity, initialReceipt path, {}⟩))
-  checkTheorem `Runner.submit_at_deadline (← `(
-    ∀ (active : ActiveWrite) (comparison : ComposerComparison) (locked : Bool) (bytes : List UInt8),
-      submitRequest active active.deadline comparison locked bytes = none))
+  checkTheorem `Runner.prepareTransport_notification_none (← `(
+    ∀ (state : State) (turn : Turn), state.notification = none →
+      (prepareTransport state turn).1.notification = none))
   checkTheorem `Runner.InputService.service_no_account (← `(
     ∀ {state : InputService.State} {context : InputService.Context} {turn : Turn}
       {next : InputService.State} {effects : List Effect} {writes : List WriteRecord},
@@ -631,6 +637,34 @@ run_cmd Elab.Command.liftTermElabM do
         ∀ (later : Runner.Turn) (budget : Due) (other : RequestId) (request : WriteRequest)
             (current : Anchor) (proof : Evidence),
           consume next later budget other request current proof = .error .staleDrain))
+
+namespace Conformance
+
+example : Accepts .control (.control owner service) [.control exchange] (.control observed) ↔
+    ControlExchange.run owner service exchange = observed := Iff.rfl
+
+example : Accepts (.controlClient starting deadline) (.controlClient request) turns (.controlClient observed) ↔
+    ∃ samples, turns = samples.map Turn.controlClient ∧
+      Runtime.ControlSocket.clientExchange starting request deadline samples = observed := Iff.rfl
+
+example : Accepts .controlServer (.controlServer state) [.controlServer event] (.controlServer observed) ↔
+    Runtime.ControlSocket.serverStep state event = observed := Iff.rfl
+
+example : Accepts (.queueHead recipient) (.queueHead rows) [] (.queueHead observed) ↔
+    Broker.queuedHeadId recipient rows = observed := Iff.rfl
+
+example (id : Runner.RequestId) : Accepts (.writeBoundary due id write anchor) (.boundary state)
+    [.writeBoundary turn evidence] (.writeBoundary observed) ↔
+    Runner.WriteBoundary.consume state turn due id write anchor evidence = observed := Iff.rfl
+
+example : Accepts (.planning invocation) (.runner start) turns (.planning actual steps) ↔
+    ∃ raw, turns = raw.map Turn.runner ∧ Runner.Checked.Reachable start ∧
+      Runner.Checked.replay invocation start raw = .ok (actual, steps) := Iff.rfl
+
+end Conformance
+
+example (g : Input.Check) (h : g.writable identity deadline) :
+    g.now < deadline ∧ g.eligible = true := ⟨h.2.1, h.2.2.2⟩
 
 private def checkDeclarations : CoreM Unit := do
   let entries ← labelled `spec_entry

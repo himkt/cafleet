@@ -1,4 +1,4 @@
-import Spec.Runner.Coherence
+import Spec.Runner.Message.PendingClosing
 import Spec.Runner.Message.Identity
 import Spec.Runner.Message.LineageAdmin
 import Spec.Runner.Message.LineageKeys
@@ -182,11 +182,16 @@ private structure InboxFrame (before after : State) : Prop where
   fenced : after.fenced = before.fenced
   status : after.status = before.status
   delivery : after.delivery = before.delivery
+  transport : ∀ active, before.notification = some active →
+    after.transportStopped = before.transportStopped ∧ after.awaiting = before.awaiting
 
 private theorem InboxFrame.trans (first : InboxFrame before middle) (second : InboxFrame middle after) :
     InboxFrame before after :=
   ⟨second.queued.trans first.queued, second.fenced.trans first.fenced, second.status.trans first.status,
-    second.delivery.trans first.delivery⟩
+    second.delivery.trans first.delivery, fun active installed => by
+      have prior := first.transport active installed
+      have next := second.transport active ((congrArg DeliveryState.notification first.delivery).trans installed)
+      exact ⟨next.1.trans prior.1, next.2.trans prior.2⟩⟩
 
 private theorem humanWrite_frame (changed : humanWrite state count = .ok next) :
     InboxFrame state next := by
@@ -200,37 +205,41 @@ private theorem humanWrite_frame (changed : humanWrite state count = .ok next) :
   | ok outer =>
     rw [observed] at changed
     cases changed
-    exact ⟨rfl, rfl, rfl, rfl⟩
+    exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩
 
 private theorem forwardHuman_frame (state : State) (turn : Turn) :
     InboxFrame state (forwardHuman state turn).1 := by
+  cases installed : state.notification
+  case some active =>
+    simp [forwardHuman, installed]
+    exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩
   unfold forwardHuman
   dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
   have forwarded (previous next : State) {count : Nat} (response : humanWrite previous count = .ok next)
       (frame : InboxFrame state previous) : InboxFrame state next :=
     frame.trans (humanWrite_frame response)
   repeat' first
-    | exact ⟨rfl, rfl, rfl, rfl⟩
-    | (apply forwarded _ _ (by assumption); exact ⟨rfl, rfl, rfl, rfl⟩)
+    | exact ⟨rfl, rfl, rfl, rfl, by simp [installed]⟩
+    | (apply forwarded _ _ (by assumption); exact ⟨rfl, rfl, rfl, rfl, by simp [installed]⟩)
     | split
 
 private theorem drainInbox_frame (state : State) (turn : Turn) :
     InboxFrame state (drainInbox state turn).1 := by
   unfold drainInbox
   split
-  · exact ⟨rfl, rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩
   · unfold drainTransport
     dsimp only [Id.run, Bind.bind, Pure.pure, Id.instMonad]
-    repeat' first | exact ⟨rfl, rfl, rfl, rfl⟩ | split
+    repeat' first | exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩ | split
 
 private theorem beginInboxStatus_frame (state : State) (turn : Turn) :
     InboxFrame state (beginInboxStatus state turn).1 := by
   unfold beginInboxStatus
   split
-  · exact ⟨rfl, rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩
   · unfold beginDirectorStatus
     simp only [Id.run]
-    repeat' first | exact ⟨rfl, rfl, rfl, rfl⟩ | split
+    repeat' first | exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩ | split
 
 private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
     InboxFrame (serviceClosing state turn).1 (prepareInbox state turn).state := by
@@ -242,7 +251,7 @@ private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
     unfold human
     split
     · exact forwardHuman_frame closed turn
-    · exact ⟨rfl, rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩
   let drained := (drainInbox human turn).1
   let ready := (beginInboxStatus drained turn).1
   have settled : InboxFrame closed ready :=
@@ -253,11 +262,11 @@ private theorem prepareInbox_afterClosing (state : State) (turn : Turn) :
   let inspected := inspectOccupied timed scheduled.1 editor
   have viewed : InboxFrame ready inspected := by
     unfold inspected inspectOccupied
-    repeat' first | exact ⟨rfl, rfl, rfl, rfl⟩ | split
+    repeat' first | exact ⟨rfl, rfl, rfl, rfl, fun _ _ => ⟨rfl, rfl⟩⟩ | split
   change InboxFrame closed (if ordinaryBarrierCleared inspected editor
     then {inspected with ordinaryBarrier := none} else inspected)
   have result := settled.trans viewed
-  split <;> exact ⟨result.queued, result.fenced, result.status, result.delivery⟩
+  split <;> exact ⟨result.queued, result.fenced, result.status, result.delivery, result.transport⟩
 
 private structure ClosingFrame (before after : State) : Prop where
   queued : after.queued = before.queued
@@ -330,5 +339,15 @@ private theorem closingOperational (state : State) (turn : Turn) :
     (noClosing : state.closing = none) : (prepareInbox state turn).state.status = state.status := by
   rw [(prepareInbox_afterClosing state turn).status]
   simp [serviceClosing, noClosing]
+
+theorem prepareInbox_active_transport (state : State) (turn : Turn)
+    (installed : state.notification = some active) :
+    let next := (prepareInbox state turn).state
+    next.transportStopped = state.transportStopped ∧ next.awaiting = state.awaiting := by
+  have frame := prepareInbox_afterClosing state turn
+  have unchanged : (serviceClosing state turn).1 = state := by
+    simp [serviceClosing, State.notification_noClosing installed]
+  rw [unchanged] at frame
+  exact frame.transport active installed
 
 end Runner

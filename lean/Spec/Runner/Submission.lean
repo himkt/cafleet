@@ -272,12 +272,23 @@ theorem accepts_fresh (verification : Verification) (acquiredAt evaluatedAt outp
       simp [same, Detector.corroborateBare] <;> split <;> simp_all
   · simp [same, Detector.corroborateBare]
 
-theorem retained_clears (verification : Verification) (acquiredAt evaluatedAt outputSeq : Nat)
-    (editor : Option BareEditor) (before : evaluatedAt < verification.cutoff) :
-    verifySubmit verification acquiredAt evaluatedAt outputSeq .retained editor =
-      .wait verification.clearBare := by
-  simp [verifySubmit, Nat.not_le.mpr before]
+theorem waiting_evidence (saved : Verification) (acquired now output : Nat)
+    (comparison : ComposerComparison) (editor : Option BareEditor) (before : now < saved.cutoff)
+    (pending : verifySubmit saved acquired now output comparison editor ≠ .accepted) :
+    verifySubmit saved acquired now output comparison editor =
+      if acquired ≤ now ∧ saved.submittedSeq < output ∧ comparison = .bare then
+        let first := if editor = saved.bareEditor then saved.firstBare.getD now else now
+        .wait { saved with firstBare := some first, bareEditor := editor }
+      else .wait { saved with firstBare := none, bareEditor := none } := by
+  have early := Nat.not_le.mpr before
+  by_cases future : now < acquired
+  · simp [verifySubmit, early, future, Nat.not_le.mpr future, Verification.clearBare]
+  by_cases stale : output ≤ saved.submittedSeq
+  · simp [verifySubmit, early, future, stale, Nat.not_lt.mpr stale, Verification.clearBare]
+  cases comparison <;> simp [verifySubmit, early, future, stale, Nat.le_of_not_gt future,
+    Nat.lt_of_not_ge stale, Verification.clearBare, Detector.corroborateBare] at pending ⊢
+  split <;> simp_all
 
-attribute [spec_entry] scenarioCase caseMatrix checkCases submit_request_exact accepts_fresh retained_clears
+attribute [spec_entry] scenarioCase caseMatrix checkCases submit_request_exact accepts_fresh waiting_evidence
 
 end Runner.VerifiedSubmit

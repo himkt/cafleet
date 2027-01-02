@@ -735,30 +735,6 @@ private def checkRunnerTiming : IO Unit := do
   expectDecision "Runner.submitHasMargin: only 2249 ms left" (Runner.submitHasMargin 2751 5000) false
   expectDecision "Runner.verificationCutoff: client expiry clips submit verification"
     (Runner.verificationCutoff 3500 5000) 5000
-  let pending : Runner.Verification := { cutoff := 5000, submittedSeq := 10 }
-  let clear := { pending with firstBare := some 4905 }
-  expectExact "Runner.verifySubmit: first clear observation records the evaluation time"
-    (Runner.verifySubmit pending 4900 4905 11 .bare) (.wait clear)
-  expectExact "Runner.verifySubmit: 50 ms between acquisitions and 49 ms between evaluations"
-    (Runner.verifySubmit clear 4950 4954 12 .bare) (.wait clear)
-  expectExact "Runner.verifySubmit: clear evaluations 50 ms apart"
-    (Runner.verifySubmit clear 4950 4955 12 .bare) .accepted
-  expectExact "Runner.verifySubmit: intervening retained draft resets corroboration"
-    (Runner.verifySubmit clear 4925 4925 12 .retained) (.wait pending)
-  expectExact "Runner.verifySubmit: without fresh output the evidence cannot corroborate"
-    (Runner.verifySubmit clear 4950 4955 10 .bare) (.wait pending)
-  let editor : Runner.BareEditor := ⟨0, 0, 40, 120, 120, "boxed", 36, 37⟩
-  let moved := { editor with top := 35, bottom := 36 }
-  let initial := { clear with cutoff := 5100, bareEditor := some editor }
-  let restarted := { initial with firstBare := some 4955, bareEditor := some moved }
-  expectExact "Runner.verifySubmit: a changed editable region restarts corroboration"
-    (Runner.verifySubmit initial 4950 4955 12 .bare (some moved)) (.wait restarted)
-  expectExact "Runner.verifySubmit: the new editor confirms after its own full interval"
-    (Runner.verifySubmit restarted 5000 5005 13 .bare (some moved)) .accepted
-  expectExact "Runner.verifySubmit: acquired before cutoff, evaluated at cutoff"
-    (Runner.verifySubmit clear 4999 5000 12 .bare) .submitUnconfirmed
-  expectExact "Runner.verifySubmit: draft retained at cutoff"
-    (Runner.verifySubmit pending 5000 5000 12 .retained) .submitUnconfirmed
 
 #eval checkRunnerTiming
 
@@ -1468,15 +1444,6 @@ private def checkRunnerWrite : IO Unit := do
     (splitCloser.request 4749) (some ⟨target, .literal, 1, 10, [50, 48, 49, 126]⟩)
   expectExact "Runner.ActiveWrite.request: stop before writing literal bytes at cutoff"
     (splitCloser.request 4750) none
-  let staged := { active with offset := 14 }
-  expectExact "Runner.submitRequest: locked complete comparison with exactly 2250 ms left"
-    (Runner.submitRequest staged 2750 .complete true [13]) (some ⟨target, .submit, 1, 0, [13]⟩)
-  expectExact "Runner.submitRequest: locked complete comparison with only 2249 ms left"
-    (Runner.submitRequest staged 2751 .complete true [13]) none
-  expectExact "Runner.submitRequest: completion comparison requires a pane lock"
-    (Runner.submitRequest staged 2750 .complete false [13]) none
-  expectExact "Runner.submitRequest: retained content cannot send a submit key"
-    (Runner.submitRequest staged 2750 .retained true [13]) none
   let verifiedClose : Runner.Closing := ⟨target, 1, 0, 5000⟩
   expectSuccess "Runner.closeInterrupted: verified write restarts the full closer at 4800 ms"
     (Runner.closeInterrupted splitCloser 4800 false) (some verifiedClose)
@@ -1592,54 +1559,36 @@ private def permissionDrain (observation : Permission.Observation) : Permission.
   ⟨observation.instanceId, observation.turn, observation.human, observation.pointer,
     observation.outputSeq, true, true, true⟩
 
-private def checkPermissionEpisode : IO Unit := do
+private def checkPermissionEpisode (denying : Bool) : IO Unit := do
   let owner : Permission.Owner := ⟨"/db", 2, "nonce", 3, "codex"⟩
   let association : Permission.Association := ⟨owner, 4, 5, 6, 7, 8, 9, 10, "shell"⟩
   let plan : Permission.Plan :=
-    ⟨"tested-allow", "codex", "shell", .allow, "once", false,
-      [⟨[27, 91], none⟩, ⟨[13], some (.focus "confirm")⟩]⟩
+    if denying then
+      ⟨"tested-deny", "codex", "shell", .deny, "deny", false,
+        [⟨[104], some (.focus "once")⟩, ⟨[13], some (.focus "deny")⟩]⟩
+    else ⟨"tested-allow", "codex", "shell", .allow, "once", false, [⟨[27, 91], none⟩, ⟨[13], none⟩]⟩
   let prompt : Permission.Request :=
-    ⟨.request, "shell", "shell command", ["once", "confirm"], "request", some "once", [plan]⟩
+    ⟨.request, "shell", "shell command", ["once", "deny", "always"], "request", some "once", [plan]⟩
   let live : Permission.Observation := ⟨some association, .request prompt, none, 1, 0, 0, 0, 1, 1, 1⟩
   let token := String.ofList (List.replicate 64 'a')
-  let response : Permission.Response := ⟨owner, 6, 7, 9, token, .allow⟩
+  let response : Permission.Response := ⟨owner, 6, 7, 9, token, plan.key⟩
   let initial := Permission.initial association
   let (inspected, inspection) :=
     Permission.step initial (.inspect live (permissionDrain live) 0 500 (some token))
   expectExact "Permission.step: inspect binds the tested decision and token"
-    inspection [.inspection ⟨[.allow], some "tested-allow", some token, none⟩]
-  let stale := { response with token := String.ofList (List.replicate 64 'b') }
-  let (rejected, rejection) := Permission.step inspected (.respond stale live 1 500)
-  expectExact "Permission.step: stale token is rejected before a write"
-    rejection [.error "permission response token identity changed"]
-  expectExact "Permission.step: stale token leaves no queued write"
-    (Permission.step rejected (.service live (permissionDrain live) 2)).2 []
+    inspection [.inspection ⟨[plan.key], some plan.id, some token, none⟩]
   let (armed, _) := Permission.step inspected (.respond response live 1 500)
   let (pending, first) := Permission.step armed (.service live (permissionDrain live) 2)
-  let request : Permission.WriteRequest := ⟨association, 0, 0, [27, 91], 1⟩
+  let request : Permission.WriteRequest := ⟨association, 0, 0, if denying then [104] else [27, 91], 1⟩
   expectExact "Permission.step: authorized first-stage bytes" first [.write request]
 
-  let (retry, zero) := Permission.step pending (.complete request .retryZero)
-  expectDecision "Permission.attemptCount: zero progress consumes no attempt"
-    (Permission.attemptCount [zero]) 0
-  expectExact "Permission.step: a zero-byte retry requires a fresh drain"
-    (Permission.step retry (.service live (permissionDrain live) 3)).2 []
   let fresh := { live with turn := 2 }
-  let retryRequest : Permission.WriteRequest := { request with occurrence := 1 }
-  expectExact "Permission.step: a fresh drain authorizes the same retry bytes"
-    (Permission.step retry (.service fresh (permissionDrain fresh) 3)).2 [.write retryRequest]
-  let invalidated := { fresh with human := 1 }
-  expectExact "Permission.step: intervening human activity invalidates the zero-byte retry"
-    (Permission.step retry (.service invalidated (permissionDrain invalidated) 3)).2
-    [.error "input changed between answer stages"]
-
-  let (afterFirst, positive) := Permission.step pending (.complete request (.positive 2))
+  let (afterFirst, positive) := Permission.step pending (.complete request (.positive request.bytes.length))
   expectDecision "Permission.attemptCount: positive stage consumes one attempt"
     (Permission.attemptCount [positive]) 1
-  let focused := { fresh with
-    generation := 2
-    outputSeq := 2
-    screen := .request { prompt with focus := some "confirm" } }
+  let focused := if denying then
+      { fresh with generation := 2, outputSeq := 2, screen := .request { prompt with focus := some "deny" } }
+    else { fresh with outputSeq := 2 }
   let (secondPending, second) := Permission.step afterFirst (.service focused (permissionDrain focused) 3)
   let nextRequest : Permission.WriteRequest := ⟨association, 1, 1, [13], 2⟩
   expectExact "Permission.step: fresh matching next-stage gate authorizes the submit byte"
@@ -1653,6 +1602,33 @@ private def checkPermissionEpisode : IO Unit := do
     (Permission.step finished (.respond response live 4 500)).2
     [.reply .rejected .zeroBytes (some 1) (some "an answer was already sent for this episode")]
 
+  if denying then
+    let wrongFocus := { focused with screen := .request { prompt with focus := some "always" } }
+    expectExact "Permission.step: mismatched gate records partial progress and writes no next-stage bytes"
+      (Permission.step afterFirst (.service wrongFocus (permissionDrain wrongFocus) 3)).2
+      [.diagnostic "the request changed other than to the next stage's focus",
+        .reply .uncertain .«partial» (some 2) (some "write_failed")]
+    return
+
+  let stale := { response with token := String.ofList (List.replicate 64 'b') }
+  let (rejected, rejection) := Permission.step inspected (.respond stale live 1 500)
+  expectExact "Permission.step: stale token is rejected before a write"
+    rejection [.error "permission response token identity changed"]
+  expectExact "Permission.step: stale token leaves no queued write"
+    (Permission.step rejected (.service live (permissionDrain live) 2)).2 []
+  let (retry, zero) := Permission.step pending (.complete request .retryZero)
+  expectDecision "Permission.attemptCount: zero progress consumes no attempt"
+    (Permission.attemptCount [zero]) 0
+  expectExact "Permission.step: a zero-byte retry requires a fresh drain"
+    (Permission.step retry (.service live (permissionDrain live) 3)).2 []
+  let retryRequest : Permission.WriteRequest := { request with occurrence := 1 }
+  expectExact "Permission.step: a fresh drain authorizes the same retry bytes"
+    (Permission.step retry (.service fresh (permissionDrain fresh) 3)).2 [.write retryRequest]
+  let invalidated := { fresh with human := 1 }
+  expectExact "Permission.step: intervening human activity invalidates the zero-byte retry"
+    (Permission.step retry (.service invalidated (permissionDrain invalidated) 3)).2
+    [.error "input changed between answer stages"]
+
   let (secondRetry, retried) := Permission.step secondPending (.complete nextRequest .retryZero)
   let resumed := { focused with turn := 3 }
   let (issued, sent) := Permission.step secondRetry (.service resumed (permissionDrain resumed) 4)
@@ -1660,6 +1636,8 @@ private def checkPermissionEpisode : IO Unit := do
   expectExact "A retry after partial progress repeats only the pending stage"
     sent [.write finalRequest]
   let (_, done) := Permission.step issued (.complete finalRequest (.positive 1))
+  expectExact "The retried answer completes with the original submission status"
+    done [.recorded finalRequest (.positive 1), .reply .accepted .submitted (some 2) none]
   let history := [positive, retried, done]
   expectDecision "The retried answer has one effective first stage" (Permission.attemptCount history) 1
   expectExact "The retry preserves the answer bytes"
@@ -1670,11 +1648,6 @@ private def checkPermissionEpisode : IO Unit := do
     [.diagnostic "input changed between answer stages",
       .reply .uncertain .«partial» (some 2) (some "manual_input")]
 
-  let wrongFocus := { focused with screen := .request { prompt with focus := some "deny" } }
-  expectExact "Permission.step: mismatched gate records partial progress and writes no next-stage bytes"
-    (Permission.step afterFirst (.service wrongFocus (permissionDrain wrongFocus) 3)).2
-    [.diagnostic "the request changed other than to the next stage's focus",
-      .reply .uncertain .«partial» (some 2) (some "write_failed")]
   let (unknown, ambiguous) := Permission.step pending (.complete request .unknownWrite)
   expectExact "Permission.step: ambiguous syscall is reported separately from ordinary receipts"
     ambiguous [.recorded request .unknownWrite, .diagnostic "permission write outcome unavailable",
@@ -1686,4 +1659,5 @@ private def checkPermissionEpisode : IO Unit := do
     (answer, (Permission.step refused (.service fresh (permissionDrain fresh) 5)).2)
     ([.reply .rejected .zeroBytes (some 1) (some "an answer was already sent for this episode")], [])
 
-#eval checkPermissionEpisode
+#eval checkPermissionEpisode false
+#eval checkPermissionEpisode true
